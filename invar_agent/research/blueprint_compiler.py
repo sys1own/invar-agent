@@ -27,7 +27,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, 
 
 from . import meaningfulness as m
 from .expr_frontend import normalize_expression as _fe_normalize
-from .formal_evidence import _anchor_evidence
+from .formal_evidence import classify_evidence_provenance
 from .ihcg_normalization import normalize_ihcg_evidence
 
 # Unambiguous CODATA 2018 SI physical constants: symbol -> (value, si_unit, si_dim)
@@ -953,6 +953,7 @@ def compile_and_preflight_blueprint(
     *,
     question: str = "",
     run_z3_preflight: bool = True,
+    question_kind: str | None = None,
 ) -> BlueprintPreflightResult:
     """Tier-0 deterministic Blueprint AST compiler and pre-seal epistemic preflight gate.
 
@@ -1252,6 +1253,10 @@ def compile_and_preflight_blueprint(
                     )
                     for ed in res.diagnostics
                 ]
+
+    question = question or bp.get("research_prompt") or ""
+    pack = classify_evidence_provenance(question, pack, question_kind=question_kind or "MIXED")
+    evidence = pack["evidence"]
 
     # Normalize obligations via front end (surfaces rich ExprDiagnostics on failure)
     for ob_idx, ob in enumerate(evidence.get("obligations") or []):
@@ -1855,7 +1860,6 @@ def compile_and_preflight_blueprint(
     sealed_ledger = [e for e in assumptions_ledger if e.get("kind") != "NOTE"]
     if sealed_ledger:
         pack["evidence"]["assumptions_ledger"] = sealed_ledger
-    pack = _anchor_evidence(question or bp.get("research_prompt") or "", pack)
 
     # 7. Compile candidate IhcgGraph (strict structural validation without prose blocking).
     compile_kwargs = {k: v for k, v in pack.items() if k not in {"extensions", "execution", "notes"}}
@@ -1881,6 +1885,7 @@ def compile_and_preflight_blueprint(
             compile_kwargs["domain"],
             compile_kwargs["archetype"],
             prompt=question or bp.get("research_prompt") or "",
+            question_kind=question_kind or "MIXED",
         )
     except ValueError as exc:
         diagnostics.append(BlueprintDiagnostic(
@@ -1921,7 +1926,7 @@ def compile_and_preflight_blueprint(
     # 9. Fast Z3 non-vacuity / non-tautology sanity check.
     #    IMPORTANT: Genuine INFEASIBLE / INFEASIBLE_UNDER_MODEL claims (e.g. Carnot eta >= 0.65)
     #    MUST be allowed to seal so they route to VERIFIED_FALSIFICATION!
-    if run_z3_preflight and not diagnostics:
+    if run_z3_preflight and not diagnostics and not graph.claimless:
         vacuity = m.classify_contract_vacuity(graph)
         if vacuity.classification in {"VACUOUS", "TAUTOLOGICAL"}:
             taut_tag = "TAUTOLOGICAL_TARGET (TRIVIAL_DEDUCIBLE_WITHOUT_MODEL): " if vacuity.classification == "TAUTOLOGICAL" else ""
@@ -1971,6 +1976,8 @@ def compile_and_preflight_blueprint(
     bp["variable_map"] = variable_map
     bp["assumptions_ledger"] = assumptions_ledger
     bp["ihcg_evidence"] = pack
+    if graph.claimless:
+        bp["falsifiable_hypothesis"] = question
 
     return BlueprintPreflightResult(
         ok=not diagnostics,

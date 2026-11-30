@@ -32,6 +32,7 @@ from scipy.stats import beta
 
 from invar_agent import _native
 from invar_agent.algorithms.prng import invar_rand_u01, invar_splitmix64_stateless
+from invar_agent.ir.schema import ObligationProvenance
 
 
 TRUST_BOUNDARY_VERSION = "invar.tcb.phase2a.native-libm16.v1"
@@ -120,7 +121,8 @@ class FormalizationAssumptionRecord(StrictModel):
 class Obligation(StrictModel):
     id: str = Field(min_length=1)
     expression: str = Field(min_length=1)
-    obligation_class: Literal["HYPOTHESIS_TARGET", "CONSERVATION_GUARD", "STAGE_COUPLING"]
+    obligation_class: Literal["HYPOTHESIS_TARGET", "CONSERVATION_GUARD", "STAGE_COUPLING", "AUXILIARY"]
+    provenance: ObligationProvenance | None = None
     prompt_quote: str = ""
     prompt_span: tuple[int, int] | None = None
 
@@ -129,6 +131,8 @@ class Obligation(StrictModel):
         data = handler(self)
         if self.prompt_span is None:
             data.pop("prompt_span", None)
+        if self.provenance is None:
+            data.pop("provenance", None)
         return data
 
 
@@ -677,49 +681,26 @@ def _json(value: Any) -> str:
 class IhcgCompiler:
     """Compile a typed Blueprint AST (FormalResearchSpec / evidence) into a sealed IHCG.
 
-    The deterministic compiler NEVER parses raw natural-language user prompts or rejects
-    obligations for paraphrasing/missing literal quote spans. Raw prompt text is retained
-    strictly as provenance metadata; every formalization assumption is surfaced in
-    ``assumptions_ledger``.
+    The compiler uses the prompt only to bind verbatim claim provenance.
     """
 
-    def compile_from_spec(self, evidence: Mapping[str, Any], domain: Mapping[str, Sequence[float]], archetype: Archetype, *, prompt: str = "") -> IhcgGraph:
-        return self.compile_from_prompt(prompt, evidence, domain, archetype)
+    def compile_from_spec(self, evidence: Mapping[str, Any], domain: Mapping[str, Sequence[float]], archetype: Archetype, *, prompt: str = "", question_kind: str = "MIXED") -> IhcgGraph:
+        return self.compile_from_prompt(prompt, evidence, domain, archetype, question_kind=question_kind)
 
-    def compile_from_prompt(self, prompt: str, evidence: Mapping[str, Any], domain: Mapping[str, Sequence[float]], archetype: Archetype) -> IhcgGraph:
+    def compile_from_prompt(self, prompt: str, evidence: Mapping[str, Any], domain: Mapping[str, Sequence[float]], archetype: Archetype, *, question_kind: str = "MIXED") -> IhcgGraph:
+        from .formal_evidence import classify_obligation_evidence
+
         data = copy.deepcopy(dict(evidence))
         data.update(omega=_bounds(domain), archetype=archetype)
-        # Normalize optional provenance spans: keep valid spans, drop invalid/unmatched spans non-blockingly.
-        raw_obligations = data.get("obligations")
-        if isinstance(raw_obligations, (list, tuple)):
-            cleaned_obs = []
-            for ob in raw_obligations:
-                if isinstance(ob, dict):
-                    ob_copy = dict(ob)
-                    span = ob_copy.get("prompt_span")
-                    quote = ob_copy.get("prompt_quote", "")
-                    if span is not None:
-                        if not (
-                            isinstance(span, (list, tuple))
-                            and len(span) == 2
-                            and all(type(v) is int for v in span)
-                            and isinstance(prompt, str)
-                            and 0 <= span[0] < span[1] <= len(prompt)
-                            and isinstance(quote, str)
-                            and prompt[span[0]:span[1]] == quote
-                        ):
-                            ob_copy["prompt_span"] = None
-                    if not ob_copy.get("prompt_quote") and isinstance(ob_copy.get("expression"), str):
-                        ob_copy["prompt_quote"] = ob_copy["expression"]
-                    cleaned_obs.append(ob_copy)
-                else:
-                    cleaned_obs.append(ob)
-            data["obligations"] = cleaned_obs
+        classify_obligation_evidence(prompt, data, question_kind=question_kind)
         graph = IhcgGraph.model_validate_json(_json(data))
         names = {s.symbol for s in graph.slots}
         if names != set(graph.omega) or len(names) != len(graph.slots) or len({s.slot_idx for s in graph.slots}) != len(names):
             raise ValueError(f"IHCG slots and Omega must be one-to-one; missing_domain={sorted(names-set(graph.omega))}; undeclared_domain={sorted(set(graph.omega)-names)}; symbols={[s.symbol for s in graph.slots]}; indices={[s.slot_idx for s in graph.slots]}")
-        if not graph.obligations or not any(o.obligation_class == "HYPOTHESIS_TARGET" for o in graph.obligations):
+        has_hypothesis = any(o.obligation_class == "HYPOTHESIS_TARGET" for o in graph.obligations)
+        if graph.claimless and has_hypothesis:
+            raise ValueError("claimless IHCG cannot contain HYPOTHESIS_TARGET obligations")
+        if not graph.claimless and not has_hypothesis:
             raise ValueError("at least one primary HYPOTHESIS_TARGET obligation is required")
         if len({o.id for o in graph.obligations}) != len(graph.obligations):
             raise ValueError("duplicate obligation identifiers")
@@ -1737,6 +1718,8 @@ def verify_entailment_lock(ihcg: IhcgGraph, compiled_contracts: Sequence[str]) -
     compiled_ast_dumps = {ast.dump(_parse(c)) for c in compiled_contracts}
     queries = {}
     for o in ihcg.obligations:
+        if o.obligation_class == "AUXILIARY":
+            continue
         if ast.dump(_parse(o.expression)) in compiled_ast_dumps:
             queries[o.id] = QueryResult(status="UNSAT", z3_tier_used="QF_LRA")
         else:
@@ -2351,6 +2334,8 @@ def build_meaningfulness_certificate(*, run_id: str, verdict: EpistemicVerdict, 
                                       certified_valid_domain: Bounds | None = None,
                                       preserved_vs_enforced: Mapping[str, PurityAudit] | None = None) -> MeaningfulnessCertificate:
     ihcg.assert_sealed()
+    if ihcg.claimless and verdict != EpistemicVerdict.INCONCLUSIVE_UNVERIFIED:
+        raise ValueError("claimless computation cannot produce a verified certificate")
     # Re-run the eighth gate against the actual sealed environment; callers
     # cannot substitute an audit from an unrelated claim or easier domain.
     checked = verify_claim_nontriviality(ihcg, nontriviality_audit.claim)

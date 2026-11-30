@@ -75,6 +75,10 @@ CRITICAL RULES:
    - `PARAM_SWEEP` -> `{{"kind": "param_sweep", "grid_strategy": "uniform", "points_per_axis": 25, "bisection_tol": 1e-4}}`
    - `ALGEBRAIC_CLOSURE` -> `{{"kind": "algebraic_closure", "shbt_federation_enabled": true, "open_boundary_vars": []}}`
 8. Every obligation MUST have a strictly positive finite `"tolerance"` (e.g. `1e-6`).
+   For an explicit user claim, include `provenance` with origin USER_PROMPT, an exact [start,end]
+   character span into the NFC-normalized request, its verbatim quote, and each threshold's
+   literal spelling in that quote. Use MODEL_DEFAULT with a null span for model assumptions.
+   Never invent a claim for a computation-only request.
 
 JSON EXEMPLAR:
 {{
@@ -90,7 +94,7 @@ JSON EXEMPLAR:
     {{"target": "ratio_BA", "expr_text": "B / max(A, 1e-12)"}}
   ],
   "obligations": [
-    {{"id": "ob_eq_ratio", "quantifier": "FORALL", "lhs_text": "ratio_BA", "comparator": ">=", "rhs_text": "2.0", "tolerance": 1e-3, "epistemic_origin": "USER_PROMPT", "source_text": "B/A >= 2.0 at steady state"}}
+    {{"id": "ob_eq_ratio", "quantifier": "FORALL", "lhs_text": "ratio_BA", "comparator": ">=", "rhs_text": "2.0", "tolerance": 1e-3, "provenance": {{"origin":"USER_PROMPT","span":[0,10],"quote":"B/A >= 2.0","thresholds":["2.0"]}}}}
   ],
   "config": {{
     "kind": "ode_pde",

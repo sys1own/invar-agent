@@ -40,7 +40,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from ..runtime.build_utils import rollback_overlay
 from ..llm.errors import LLMProviderError, backoff_delay
@@ -1719,7 +1719,7 @@ class ResearchStateMachine:
             await self.progress_cb(channel, {"event": event, **data, "event_version": "2.0"})
 
     async def _evaluate_epistemic(self, state, *, phase, code, uast=None, contracts=None):
-        if state.ihcg is None or self.verification_runner is None: return None
+        if state.ihcg is None or state.ihcg.claimless or self.verification_runner is None: return None
         from .epistemic import evaluate_execution, incomplete_certificate
         from .vault import ResearchVaultManager
         try:
@@ -2388,7 +2388,9 @@ class ResearchStateMachine:
                 state.blueprint.falsifiable_hypothesis, "RUN_DID_NOT_COMPLETE")
         if state.meaningfulness_certificate is None:
             state.meaningfulness_certificate = incomplete_certificate(state.blueprint.blueprint_id,
-                state.blueprint.falsifiable_hypothesis, "FORMAL_IHCG_OR_EXECUTION_EVIDENCE_MISSING")
+                state.blueprint.falsifiable_hypothesis,
+                "NO_PROMPT_GROUNDED_HYPOTHESIS" if state.ihcg is not None and state.ihcg.claimless
+                else "FORMAL_IHCG_OR_EXECUTION_EVIDENCE_MISSING")
         # ARCH-001: Execute and archive identical bytes; fail closed on digest mismatch.
         if state.executed_module_digest is not None:
             archived_code = state.blueprint.unified_module_code or state.blueprint.code_template or ""
@@ -3044,7 +3046,7 @@ class ResearchStateMachine:
             bp, uast, cpp_code, unified, contracts, pinned_layers, stage, tag,
             **km_kw)
         state.results = results
-        if state.ihcg is not None:
+        if state.ihcg is not None and not state.ihcg.claimless:
             bound_contracts = list({c.contract_id: c for layer in pinned_layers for c in layer.contracts}.values())
             bound_contracts = list({c.contract_id: c for c in [*bound_contracts, *contracts]}.values())
             decision = await self._evaluate_epistemic(state, phase="post_execution", code=unified, uast=uast, contracts=bound_contracts)

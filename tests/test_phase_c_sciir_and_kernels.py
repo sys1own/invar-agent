@@ -121,7 +121,7 @@ def test_running_max_forms_bind(peak_update: str) -> None:
             "I_max": {"kind": "TRAJECTORY_MAX", "state_symbol": "I", "expression": "I", "si_dim": [0]*7},
         },
         "obligations": [
-            {"id": "h0", "expression": "I_max <= 0.5", "obligation_class": "HYPOTHESIS_TARGET", "prompt_quote": "I_max <= 0.5"},
+            {"id": "h0", "expression": "I_max <= 0.5", "obligation_class": "HYPOTHESIS_TARGET", "provenance": {"origin": "USER_PROMPT", "quote": "I_max <= 0.5", "span": [0, 12], "thresholds": ["0.5"]}},
         ],
         "environmental_assumptions": [],
         "quantifier_mode": "FORALL",

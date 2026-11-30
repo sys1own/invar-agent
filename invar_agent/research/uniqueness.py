@@ -607,16 +607,28 @@ def combine_uniqueness_audits(cds: CdsTriplet, vault: VaultUniquenessAudit, refe
 
 def load_verified_vault_entries(vault) -> tuple[VaultEntry, ...]:
     entries = []
+    gamma = {m.EpistemicVerdict.VERIFIED_DISCOVERY, m.EpistemicVerdict.VERIFIED_BOUNDARY_DISCOVERY,
+             m.EpistemicVerdict.VERIFIED_FALSIFICATION}
     for metadata in vault.list_runs():
+        if metadata.get("status") == "INTEGRITY_ERROR":
+            continue
         path = vault.run_dir(metadata["run_id"])/"meaningfulness_certificate.json"
         if not path.is_file(): continue
         from .epistemic import parse_run_certificate
-        certificate = parse_run_certificate(path.read_text(encoding="utf-8"))
-        if certificate.run_id != metadata["run_id"]: raise ValueError("Vault run identity mismatch")
-        if certificate.epistemic_verdict == m.EpistemicVerdict.INCONCLUSIVE_UNVERIFIED: continue
-        cds = CdsTriplet.model_validate_json(m._json(metadata["canonical_signature"]))
+        try:
+            certificate = parse_run_certificate(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if certificate.run_id != metadata["run_id"]:
+            continue
+        if not isinstance(certificate, m.MeaningfulnessCertificate) or certificate.epistemic_verdict not in gamma:
+            continue
+        try:
+            cds = CdsTriplet.model_validate_json(m._json(metadata.get("canonical_signature")))
+        except (KeyError, TypeError, ValueError):
+            continue
         if (cds.model_hash, cds.claim_hash, cds.full_hash) != (certificate.uniqueness_audit.cds_model_hash, certificate.uniqueness_audit.cds_claim_hash, certificate.uniqueness_audit.cds_full_hash):
-            raise ValueError("Vault signature is not the committed certificate signature")
+            continue
         disc,total = certificate.fidelity_audit.epsilon_disc,certificate.fidelity_audit.epsilon_total
         blueprint_path = vault.run_dir(metadata["run_id"])/"blueprint.json"
         if blueprint_path.is_file():
@@ -624,11 +636,14 @@ def load_verified_vault_entries(vault) -> tuple[VaultEntry, ...]:
             from .epistemic import compile_blueprint_ihcg
             # AUDIT-PATCH-006: vault blueprints are UTF-8; cp1252 decoding poisoned every later
             # run on Windows once any verified entry contained non-ASCII text.
-            blueprint = ResearchBlueprint.model_validate_json(blueprint_path.read_text(encoding="utf-8"))
-            pack = blueprint.ihcg_evidence or {}
-            if any(s.get("unit_scale",[1,1]) != [1,1] for e in [pack,*pack.get("extensions",())] for s in e.get("evidence",{}).get("slots",())):
-                graph = compile_blueprint_ihcg(blueprint,stage=cds.stage_count)
-                disc,total = si_error_budgets(graph,disc,total)
+            try:
+                blueprint = ResearchBlueprint.model_validate_json(blueprint_path.read_text(encoding="utf-8"))
+                pack = blueprint.ihcg_evidence or {}
+                if any(s.get("unit_scale",[1,1]) != [1,1] for e in [pack,*pack.get("extensions",())] for s in e.get("evidence",{}).get("slots",())):
+                    graph = compile_blueprint_ihcg(blueprint,stage=cds.stage_count)
+                    disc,total = si_error_budgets(graph,disc,total)
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
         entries.append(VaultEntry(run_id=certificate.run_id, cds=cds, verdict=certificate.epistemic_verdict,
                                  epsilon_total=total, epsilon_disc=disc))
     return tuple(entries)

@@ -38,7 +38,7 @@ def test_false_universal_claim_reaches_falsifier():
         "quantifier_mode": "FORALL",
         "mechanism_parameters": [],
         "obligations": [
-            {"id": "ob_carnot", "expression": "eta >= 0.65", "obligation_class": "HYPOTHESIS_TARGET", "prompt_quote": "eta >= 0.65"},
+            {"id": "ob_carnot", "expression": "eta >= 0.65", "obligation_class": "HYPOTHESIS_TARGET", "provenance": {"origin": "USER_PROMPT", "quote": "efficiency >= 0.65", "span": [7, 25], "thresholds": ["0.65"]}},
         ],
     }
     carnot_dom = {"T_h": [600.0, 600.0], "T_c": [300.0, 300.0], "eta": [0.0, 0.5]}
@@ -56,7 +56,7 @@ def test_false_universal_claim_reaches_falsifier():
         "quantifier_mode": "EXISTS",
         "mechanism_parameters": [],
         "obligations": [
-            {"id": "ob_amgm", "expression": "(x + y) / 2 < sqrt(x * y)", "obligation_class": "HYPOTHESIS_TARGET", "prompt_quote": "AM < GM"},
+            {"id": "ob_amgm", "expression": "(x + y) / 2 < sqrt(x * y)", "obligation_class": "HYPOTHESIS_TARGET", "provenance": {"origin": "USER_PROMPT", "quote": "(x+y)/2 < sqrt(x*y)", "span": [30, 49], "thresholds": ["2"]}},
         ],
     }
     amgm_dom = {"x": [0.5, 5.0], "y": [0.5, 5.0]}
@@ -74,8 +74,8 @@ def test_false_universal_claim_reaches_falsifier():
         "quantifier_mode": "FORALL",
         "mechanism_parameters": [],
         "obligations": [
-            {"id": "ob_guard", "expression": "aec >= 0.5", "obligation_class": "HYPOTHESIS_TARGET", "prompt_quote": "aec >= 0.5"},
-            {"id": "ob_real", "expression": "flux >= 2.0", "obligation_class": "HYPOTHESIS_TARGET", "prompt_quote": "flux >= 2.0"},
+            {"id": "ob_guard", "expression": "aec >= 0.5", "obligation_class": "HYPOTHESIS_TARGET", "provenance": {"origin": "USER_PROMPT", "quote": "aec >= 0.5", "span": [0, 10], "thresholds": ["0.5"]}},
+            {"id": "ob_real", "expression": "flux >= 2.0", "obligation_class": "HYPOTHESIS_TARGET", "provenance": {"origin": "USER_PROMPT", "quote": "flux >= 2.0", "span": [15, 26], "thresholds": ["2.0"]}},
         ],
     }
     mixed_dom = {"aec": [0.8, 1.0], "flux": [0.0, 5.0]}

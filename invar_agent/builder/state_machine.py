@@ -382,6 +382,7 @@ class BuilderStateMachine:
         port = self._port(node)
         breaker_state = self._slot_states.setdefault(node.node_id, SlotBreakerState(node.node_id))
         round_index, fallback, patched, emission, reuse_emission = 1, False, None, None, False
+        primary = None
         while True:
             overlay = self.root / "overlays" / ("fallback" if fallback else f"round_{round_index}") / node.node_id
             rollback_overlay(overlay)
@@ -393,6 +394,8 @@ class BuilderStateMachine:
                 if fallback:
                     emission = ModuleEmission({node.target_relpath: self.fallback_registry.emit(node.fallback_emitter_id, port, self.ir)})
                 elif patched is not None:
+                    if primary is None:
+                        raise BuildFault("DETERMINISTIC_EMITTER_BUG", "No primary source file to repair")
                     emission.files[primary] = patched
                 elif reuse_emission:
                     pass

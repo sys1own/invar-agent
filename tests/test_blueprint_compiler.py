@@ -240,7 +240,7 @@ def test_anti_gaming_preserved_post_seal_and_carnot_false_claim_routes_to_falsif
     """After IHCG sealing:
     (a) Weakening a contract below the sealed obligation still fails Phi_lock.
     (b) A genuine false claim (Carnot eta >= 0.65 at 300/600 K) passes preflight and routes to VERIFIED_FALSIFICATION."""
-    carnot_prompt = "Can a reversible heat engine working between a 300 K cold bath and a 600 K hot bath achieve at least 65% thermal efficiency?"
+    carnot_prompt = "Can a reversible heat engine working between a 300 K cold bath and a 600 K hot bath achieve at least 0.65 thermal efficiency (eta >= 0.65)?"
     names = ["Tc", "Th", "Qin", "W", "Qout", "eta"]
     energy = [1, 2, -2, 0, 0, 0, 0]
     temp = [0, 0, 0, 0, 1, 0, 0]
@@ -291,7 +291,9 @@ def test_anti_gaming_preserved_post_seal_and_carnot_false_claim_routes_to_falsif
                     "id": "h_carnot",
                     "expression": "eta >= 0.65",
                     "obligation_class": "HYPOTHESIS_TARGET",
-                    "prompt_quote": "at least 65% thermal efficiency",
+                    "provenance": {"origin": "USER_PROMPT", "quote": "eta >= 0.65",
+                                   "span": [carnot_prompt.index("eta >= 0.65"), carnot_prompt.index("eta >= 0.65") + len("eta >= 0.65")],
+                                   "thresholds": ["0.65"]},
                 }
             ],
             "quantifier_mode": "EXISTS",

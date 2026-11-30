@@ -421,6 +421,8 @@ pub struct RawObligationDraft {
     pub epistemic_origin: String,
     #[serde(default)]
     pub source_text: String,
+    #[serde(default)]
+    pub provenance: Option<crate::sci_ir::ObligationProvenance>,
 }
 
 fn default_tol() -> f64 {
@@ -471,6 +473,8 @@ pub struct ResolvedObligation {
     pub tolerance: f64,
     pub epistemic_origin: String,
     pub source_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<crate::sci_ir::ObligationProvenance>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1164,6 +1168,7 @@ pub fn check_scope_and_lower(req: &ScopeCheckRequest) -> ScopeCheckResponse {
                 tolerance: ob.tolerance,
                 epistemic_origin: ob.epistemic_origin.clone(),
                 source_text: ob.source_text.clone(),
+                provenance: ob.provenance.clone(),
             });
         }
     }

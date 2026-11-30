@@ -323,7 +323,7 @@ def test_multi_regime_contracts_verify_phi_lock_soundly():
                 "equations": {"I_max": {"expression": "0.05 * R0", "si_dim": [0] * 7}},
                 "environmental_assumptions": ["R0 >= 1.5"],
                 "obligations": [
-                    {"id": "h1", "expression": "I_max <= 0.15", "obligation_class": "HYPOTHESIS_TARGET", "prompt_quote": quote, "prompt_span": [start, start + len(quote)]}
+                    {"id": "h1", "expression": "I_max <= 0.15", "obligation_class": "HYPOTHESIS_TARGET", "provenance": {"origin": "USER_PROMPT", "quote": quote, "span": [start, start + len(quote)]}}
                 ],
                 "quantifier_mode": "FORALL",
                 "mechanism_parameters": ["R0"],
@@ -403,7 +403,7 @@ async def test_mc_ensemble_finite_sample_certifies_empirical_bernstein(tmp_path)
                 "equations": {"mean_diff": {"expression": "effect * effect", "si_dim": [0] * 7}},
                 "environmental_assumptions": [],
                 "obligations": [
-                    {"id": "h1", "expression": quote, "obligation_class": "HYPOTHESIS_TARGET", "prompt_quote": quote, "prompt_span": [start, start + len(quote)]}
+                    {"id": "h1", "expression": quote, "obligation_class": "HYPOTHESIS_TARGET", "provenance": {"origin": "USER_PROMPT", "quote": quote, "span": [start, start + len(quote)]}}
                 ],
                 "quantifier_mode": "EXISTS",
                 "mechanism_parameters": ["effect"],
@@ -1326,7 +1326,6 @@ async def test_fixed_point_res_name_subs_and_negative_discriminant_sqrt_guard(tm
     assert st.epistemic_verdict == "VERIFIED_DISCOVERY"
     assert st.meaningfulness_certificate.fidelity_audit.epsilon_disc < 1e-3
     assert st.meaningfulness_certificate.purity_audit.enforcement_ratio == 0.0
-
 
 
 

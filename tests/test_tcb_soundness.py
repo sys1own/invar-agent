@@ -143,7 +143,7 @@ def _graph(claim="x > 0",*,domain=None,mode="FORALL",environment=()):
     domain = domain or {"x":[-2,2],"k":[0,1]}
     evidence = dict(slots=[dict(slot_idx=i,symbol=s,si_dim=[0]*7,role="DYNAMIC_STATE") for i,s in enumerate(domain)],
         equations={"law":dict(expression="x == x",si_dim=[0]*7)},environmental_assumptions=list(environment),
-        obligations=[dict(id="h",expression=claim,obligation_class="HYPOTHESIS_TARGET",prompt_quote=claim,prompt_span=[0,len(claim)])],quantifier_mode=mode)
+        obligations=[dict(id="h",expression=claim,obligation_class="HYPOTHESIS_TARGET",prompt_quote=claim,prompt_span=[0,len(claim)],provenance=dict(origin="USER_PROMPT",span=[0,len(claim)],quote=claim))],quantifier_mode=mode)
     return m.IhcgCompiler().compile_from_prompt(claim,evidence,domain,"ODE_PDE")
 
 

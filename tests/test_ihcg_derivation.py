@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from invar_agent.research import meaningfulness as m
-from invar_agent.research.formal_evidence import _anchor_evidence
 from invar_agent.research.ihcg_derivation import derive_ihcg_evidence, extract_prompt_domains
 from invar_agent.research.formalization import formalize_blueprint, judgment_json_schema
 from invar_agent.research.planner import _FORMAL_EXAMPLE_PACK, _FORMAL_EXAMPLE_PROMPT, _extract_json, _parse_planned_blueprint
@@ -132,12 +131,10 @@ def test_every_saved_evidence_reply_keeps_its_remaining_soundness_failure(run,na
         with pytest.raises(ValueError,match=structural[run,name].replace('[',r'\[').replace(']',r'\]')):
             derive_ihcg_evidence(prompt,blueprint,pack)
         return
-    derived = _anchor_evidence(prompt,derive_ihcg_evidence(prompt,blueprint,pack))
+    derived = derive_ihcg_evidence(prompt,blueprint,pack)
     graph = m.IhcgCompiler().compile_from_prompt(prompt,**{key:value for key,value in derived.items() if key not in {'execution','extensions','notes'}})
     assert len(graph.slots) <= m.MAX_VARIABLES
     graph.assert_sealed()
-    if run == 4 and name == 'carnot':
-        # Without blocking raw-prose unit regexes, run4 carnot seals or fails strictly on formal soundness checks.
-        return
-    with pytest.raises(ValueError,match='IHCG_INGEST_REJECTED|compiled contract has no sealed symbolic binding'):
-        _parse_planned_blueprint(dict(blueprint,ihcg_evidence=derived),prompt,require_evidence=True)
+    assert graph.claimless
+    parsed = _parse_planned_blueprint(dict(blueprint,ihcg_evidence=derived),prompt,require_evidence=True)
+    assert parsed.ihcg_evidence["evidence"]["claimless"]

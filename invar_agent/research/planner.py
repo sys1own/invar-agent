@@ -8,12 +8,16 @@ invariants, and cumulative (accretive) multi-stage integration rules.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import math
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from pydantic import ValidationError
+
+from ..llm.errors import LLMProviderError
 from ..schemas.research import FeasibilityAssessment, FeasibilityVerdict, ResearchBlueprint
 from .feasibility import truncate_at_sentence
 from .slot_schema import observable_name
@@ -280,6 +284,8 @@ _FORMAL_EXAMPLE_PACK = {
         "equations": {"y": {"expression": "2*x", "si_dim": [0]*7}},
         "environmental_assumptions": ["x >= 0"],
         "obligations": [{"id": "h", "expression": "y >= x", "obligation_class": "HYPOTHESIS_TARGET",
+            "provenance": {"origin": "USER_PROMPT", "quote": "y >= x",
+                "span": [_FORMAL_EXAMPLE_PROMPT.index("y >= x"), _FORMAL_EXAMPLE_PROMPT.index("y >= x")+len("y >= x")]},
             "prompt_quote": "y >= x", "prompt_span": [_FORMAL_EXAMPLE_PROMPT.index("y >= x"), _FORMAL_EXAMPLE_PROMPT.index("y >= x")+len("y >= x")]}],
         "quantifier_mode": "FORALL", "mechanism_parameters": ["x"],
     },
@@ -495,7 +501,9 @@ COMBINED_PLAN_PROMPT = """{tools}
 ## Task — Epistemic Feasibility Gate & Research Blueprint Planner
 You are the Epistemic Feasibility Gate AND the Research Agent planner
 of a mathematically verified computational research engine, in ONE pass. Produce
-ONE strict JSON object with two keys: "feasibility" and "blueprint".
+ONE strict JSON object with "feasibility", "blueprint", and "question_kind".
+Set "question_kind" to COMPUTE for requests to calculate with no claim to test;
+otherwise use POLAR, EXISTENTIAL, UNIVERSAL, DESIGN, or MIXED.
 
 ## Part 1 — feasibility (gate)
 Classify the request into EXACTLY ONE verdict:
@@ -2236,7 +2244,7 @@ def _reconcile_time_horizon(
     return out
 
 
-def parse_blueprint(payload: Dict[str, Any]) -> ResearchBlueprint:
+def parse_blueprint(payload: Dict[str, Any], *, question_kind: str = "MIXED") -> ResearchBlueprint:
     from . import meaningfulness as m
     from .formal_evidence import attach_formal_evidence
     from .ihcg_derivation import derive_ihcg_evidence
@@ -2275,17 +2283,19 @@ def parse_blueprint(payload: Dict[str, Any]) -> ResearchBlueprint:
     if blueprint.ihcg_evidence is not None:
         pack = derive_ihcg_evidence(blueprint.research_prompt or blueprint.falsifiable_hypothesis, blueprint.model_dump(), blueprint.ihcg_evidence)
         blueprint = blueprint.model_copy(update={'ihcg_evidence': pack})
-    return attach_formal_evidence(blueprint)
+    return attach_formal_evidence(blueprint, question_kind=question_kind)
 
 
-def _parse_planned_blueprint(payload, question, *, require_evidence=False):
+def _parse_planned_blueprint(payload, question, *, require_evidence=False, question_kind=None):
     from . import meaningfulness as m
-    blueprint = parse_blueprint({**payload, "research_prompt": question})
+    blueprint = parse_blueprint({**payload, "research_prompt": question}, question_kind=question_kind or "MIXED")
     pack = blueprint.ihcg_evidence
     if pack is None:
         if require_evidence:
             raise ValueError("FORMAL_EVIDENCE_MISSING: planned blueprint requires compiled ihcg_evidence")
     else:
+        if pack["evidence"].get("claimless"):
+            blueprint = blueprint.model_copy(update={"falsifiable_hypothesis": question})
         graph = m.IhcgCompiler().compile_from_prompt(question, **{k: v for k, v in pack.items() if k not in {"extensions", "execution", "notes"}})
         for extension in pack.get("extensions", ()):
             graph = m.IhcgCompiler().extend_stage(graph, question, extension["evidence"], extension["domain"], extension["archetype"])
@@ -2308,17 +2318,21 @@ def _blueprint_tools_context(fallback):
     return head + '- Sandbox_Execute' + rest.split('- Sandbox_Execute', 1)[1].split('## Worked formal-evidence example', 1)[0] + '\nDo not emit ihcg_evidence. A separate evidence-only formalization call follows this blueprint call. Translate ANY clear research intent (even 1-2 sentences of casual English with zero equations or units) into a complete, falsifiable, SI-normalized Blueprint grounded in retrieved literature and registries, logging every added equation/constant/domain/initial-condition/baseline in `assumptions_ledger`. CRITICAL ANTI-GAMING RULE: preserve the user\'s exact claimed predicate faithfully (never silently weaken or invert a potentially false claim). Separate mutable simulation buffer slots (`typed_slots`), immutable SI/model constants (`constants`), and pure algebraic helper definitions (`derived_expressions`). Include `typed_slots`: an array of `{symbol, si_dim: seven integer SI exponents, role: CONTROL_PARAM|DYNAMIC_STATE|DERIVED_OBSERVABLE|CONSERVATION_AUX|TIME_STEP}`, with optional `si_unit`, `initial_value`, `bounds`, `semantic_tag` (MUST be `0` unless using a reserved tag `251`–`254`; NEVER number `semantic_tag` sequentially like slot indices), `stochastic_role` (UNIFORM|SEED|COUNTER|CHANNEL for MONTE_CARLO slots), `unit_scale` ([positive_int_num, positive_int_den], default [1, 1], never 0). Keep `assumptions_ledger` concise (3–6 key entries). Keep variable_map and typed_slots compact (at most 24 slots; the formal verifier enforces a hard cap of 32 bounded variables). NEVER write to any CONTROL_PARAM slot inside simulation_step (any computed parameter such as beta = R0 * gamma must have role="DERIVED_OBSERVABLE"). Indices are derived from variable_map. Contract invariants MUST reference only state[i] / buf.data[i] bound in variable_map (never telemetry["finite"], which Sandbox_Execute already enforces unconditionally). For ODE/dynamical kernels, write pure branch-free smooth RK4 updates with ZERO defensive clamping (`if x < 0: x = 0`, `max(0.0, ...)`) and ZERO `if t == 0:` guards (running peak `if x > buf.data[k]: buf.data[k] = x` on a TRAJECTORY_MAX slot is allowed). For fixed-point equilibrium problems (`FIXED_POINT`), write a pure branch-free `simulation_step` that evaluates the equilibrium residual vector `g(x)` (and any algebraic readouts) directly at `buf.data`. Primary contract assertions must retain the original hypothesis expressed directly on the governing physical/mathematical observable slot (e.g. `state[eta_idx] >= 0.65`, NEVER a proxy counter like `feasible_count >= 1.0`), not its negation even when you expect falsification. Do not include mutually contradictory assertions or put the desired answer in an input slot.\n'
 
 
-async def _finish_planned_blueprint(payload, question, *, fallback, complete, repair_complete=None):
+async def _finish_planned_blueprint(payload, question, *, fallback, complete, repair_complete=None, question_kind="MIXED"):
     if not fallback:
         import inspect as _inspect
         from .formalization import formalize_blueprint
-        core = parse_blueprint({**payload, 'ihcg_evidence': None, 'research_prompt': question})
+        core = parse_blueprint({**payload, 'ihcg_evidence': None, 'research_prompt': question}, question_kind=question_kind)
         immutable = core.model_dump()
         immutable['ihcg_evidence'] = payload.get('ihcg_evidence')
-        if repair_complete is not None and 'repair_complete' in _inspect.signature(formalize_blueprint).parameters:
-            return await formalize_blueprint(question, immutable, complete, repair_complete=repair_complete)
-        return await formalize_blueprint(question, immutable, complete)
-    return _parse_planned_blueprint(payload, question, require_evidence=False)
+        parameters = _inspect.signature(formalize_blueprint).parameters
+        kwargs = {}
+        if repair_complete is not None and 'repair_complete' in parameters:
+            kwargs['repair_complete'] = repair_complete
+        if 'question_kind' in parameters:
+            kwargs['question_kind'] = question_kind
+        return await formalize_blueprint(question, immutable, complete, **kwargs)
+    return _parse_planned_blueprint(payload, question, question_kind=question_kind)
 
 
 def compact_literature_digest(
@@ -2767,9 +2781,8 @@ async def generate_research_plan(question: str,
                 return {"blueprint": _attach_evidence(bp_dict, evidence),
                         "source": "llm", "structured_evidence": evidence.model_dump() if evidence else None}
             error = "planner returned no JSON object"
-        except Exception as exc:  # noqa: BLE001 - fall through to fallback
-            from .formalization import FormalizationError
-            if isinstance(exc, FormalizationError) and not fallback: raise
+        except (LLMProviderError, ValueError, SyntaxError) as exc:
+            if not fallback: raise
             error = f"{type(exc).__name__}: {str(exc)[:300]}"
     if fallback:
         out: Dict[str, Any] = {"blueprint": _attach_evidence(dict(_FALLBACK_BLUEPRINT), evidence),
@@ -2926,6 +2939,7 @@ async def generate_plan_with_feasibility(question: str,
                     "planner_error": "combined planner returned no JSON object"}
         raise RuntimeError("research plan synthesis failed: combined planner returned no JSON object")
     llm_feas = _coerce_feasibility(data.get("feasibility"))
+    question_kind = data.get("question_kind", "MIXED")
     # UPG-003: Sound, unit-aware, scope-grouped SMT contradiction detection on typed ClaimSet.
     claim_set_obj = None
     contradiction_items = None
@@ -2935,11 +2949,16 @@ async def generate_plan_with_feasibility(question: str,
         from .claims import ClaimSet, detect_contradiction
         try:
             claim_set_obj = ClaimSet.model_validate(raw_claim_set)
+        except ValidationError as exc:
+            await _emit_plan_progress(
+                progress_cb, "claim_set_invalid", "Interpreter claim set failed validation",
+                code="INVALID_CLAIM_SET", errors=exc.errors(include_input=False, include_context=False),
+            )
+        else:
+            question_kind = claim_set_obj.question_kind if question_kind != "COMPUTE" else question_kind
             contradiction_items, contradiction_advisories = await asyncio.to_thread(
                 detect_contradiction, claim_set_obj, question
             )
-        except Exception:
-            claim_set_obj = None
     if contradiction_items:
         core_strs = [
             f"{it.quote} => {it.quantity} {it.relation} {it.si_value} {it.si_unit}"
@@ -3014,10 +3033,11 @@ async def generate_plan_with_feasibility(question: str,
                 sciir_to_research_blueprint,
                 sealed_for_bp,
                 user_prompt=question,
+                question_kind=question_kind,
             )
             ledger = extract_claim_ledger(question)
             ihcg_ev = sciir_bp_dict.get("ihcg_evidence", {}).get("evidence", {})
-            fidelity_diags = await asyncio.to_thread(
+            fidelity_diags = [] if ihcg_ev.get("claimless") else await asyncio.to_thread(
                 verify_claim_fidelity,
                 ledger,
                 ihcg_ev.get("obligations") or [],
@@ -3124,8 +3144,8 @@ async def generate_plan_with_feasibility(question: str,
                     "planner_error": "combined planner returned no blueprint object"}
         raise RuntimeError("research plan synthesis failed: no blueprint object in response")
     try:
-        bp = await _finish_planned_blueprint(bp_raw, question, fallback=fallback, complete=llm_formalizer or llm_complete, repair_complete=llm_fast or llm_formalizer)
-    except Exception as exc:
+        bp = await _finish_planned_blueprint(bp_raw, question, fallback=fallback, complete=llm_formalizer or llm_complete, repair_complete=llm_fast or llm_formalizer, question_kind=question_kind)
+    except (ValueError, SyntaxError) as exc:
         from .formalization import FormalizationError
         if isinstance(exc, FormalizationError): raise
         if fallback:
@@ -3159,7 +3179,7 @@ async def generate_plan_with_feasibility(question: str,
                 bp_raw2 = data_retry2
         if not isinstance(bp_raw2, dict):
             raise
-        bp = await _finish_planned_blueprint(bp_raw2, question, fallback=False, complete=llm_formalizer or llm_complete, repair_complete=llm_fast or llm_formalizer)
+        bp = await _finish_planned_blueprint(bp_raw2, question, fallback=False, complete=llm_formalizer or llm_complete, repair_complete=llm_fast or llm_formalizer, question_kind=question_kind)
     bp_dict = _reconcile_time_horizon(bp.model_dump(), question, evidence)
     bp_dict["research_prompt"] = question
     # Tier-0 deterministic contract alignment autofix BEFORE running validation checks (0 tokens)
@@ -3211,16 +3231,20 @@ async def generate_plan_with_feasibility(question: str,
                         if not isinstance(bp_fix, dict) and isinstance(data_fix.get("contracts"), list) and data_fix.get("title"):
                             bp_fix = data_fix
                     if isinstance(bp_fix, dict):
-                        bp2 = await _finish_planned_blueprint(bp_fix, question, fallback=fallback, complete=llm_formalizer or llm_complete, repair_complete=llm_fast or llm_formalizer)
+                        bp2 = await _finish_planned_blueprint(bp_fix, question, fallback=fallback, complete=llm_formalizer or llm_complete, repair_complete=llm_fast or llm_formalizer, question_kind=question_kind)
                         bp_dict = _reconcile_time_horizon(bp2.model_dump(), question, evidence)
                         bp_dict["research_prompt"] = question
                         bp_dict = _autofix_blueprint_contract_alignment(bp_dict, question)
-                except Exception as error:  # noqa: BLE001
+                except (LLMProviderError, ValueError, SyntaxError) as error:
                     from .formalization import FormalizationError
                     if isinstance(error, FormalizationError): raise
-    except Exception as error:  # noqa: BLE001
+                    await _emit_plan_progress(progress_cb, "blueprint_alignment_repair_failed",
+                        "Blueprint alignment repair failed.", error_type=type(error).__name__)
+    except (ValueError, SyntaxError) as error:
         from .formalization import FormalizationError
         if isinstance(error, FormalizationError): raise
+        await _emit_plan_progress(progress_cb, "blueprint_alignment_audit_failed",
+            "Blueprint alignment audit failed.", error_type=type(error).__name__)
     await _emit_plan_progress(
         progress_cb,
         "blueprint_parse_validation",
@@ -3370,7 +3394,6 @@ async def request_healing_directives(llm_complete: Callable[[str], Any], *,
                                      failure: str,
                                      pinned_functions: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
     """Ask the LLM for structured healing directives only (never source code)."""
-    import asyncio
     import inspect
     from ..llm.telemetry import llm_call_context
 

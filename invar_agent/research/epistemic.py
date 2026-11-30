@@ -80,6 +80,8 @@ def incomplete_certificate(run_id, hypothesis, reason, *, diagnostics=None):
 def parse_run_certificate(raw):
     if hasattr(raw, "model_dump"): raw = raw.model_dump(mode="json")
     if isinstance(raw, str): raw = json.loads(raw)
+    if not isinstance(raw, Mapping):
+        raise ValueError("Vault certificate must be an object")
     if raw.get("schema_version") == "computation_no_claim.v1":
         from .claims import ComputationCertificate, verify_computation_certificate
         certificate = ComputationCertificate.model_validate_json(json.dumps(raw, allow_nan=False))
@@ -116,8 +118,12 @@ def compile_blueprint_ihcg(blueprint,*,stage=1):
     pack = blueprint.ihcg_evidence
     if not pack: return None
     root = {key:value for key,value in pack.items() if key not in {"extensions","execution","notes"}}
-    prompt = blueprint.research_prompt or blueprint.falsifiable_hypothesis
+    prompt = blueprint.research_prompt or ""
     graph = compile_ingest_ihcg(prompt, **root)
+    if graph.claimless:
+        if stage != 1 or pack.get("extensions"):
+            raise ValueError("claimless computation must have a single evidence stage")
+        return graph
     graphs = [graph]
     for extension in pack.get("extensions",()):
         graph = m.IhcgCompiler().extend_stage(graph,prompt,extension["evidence"],extension["domain"],extension["archetype"])
@@ -259,6 +265,8 @@ class ExecutionEvidence:
 
 
 def evaluate_execution(blueprint, graph, evidence, *, executable_digest, vault, attempt, precision_refined, preserved):
+    if graph.claimless:
+        raise ValueError("claimless computation cannot produce a meaningfulness certificate")
     if not isinstance(evidence, ExecutionEvidence) or evidence.executable_digest != executable_digest:
         raise ValueError("execution evidence does not describe this executable")
     claims = tuple(o.expression for o in graph.obligations if o.obligation_class == "HYPOTHESIS_TARGET")

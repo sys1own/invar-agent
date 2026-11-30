@@ -34,6 +34,10 @@ def _make_verified_vault_run(tmp_path: Path, monkeypatch, *, certified_valid_dom
     run_id = "example_r4_ov"
     root = tmp_path / ".invar" / "research_vault" / run_id
     shutil.copytree(FIXTURE, root)
+    metadata_path = root / "metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["run_id"] = run_id
+    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     code = (root / "unified_module.py").read_text(encoding="utf-8")
     code = code.replace(
         "    if not math.isfinite(buf.data[0]) or buf.data[0] > 0.001:\n        buf.data[0] = 0.001\n",

@@ -141,9 +141,13 @@ def load_vault_bundle(workspace_root: Path, run_id: str) -> CanonicalResearchIR:
             f"Vault entry {run_id!r} is missing mandatory manifest.json",
         )
     try:
-        verify_vault_manifest(root)
-    except VaultIntegrityError as error:
+        manifest = verify_vault_manifest(root)
+    except (VaultIntegrityError, OSError) as error:
+        if not isinstance(error, VaultIntegrityError):
+            raise IngestionError("VAULT_BUNDLE_INVALID", str(error)) from error
         raise IngestionError(error.code, error.message) from error
+    if manifest.get("run_id") != run_id:
+        raise IngestionError("VAULT_CERTIFICATE_MISMATCH", run_id)
     try:
         texts = {name: (root/name).read_text(encoding='utf-8') for name in ('metadata.json','blueprint.json','unified_module.py','report.md')}
         metadata, blueprint = json.loads(texts['metadata.json']), json.loads(texts['blueprint.json'])
@@ -153,8 +157,12 @@ def load_vault_bundle(workspace_root: Path, run_id: str) -> CanonicalResearchIR:
         raw_certificate = json.loads(certificate_path.read_text(encoding='utf-8'))
     except (OSError, ValueError) as error:
         raise IngestionError('VAULT_CERTIFICATE_INVALID', str(error)) from error
-    # If manifest.json was absent (pre-v2 vault), still verify metadata certificate consistency
-    # and require full certificate artifact binding.
+    if not isinstance(metadata, dict) or not isinstance(blueprint, dict):
+        raise IngestionError("VAULT_BUNDLE_INVALID", "Expected metadata and blueprint objects")
+    if metadata.get("run_id") not in (None, "", run_id):
+        raise IngestionError("VAULT_BUNDLE_INVALID", "Vault metadata run identity mismatch")
+    if metadata.get("meaningfulness_certificate") not in (None, raw_certificate):
+        raise IngestionError("VAULT_CERTIFICATE_MISMATCH", run_id)
     certificates = {}
     certified_valid_domain = None
     try:

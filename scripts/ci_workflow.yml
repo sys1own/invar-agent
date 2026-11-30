@@ -28,6 +28,9 @@ jobs:
           python -m pip install -e ".[dev,ingest,scientific]"
           maturin develop --release
 
+      - name: Check Python undefined names
+        run: ruff check --select F821 invar_agent/
+
       - name: Run Rust native tests
         working-directory: invar_agent/_native
         run: cargo test

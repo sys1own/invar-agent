@@ -1,11 +1,14 @@
 """Deterministic lowering from sealed `SciIR` (`CanonicalResearchIR`) to Builder Studio UAST."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional, TYPE_CHECKING
 
 from invar_agent.ir.function_registry import FUNCTION_REGISTRY, lower_nary_binary_tree
 from invar_agent.ir.ihcg_bridge import SealedSciIR, seal_sciir_ihcg
 from invar_agent.ir.schema import SciIR, SlotRole
+
+if TYPE_CHECKING:
+    from invar_agent.research.meaningfulness import ForcingSchedule
 
 
 def lower_sciir_to_builder_uast(
@@ -549,6 +552,7 @@ def sciir_to_research_blueprint(
     *,
     user_prompt: str,
     title: str = "",
+    question_kind: str = "MIXED",
 ) -> dict[str, Any]:
     """ARCH-001: Deterministically derive a ResearchBlueprint dict from a SealedSciIR.
 
@@ -557,6 +561,7 @@ def sciir_to_research_blueprint(
     """
     import re as _re
     from invar_agent.research.claim_ledger import extract_claim_ledger, reconcile_si_horizon
+    from invar_agent.research.formal_evidence import bind_obligation_provenance
 
     ir = sealed.ir
     symbols_sorted = sorted(ir.symbols, key=lambda x: (x.slot_index, x.name))
@@ -765,14 +770,16 @@ def sciir_to_research_blueprint(
             expr_t = indicator_predicates[lhs_txt.strip()]
         else:
             expr_t = f"{lhs_txt} {ob.comparator} {rhs_txt}"
-        if ob.quantifier.upper() in {"EXISTS", "BOUNDARY", "FORALL"}:
-            q_mode = ob.quantifier.upper()
-        ihcg_obligations.append({
+        grounded = bind_obligation_provenance(user_prompt, {
             "id": ob.id,
             "expression": expr_t,
-            "obligation_class": "HYPOTHESIS_TARGET",
-            "prompt_quote": expr_t,
-        })
+            "provenance": ob.provenance.model_dump(mode="json") if ob.provenance else None,
+        }, question_kind=question_kind)
+        ihcg_obligations.append(grounded)
+        if grounded["obligation_class"] != "HYPOTHESIS_TARGET":
+            continue
+        if ob.quantifier.upper() in {"EXISTS", "BOUNDARY", "FORALL"}:
+            q_mode = ob.quantifier.upper()
         invariants.append({
             "variable_name": ob.id,
             "assertion": _to_state_expr(expr_t),
@@ -830,6 +837,7 @@ def sciir_to_research_blueprint(
             "quantifier_mode": q_mode,
             "mechanism_parameters": mechanism_params[:2],
             "obligations": ihcg_obligations,
+            "claimless": not any(ob["obligation_class"] == "HYPOTHESIS_TARGET" for ob in ihcg_obligations),
         },
     }
 
@@ -843,7 +851,9 @@ def sciir_to_research_blueprint(
         "blueprint_id": ir.ir_id[:32],
         "title": title or getattr(ir, "title", None) or ir.ir_id,
         "research_prompt": user_prompt,
-        "falsifiable_hypothesis": " and ".join(ob["expression"] for ob in ihcg_obligations) or user_prompt[:200],
+        "falsifiable_hypothesis": " and ".join(
+            ob["expression"] for ob in ihcg_obligations if ob["obligation_class"] == "HYPOTHESIS_TARGET"
+        ) or user_prompt[:200],
         "search_queries": [derived_query],
         "variable_map": slot_map,
         "code_template": kernel_code,

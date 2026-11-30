@@ -13,7 +13,7 @@ def graph(claim="x >= 0", *, equations=None, mode="FORALL", domain=None, archety
     domain = domain or {"x": [-1, 1]}
     evidence = dict(slots=[dict(slot_idx=i, symbol=s, si_dim=(dimensions or {}).get(s, [0]*7), role=(roles or {}).get(s, "DYNAMIC_STATE")) for i, s in enumerate(domain)],
         equations={k: dict(expression=v, si_dim=[0]*7) for k, v in (equations if equations is not None else {"constraint": "x == x"}).items()},
-        environmental_assumptions=list(environment), obligations=[dict(id="h", expression=claim, obligation_class="HYPOTHESIS_TARGET", prompt_quote=claim, prompt_span=[0, len(claim)])], quantifier_mode=mode)
+        environmental_assumptions=list(environment), obligations=[dict(id="h", expression=claim, obligation_class="HYPOTHESIS_TARGET", prompt_quote=claim, prompt_span=[0, len(claim)], provenance=dict(origin="USER_PROMPT", span=[0, len(claim)], quote=claim))], quantifier_mode=mode)
     return m.IhcgCompiler().compile_from_prompt(claim, evidence, domain, archetype)
 
 
@@ -252,8 +252,7 @@ def test_vault_loader_accepts_only_matching_receipted_signatures(tmp_path):
     vault.records = [dict(run_id="prior", canonical_signature=signature.model_dump(mode="json"))]
     assert u.load_verified_vault_entries(vault)[0].run_id == "prior"
     path.write_text(certificate.model_copy(update={"blake3_receipt": "0"*64}).model_dump_json(), encoding="utf-8")
-    with pytest.raises(ValueError, match="receipt"):
-        u.load_verified_vault_entries(vault)
+    assert u.load_verified_vault_entries(vault) == ()
 
 
 def test_native_binding_order_above_ten_dimensions_with_and_without_unused_axes():

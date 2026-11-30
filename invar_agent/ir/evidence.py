@@ -18,13 +18,14 @@ from invar_agent.ir.ihcg_bridge import (
 
 
 class AbsorbingVerdictState(str, Enum):
-    """The 6 provably total absorbing terminal states of Invar-Agent vNext."""
+    """The absorbing terminal states of Invar-Agent vNext."""
 
     VERIFIED = "VERIFIED"
     FALSIFIED = "FALSIFIED"
     REFUTED_FEASIBILITY = "REFUTED_FEASIBILITY"
     INCONCLUSIVE_BUDGET = "INCONCLUSIVE_BUDGET"
     INCONCLUSIVE_ILL_POSED = "INCONCLUSIVE_ILL_POSED"
+    INTERNAL_FAULT = "INTERNAL_FAULT"
     FRONTIER_RESCUED_SHBT = "FRONTIER_RESCUED_SHBT"
 
 
@@ -45,6 +46,7 @@ class InconclusiveReasonCode(str, Enum):
     KERNEL_COMPILATION_FAULT = "KERNEL_COMPILATION_FAULT"
     EXECUTION_BUDGET_EXHAUSTED = "EXECUTION_BUDGET_EXHAUSTED"
     UNHANDLED_BOUNDARY_EXCEPTION = "UNHANDLED_BOUNDARY_EXCEPTION"
+    INTERNAL_FAULT = "INTERNAL_FAULT"
 
 
 class EvidenceRecord(BaseModel):

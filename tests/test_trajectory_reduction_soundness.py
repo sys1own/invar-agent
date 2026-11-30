@@ -9,6 +9,7 @@ from invar_agent.ir.schema import (
     FrozenSymbolTable,
     IntervalBound,
     ModelBodyDraft,
+    ObligationProvenance,
     OdePdeConfig,
     RawEquationDraft,
     RawObligationDraft,
@@ -26,6 +27,9 @@ from invar_agent.schemas.research import ResearchBlueprint
 
 def _build_abc_chain_blueprint(quantifier: str, comparator: str, rhs: str) -> dict:
     """Build A -> B -> C chain (k1=1, k2 in [0.5, 1.5], t in [0, 10]) with B_max = TRAJECTORY_MAX(B)."""
+    quote = f"B_max {comparator} {rhs}"
+    prompt = f"A -> B -> C chain peak B_max over 10 s: {quantifier} {quote}"
+    start = prompt.index(quote)
     dimless = SiDimension.dimensionless()
     rate_dim = SiDimension(exponents=[(0, 1), (0, 1), (-1, 1), (0, 1), (0, 1), (0, 1), (0, 1)], unit_label="1/s")
     table = FrozenSymbolTable(
@@ -104,16 +108,20 @@ def _build_abc_chain_blueprint(quantifier: str, comparator: str, rhs: str) -> di
                 lhs_text="B_max",
                 comparator=comparator,
                 rhs_text=rhs,
+                provenance=ObligationProvenance(
+                    origin="USER_PROMPT", span=(start, start + len(quote)),
+                    quote=quote, thresholds=(rhs,),
+                ),
             )
         ],
         config=OdePdeConfig(t_span=(0.0, 10.0), sample_points=200),
     )
-    outcome = scope_check_and_lower(table, body, user_prompt="A -> B -> C chain peak B_max over 10 s")
+    outcome = scope_check_and_lower(table, body, user_prompt=prompt)
     assert outcome.ok, f"scope_check failed: {outcome.diagnostics}"
     assert outcome.sci_ir is not None
     assert outcome.sci_ir.observables[0].reduction == "TRAJECTORY_MAX"
     sealed = seal_sciir_ihcg(outcome.sci_ir)
-    bp = sciir_to_research_blueprint(sealed, user_prompt="A -> B -> C chain peak B_max over 10 s")
+    bp = sciir_to_research_blueprint(sealed, user_prompt=prompt)
     assert bp["ihcg_evidence"]["evidence"]["equations"]["B_max"]["kind"] == "TRAJECTORY_MAX"
     bmax_slot = next(s for s in bp["ihcg_evidence"]["evidence"]["slots"] if s["symbol"] == "B_max")
     assert bmax_slot["semantic_tag"] == 252

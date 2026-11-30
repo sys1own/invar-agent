@@ -14,6 +14,8 @@ from typing import Any, Iterable, Literal, Optional, Union
 
 from pydantic import Field, create_model, model_validator
 
+from ..ir.schema import ObligationProvenance
+
 from . import meaningfulness as m
 from .blueprint_compiler import BlueprintDiagnostic, compile_and_preflight_blueprint
 from .expr_frontend import normalize_expression as _fe_normalize
@@ -162,14 +164,15 @@ class QuantifierBinderInput(m.StrictModel):
 class TypedObligationInput(m.StrictModel):
     id: str = Field(min_length=1)
     predicate: dict[str, Any] = Field(min_length=1)
-    obligation_class: Literal["HYPOTHESIS_TARGET", "CONSERVATION_GUARD", "STAGE_COUPLING"]
+    obligation_class: Literal["HYPOTHESIS_TARGET", "CONSERVATION_GUARD", "STAGE_COUPLING", "AUXILIARY"]
+    provenance: ObligationProvenance | None = None
     prompt_quote: str = ""
     prompt_span: Optional[tuple[int, int]] = None
 
 
 def _evidence_pack_model():
     names = ('slots', 'equations', 'quantifier_mode', 'mechanism_parameters',
-             'control_values', 'perturbation_target', 'mc_difference_bounds', 'assumptions_ledger')
+             'control_values', 'perturbation_target', 'mc_difference_bounds', 'assumptions_ledger', 'claimless')
     fields: dict[str, Any] = {
         name: (m.IhcgGraph.model_fields[name].annotation, copy.deepcopy(m.IhcgGraph.model_fields[name]))
         for name in names
@@ -314,6 +317,7 @@ async def _targeted_field_repair(
     caller,
     *,
     question: str,
+    question_kind: str = "MIXED",
     max_attempts: int = 2,
 ) -> Optional[Any]:
     """Run bounded per-field repair before whole-pack retries.
@@ -403,7 +407,7 @@ async def _targeted_field_repair(
 
         if not guard_failures and applied == len(repairable):
             recheck = compile_and_preflight_blueprint(
-                blueprint, candidate_pack, question=question, run_z3_preflight=True
+                blueprint, candidate_pack, question=question, run_z3_preflight=True, question_kind=question_kind
             )
             if recheck.ok:
                 return recheck
@@ -418,7 +422,7 @@ async def _targeted_field_repair(
     return None
 
 
-async def formalize_blueprint(question, blueprint, complete, *, repair_complete=None):
+async def formalize_blueprint(question, blueprint, complete, *, repair_complete=None, question_kind="MIXED"):
     from ..llm.telemetry import llm_call_context
     from .planner import _FORMAL_EXAMPLE_PACK, _FORMAL_EXAMPLE_PROMPT, _extract_json, _parse_planned_blueprint, compute_healing_error_fingerprint
     example = copy.deepcopy(_FORMAL_EXAMPLE_PACK)
@@ -484,7 +488,8 @@ async def formalize_blueprint(question, blueprint, complete, *, repair_complete=
         'Quantified example: "for all R0 in [2,4], Reff<1" -> `quantifier_mode="BOUNDARY"`, `domain={"R0":[2,4],...}`, '
         '`quantifier_binders=[{"symbol":"R0","lo":2,"hi":4,"lo_open":false,"hi_open":false}]`, '
         'and obligation `{"id":"h0","expression":"Reff < 1","obligation_class":"HYPOTHESIS_TARGET"}` (bare inequality, never "For all ..."). '
-        'Optional provenance: set `prompt_quote` to a brief quote or summary of the user claim (never blocks on paraphrasing). '
+        'Each user claim requires `provenance` with origin USER_PROMPT, span [start,end] into the NFC-normalized original request, '
+        'the exact quote, and thresholds as verbatim numeric strings. Never fabricate a claim for a compute-only request. '
         'Preserve strict criteria exactly: x < 1 must not become x < 1 - epsilon.\n'
         'JSON schema derived from the compiler models:\n' + json.dumps(judgment_json_schema()) +
         '\nWorked example (unrelated; blueprint has typed dimensionless x,y):\n' + _FORMAL_EXAMPLE_PROMPT + '\n' + json.dumps(example) +
@@ -517,7 +522,9 @@ async def formalize_blueprint(question, blueprint, complete, *, repair_complete=
             if 'extensions' in pack:
                 raise ValueError('ihcg_evidence.extensions: evidence-only formalization cannot add stage extensions')
             # Layer 3 Tier-0 Deterministic Blueprint Compiler & Preflight Gate
-            preflight = compile_and_preflight_blueprint(blueprint, pack, question=question, run_z3_preflight=True)
+            preflight = compile_and_preflight_blueprint(
+                blueprint, pack, question=question, run_z3_preflight=True, question_kind=question_kind
+            )
             if not preflight.ok:
                 # Step 4: targeted per-field repair (max 2 attempts, meaning-locked) before whole-pack retry
                 repaired = await _targeted_field_repair(
@@ -526,6 +533,7 @@ async def formalize_blueprint(question, blueprint, complete, *, repair_complete=
                     preflight.diagnostics,
                     repair_complete or complete,
                     question=question,
+                    question_kind=question_kind,
                     max_attempts=2,
                 )
                 if repaired is not None and repaired.ok:

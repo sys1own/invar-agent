@@ -24,8 +24,8 @@ def blueprint(*, formal=True, assertion="state[0] >= 0.5"):
     claim = "x >= 0.5"
     evidence = dict(slots=[dict(slot_idx=0, symbol="x", si_dim=[0]*7, role="DYNAMIC_STATE")],
         equations={"law": dict(expression="x <= 0", si_dim=[0]*7)}, environmental_assumptions=[],
-        obligations=[dict(id="h", expression=claim, obligation_class="HYPOTHESIS_TARGET", prompt_quote=claim, prompt_span=[0,len(claim)])], quantifier_mode="FORALL")
-    return ResearchBlueprint(blueprint_id="epistemic_test", title="Epistemic pipeline test", falsifiable_hypothesis=claim,
+        obligations=[dict(id="h", expression=claim, obligation_class="HYPOTHESIS_TARGET", prompt_quote=claim, prompt_span=[0,len(claim)], provenance=dict(origin="USER_PROMPT", span=[0,len(claim)], quote=claim))], quantifier_mode="FORALL")
+    return ResearchBlueprint(blueprint_id="epistemic_test", title="Epistemic pipeline test", falsifiable_hypothesis=claim, research_prompt=claim,
         search_queries=[], code_template="def simulation_step(buf, dt):\n    buf.data[0] = buf.data[0]-dt\n",
         variable_map={"x":0}, contracts=[dict(contract_id="c1", target_backend="cpp", initial_state=[1.0], steps=2,
             invariants=[dict(variable_name="x", assertion=assertion)])], max_feedback_rounds=1,

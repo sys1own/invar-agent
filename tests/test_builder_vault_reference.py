@@ -46,6 +46,10 @@ def _stub_legacy_vault_certificate(monkeypatch):
 def bundle(tmp_path, *, coherent=False):
     root = tmp_path/'.invar/research_vault/example'
     shutil.copytree(FIXTURE, root)
+    metadata_path = root / 'metadata.json'
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata['run_id'] = root.name
+    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     (root / 'meaningfulness_certificate.json').write_text(
         json.dumps({"run_id": "example", "epistemic_verdict": "VERIFIED_DISCOVERY"}),
         encoding="utf-8",

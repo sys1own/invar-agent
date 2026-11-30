@@ -480,7 +480,10 @@ class ResearchVaultManager:
             if not directory.is_dir():
                 continue
             run_id = directory.name
-            meta = self._read_metadata(directory)
+            try:
+                meta = self._read_metadata(directory)
+            except (OSError, ValueError):
+                continue
             has_artifacts = any((directory / name).is_file()
                                 for name in ("report.md", "blueprint.json",
                                              "unified_module.py"))
@@ -543,9 +546,14 @@ class ResearchVaultManager:
         path = directory / "metadata.json"
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
+            if (directory / "meaningfulness_certificate.json").is_file():
+                raise ValueError("Vault certificate without metadata")
             return None
-        if not isinstance(data, dict): return None
+        if not isinstance(data, dict):
+            raise ValueError("Vault metadata must be an object")
+        if data.get("run_id") not in (None, "", directory.name):
+            raise ValueError("Vault metadata run identity mismatch")
         raw_certificate = data.get("meaningfulness_certificate")
         certificate_path = directory/"meaningfulness_certificate.json"
         if certificate_path.is_file():
@@ -569,7 +577,14 @@ class ResearchVaultManager:
         for directory in sorted(self.root.iterdir(), key=lambda p: p.name):
             if not directory.is_dir():
                 continue
-            meta = self._read_metadata(directory) or {"run_id": directory.name}
+            try:
+                if (directory / "manifest.json").is_file() or (directory / "meaningfulness_certificate.json").is_file():
+                    manifest = verify_vault_manifest(directory)
+                    if manifest["run_id"] != directory.name:
+                        raise ValueError("Vault manifest run identity mismatch")
+                meta = self._read_metadata(directory) or {"run_id": directory.name}
+            except (OSError, ValueError, KeyError):
+                meta = {"run_id": directory.name, "status": "INTEGRITY_ERROR"}
             meta = dict(meta)
             meta["run_id"] = meta.get("run_id") or directory.name
             meta["has_report"] = (directory / "report.md").is_file()
@@ -577,7 +592,7 @@ class ResearchVaultManager:
             runs.append(meta)
         runs.sort(key=lambda m: str(m.get("created_at", "")), reverse=True)
         for meta in runs:
-            meta["snippet"] = self._snippet(meta["run_id"], limit=180)
+            meta["snippet"] = "" if meta.get("status") == "INTEGRITY_ERROR" else self._snippet(meta["run_id"], limit=180)
         return runs
 
     def _snippet(self, run_id: str, limit: int = 180) -> str:

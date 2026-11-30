@@ -15,7 +15,7 @@ def graph(claim="x > 0", *, env=(), archetype="ODE_PDE", mode="FORALL", equation
     evidence = dict(
         slots=[dict(slot_idx=i, symbol=s, si_dim=[0]*7, role=role) for i, (s, role) in enumerate((("x", "DYNAMIC_STATE"), ("k", "CONTROL_PARAM")))],
         equations={"dx": dict(expression=equation, si_dim=[0]*7)}, environmental_assumptions=list(env),
-        obligations=[dict(id="target", expression=claim, obligation_class="HYPOTHESIS_TARGET", prompt_quote=claim, prompt_span=[0, len(claim)])],
+        obligations=[dict(id="target", expression=claim, obligation_class="HYPOTHESIS_TARGET", prompt_quote=claim, prompt_span=[0, len(claim)], provenance=dict(origin="USER_PROMPT", span=[0, len(claim)], quote=claim))],
         quantifier_mode=mode, mechanism_parameters=["k"], control_values={"k": 1.0}, mc_difference_bounds=mc_bounds,
     )
     return m.IhcgCompiler().compile_from_prompt(claim, evidence, {"x": [-2, 2], "k": [0, 1]}, archetype)
@@ -47,10 +47,10 @@ def test_ihcg_quote_binding_seal_and_mutation_detection():
     with pytest.raises(ValueError, match="SEAL_MISMATCH"):
         m.verify_claim_nontriviality(g, ["x > 0"])
     source = graph().model_dump(mode="json", exclude={"omega", "archetype", "h_ihcg"})
-    source["obligations"][0]["prompt_quote"] = "wrong"
-    # Non-blocking provenance: mismatched prompt_quote drops prompt_span without blocking deterministic sealing.
+    source["obligations"][0]["provenance"]["quote"] = "wrong"
+    # A mismatched quote removes the hypothesis without preventing structural compilation.
     recompiled = m.IhcgCompiler().compile_from_prompt("x > 0", source, {"x": [-2, 2], "k": [0, 1]}, "ODE_PDE")
-    assert recompiled.obligations[0].prompt_span is None
+    assert recompiled.claimless and recompiled.obligations[0].prompt_span is None
     recompiled.assert_sealed()
     with pytest.raises(ValueError): m.solve_query("__import__('os')", {})
     with pytest.raises(ValueError): m.solve_query("x > 0", {"x": [math.nan, 2]})

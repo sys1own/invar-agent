@@ -274,6 +274,25 @@ class EquationSpec(BaseModel):
         return data
 
 
+class ObligationProvenance(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    origin: Literal["USER_PROMPT", "MODEL_DEFAULT"]
+    span: tuple[int, int] | None
+    quote: str = ""
+    thresholds: tuple[str, ...] = ()
+
+    @field_validator("span", mode="before")
+    @classmethod
+    def _integer_offsets(cls, value):
+        if value is not None and (
+            not isinstance(value, (tuple, list)) or len(value) != 2
+            or any(type(offset) is not int for offset in value)
+        ):
+            raise ValueError("span must contain two integer offsets")
+        return value
+
+
 class ObligationSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -283,15 +302,18 @@ class ObligationSpec(BaseModel):
     comparator: Literal["<=", "<", ">=", ">", "=="]
     rhs_expr: ExprNode
     tolerance: float = 1e-6
-    epistemic_origin: str = "USER_PROMPT"
+    epistemic_origin: str = "MODEL_DEFAULT"
     source_text: str = ""
     claim_ids: list[str] = Field(default_factory=list)
+    provenance: ObligationProvenance | None = None
 
     @model_serializer(mode="wrap")
     def _omit_empty_claim_ids(self, handler):
         data = handler(self)
         if not self.claim_ids:
             data.pop("claim_ids", None)
+        if self.provenance is None:
+            data.pop("provenance", None)
         return data
 
     @field_validator("tolerance")
@@ -460,8 +482,9 @@ class RawObligationDraft(BaseModel):
     comparator: Literal["<=", "<", ">=", ">", "=="]
     rhs_text: str
     tolerance: float = 1e-6
-    epistemic_origin: str = "USER_PROMPT"
+    epistemic_origin: str = "MODEL_DEFAULT"
     source_text: str = ""
+    provenance: ObligationProvenance | None = None
 
 
 class ModelBodyDraft(BaseModel):
