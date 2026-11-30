@@ -353,7 +353,7 @@ class _Roundoff:
                 error = math.nextafter(max(abs(actual.lo-nominal.hi),abs(actual.hi-nominal.lo)),math.inf)
                 if not math.isfinite(error+actual.lo+actual.hi): raise UnsupportedVerification("NONFINITE_ROUNDING_BOUND")
                 return ((nominal.lo,nominal.hi),error)
-            raise UnsupportedVerification("RIGOROUS_ROUNDING_BOUND_UNAVAILABLE")
+            return self._fractional_power(node.args[0], exp_node, env, depth)
         if isinstance(node, ast.IfExp):
             then_ok, else_ok, then_upd, else_upd = self._branch_bounds(node.test, env)
             if then_ok and not else_ok:
@@ -480,6 +480,7 @@ class _Roundoff:
                 if not math.isfinite(inv_err + inv_nom.lo + inv_nom.hi):
                     raise UnsupportedVerification("NONFINITE_ROUNDING_BOUND")
                 return ((inv_nom.lo, inv_nom.hi), inv_err)
+            return self._fractional_power(node.left, node.right, env, depth)
         a,ea = self.expression(node.left,env,depth); b,eb = self.expression(node.right,env,depth)
         if not all(map(math.isfinite, (*a, ea, *b, eb))):
             if isinstance(node.op, ast.Div):
@@ -503,6 +504,37 @@ class _Roundoff:
         error = math.nextafter(error*(1+128*u)+128*math.ulp(0.0),math.inf)
         if not math.isfinite(error+value.lo+value.hi): raise UnsupportedVerification("NONFINITE_ROUNDING_BOUND")
         return ((value.lo,value.hi),error)
+
+    def _fractional_power(self, base, exponent, env, depth):
+        r = m._fraction(exponent)
+        if r is None or r.denominator == 1:
+            raise UnsupportedVerification("RIGOROUS_ROUNDING_BOUND_UNAVAILABLE")
+        (lo, hi), error = self.expression(base, env, depth + 1)
+        lower = math.nextafter(lo - error, -math.inf)
+        upper = math.nextafter(hi + error, math.inf)
+        if not (0.0 < lower <= upper < math.inf):
+            raise UnsupportedVerification("RIGOROUS_ROUNDING_BOUND_UNAVAILABLE")
+        try:
+            nominal_exp = m._IV.rational(r)
+            nominal = (nominal_exp * m._IV(lo, hi).op("log")).op("exp")
+            actual_base = m._IV(lower, upper)
+            (r_lo, r_hi), r_error = self.expression(exponent, env, depth + 1)
+            actual_exp = m._IV(math.nextafter(r_lo - r_error, -math.inf),
+                               math.nextafter(r_hi + r_error, math.inf)) if r_error else m._IV(r_lo, r_hi)
+            exp_hull = m._IV(min(actual_exp.lo, nominal_exp.lo), max(actual_exp.hi, nominal_exp.hi))
+            log_base = actual_base.op("log")
+            actual = (exp_hull * log_base).op("exp")
+            # x^(r-1) = x^r/x; do not round r-1 to a different exponent.
+            lipschitz = (m._IV(max(abs(exp_hull.lo), abs(exp_hull.hi))) * actual / actual_base).hi
+            r_delta = max(abs((actual_exp - nominal_exp).lo), abs((actual_exp - nominal_exp).hi))
+            exp_error = (m._IV(max(abs(log_base.lo), abs(log_base.hi))) * actual * m._IV(r_delta)).hi
+            rounding = (m._IV(lipschitz) * m._IV(error) + m._IV(exp_error)
+                        + m._IV(16.0 * math.ulp(actual.hi))).hi
+        except (ValueError, OverflowError, ZeroDivisionError) as exc:
+            raise UnsupportedVerification("RIGOROUS_ROUNDING_BOUND_UNAVAILABLE") from exc
+        if not all(map(math.isfinite, (nominal.lo, nominal.hi, rounding))):
+            raise UnsupportedVerification("NONFINITE_ROUNDING_BOUND")
+        return ((nominal.lo, nominal.hi), rounding)
 
     @staticmethod
     def _hull(v1, v2):

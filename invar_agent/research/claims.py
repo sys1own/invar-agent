@@ -1,9 +1,11 @@
 """Typed claim records, span verification, and sound SMT contradiction detection (UPG-002, UPG-003)."""
 from __future__ import annotations
 
+import ast
 from enum import Enum
 from fractions import Fraction
 import re
+import unicodedata
 from typing import Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -406,6 +408,51 @@ def _parse_obligation_bound(expr: str) -> Optional[tuple[str, str, Fraction]]:
     return None
 
 
+_TRAJECTORY_FUNCTIONALS = {"TRAJECTORY_MAX", "TRAJECTORY_MIN", "TRAJECTORY_PEAK_ABS", "TRAJECTORY_PERIOD"}
+_TEMPORAL_SCOPE = re.compile(
+    r"\b(?:always|ever|never|peaks?|peak[- ]to[- ]peak|windows?|"
+    r"throughout|at any time|at all times|over (?:the |a )?(?:time |entire )?(?:window|trajectory|horizon))\b",
+    re.I,
+)
+_CLAUSE_BREAK = re.compile(r"(?<!\d)\.(?=\s|$)|\.(?=\s+[A-Z]|\s*$)|[;!?\n]")
+
+
+def _uses_trajectory_functional(expression: str, reductions: _Mapping[str, str]) -> bool:
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except SyntaxError:
+        return False
+    targets = {name for name, reduction in reductions.items() if reduction in _TRAJECTORY_FUNCTIONALS}
+    comparisons = [node for node in ast.walk(tree) if isinstance(node, ast.Compare)]
+    return bool(comparisons) and all(
+        all(any(isinstance(operand, ast.Name) and operand.id in targets for operand in (lhs, rhs))
+            for lhs, rhs in zip([cmp.left, *cmp.comparators], cmp.comparators))
+        for cmp in comparisons
+    )
+
+
+def check_bound_temporal_scope(prompt, obligations, temporal_reductions):
+    """Apply the temporal-scope check to already grounded, verbatim obligations."""
+    prompt = unicodedata.normalize("NFC", prompt)
+    breaks = list(_CLAUSE_BREAK.finditer(prompt))
+    diagnostics = []
+    for ob in obligations:
+        if ob.get("obligation_class") != "HYPOTHESIS_TARGET" or not ob.get("prompt_span"):
+            continue
+        start, end = ob["prompt_span"]
+        left = max((match.end() for match in breaks if match.end() <= start), default=0)
+        right = min((match.start() for match in breaks if match.start() >= end), default=len(prompt))
+        if _TEMPORAL_SCOPE.search(prompt[left:right]) and not _uses_trajectory_functional(
+            ob["expression"], temporal_reductions
+        ):
+            diagnostics.append({
+                "code": "CLAIM_TEMPORAL_SCOPE_UNBOUND",
+                "claim_id": ob.get("id"),
+                "message": "Temporal claim requires a trajectory functional, not a final-value expression.",
+            })
+    return diagnostics
+
+
 def check_claim_coverage_and_strength(
     prompt: str,
     claims: ClaimSet,
@@ -467,20 +514,14 @@ def check_claim_coverage_and_strength(
             continue
 
         # Temporal scope binding check
-        if rec.time_scope in ("ALWAYS", "EVENTUALLY"):
-            bound_sym = rec.symbol or ""
-            if bound_sym and bound_sym not in t_reds:
-                # Check if any matched obligation references a symbol with a trajectory reduction
-                has_red = any(
-                    any(ts in str(ob.get("expression", "")) for ts in t_reds)
-                    for ob in matched_obs
-                )
-                if not has_red:
-                    diags.append({
-                        "code": "CLAIM_TEMPORAL_SCOPE_UNBOUND",
-                        "claim_id": rec.id,
-                        "message": f"Claim {rec.id!r} has time_scope={rec.time_scope} without a trajectory reduction observable.",
-                    })
+        if (rec.time_scope in ("ALWAYS", "EVENTUALLY", "WINDOW") or _TEMPORAL_SCOPE.search(rec.span.quote)) and not all(
+            _uses_trajectory_functional(str(ob.get("expression", "")), t_reds) for ob in matched_obs
+        ):
+            diags.append({
+                "code": "CLAIM_TEMPORAL_SCOPE_UNBOUND",
+                "claim_id": rec.id,
+                "message": f"Claim {rec.id!r} requires a trajectory reduction observable.",
+            })
 
         # Exact rational CLAIM_WEAKENED check
         if rec.value is not None and rec.relation in (Relation.LT, Relation.LE, Relation.GT, Relation.GE):

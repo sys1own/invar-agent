@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 
 TIME_UNIT_TO_SECONDS: Dict[str, float] = {
@@ -96,6 +96,10 @@ _NUM_RE = r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?"
 _INTERVAL_RE = re.compile(
     rf"\b([A-Za-z][A-Za-z0-9_]{{0,24}})\s*(?:in|∈)\s*\[\s*({_NUM_RE})\s*,\s*({_NUM_RE})\s*\]"
 )
+_PROSE_INTERVAL_RE = re.compile(
+    rf"\b([A-Za-z][A-Za-z0-9_]{{0,24}})\s+(?:between\s+({_NUM_RE})\s+and\s+({_NUM_RE})|"
+    rf"from\s+({_NUM_RE})\s+to\s+({_NUM_RE}))\b"
+)
 
 _PINNED_ASSIGN_RE = re.compile(
     rf"\b([A-Za-z][A-Za-z0-9_]{{0,24}})\s*=\s*({_NUM_RE})\s*(?:/\s*(day|days|hr|hour|hours|min|s|sec|yr|year|years)\b|(K|kg|m|s|W|J|Pa|Hz|V|mV|mol|F/m\^?2|W/\(m\^?2\*?K\)|GtC|%))?"
@@ -140,6 +144,11 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
                 ledger.intervals[sym] = (lo, hi)
         except ValueError:
             pass
+    for match in _PROSE_INTERVAL_RE.finditer(text):
+        name, lower, upper, from_value, to_value = match.groups()
+        lo, hi = float(lower or from_value), float(upper or to_value)
+        if math.isfinite(lo) and math.isfinite(hi) and lo < hi:
+            ledger.intervals.setdefault(name, (lo, hi))
 
     for m_as in _PINNED_ASSIGN_RE.finditer(text):
         sym = m_as.group(1)
@@ -233,22 +242,15 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
     return ledger
 
 
-def pin_user_literals_in_domain(
-    ledger: ClaimLedger,
-    domain: Mapping[str, Sequence[float]],
-) -> Dict[str, List[float]]:
-    """Pin user-fixed prompt values to immutable point domains `[v, v]` (BUG-026).
-
-    Never widens a user-fixed value (like `T_hot = 600 K` or `gamma = 0.1/day`)
-    into an arbitrary interval.
-    """
-    out: Dict[str, List[float]] = {k: [float(v[0]), float(v[1])] for k, v in domain.items()}
+def user_locked_constants(ledger: ClaimLedger, symbols: Iterable[str]) -> Dict[str, float]:
+    """Resolve only user-fixed scalar inputs, without consulting a candidate box."""
     pinned_by_sym: Dict[str, PinnedLiteral] = {}
     for lit in ledger.pinned_literals:
         pinned_by_sym.setdefault(lit.symbol, lit)
         pinned_by_sym.setdefault(lit.symbol.lower(), lit)
 
-    for sym, bounds in list(out.items()):
+    locked = {}
+    for sym in symbols:
         if sym in ledger.intervals:
             continue
         lit = pinned_by_sym.get(sym) or pinned_by_sym.get(sym.lower())
@@ -258,13 +260,16 @@ def pin_user_literals_in_domain(
             lit = pinned_by_sym.get(base) or pinned_by_sym.get(base.lower())
         if lit is None:
             continue
-        lo, hi = bounds[0], bounds[1]
-        # Pin if the LLM widened around either the raw value or the SI-converted value
-        for candidate in (lit.si_value, lit.value):
-            if lo <= candidate <= hi and hi > lo:
-                out[sym] = [candidate, candidate]
-                break
-    return out
+        locked[sym] = lit.si_value
+    return locked
+
+
+def pin_user_literals_in_domain(
+    ledger: ClaimLedger, domain: Mapping[str, Sequence[float]],
+) -> Dict[str, List[float]]:
+    locked = user_locked_constants(ledger, domain)
+    return {name: [locked[name], locked[name]] if name in locked else list(bounds)
+            for name, bounds in domain.items()}
 
 
 def _inline_static_algebraic_observables(
@@ -350,7 +355,7 @@ def verify_claim_fidelity(
     3. Checks that explicit numeric claim thresholds from the prompt are covered
        by at least one HYPOTHESIS_TARGET obligation.
     """
-    from .meaningfulness import _and, solve_query
+    from .meaningfulness import _and, solve_claim_query
 
     violations: List[ClaimFidelityViolation] = []
     hyp_obs = [
@@ -379,12 +384,18 @@ def verify_claim_fidelity(
             ))
             continue
         try:
-            q_neg = solve_query(_and([*env_list, f"not ({expr})"]), box, witness=True, timeout_ms=800)
+            q_neg = solve_claim_query(_and([*env_list, f"not ({inlined_expr})"]), box, timeout_ms=800)
             if q_neg.status == "UNSAT":
                 violations.append(ClaimFidelityViolation(
                     code="TAUTOLOGICAL_TARGET",
                     message=f"HYPOTHESIS_TARGET {expr!r} is already entailed by domain/environment alone (tautology).",
                     detail={"obligation_id": ob.get("id"), "expression": expr},
+                ))
+            elif q_neg.status != "SAT":
+                violations.append(ClaimFidelityViolation(
+                    code="NONTRIVIALITY_UNDECIDED",
+                    message=f"Nontriviality solver returned {q_neg.status}: {q_neg.reason}",
+                    detail={"obligation_id": ob.get("id"), "expression": expr, "inlined": inlined_expr},
                 ))
         except Exception as exc:
             violations.append(ClaimFidelityViolation(

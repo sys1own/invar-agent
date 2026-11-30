@@ -472,6 +472,7 @@ class RawEquationDraft(BaseModel):
     target: str
     expr_text: str
     reduction: Optional[Literal["TRAJECTORY_MAX", "TRAJECTORY_MIN", "TRAJECTORY_FINAL"]] = None
+    semantics: EquationSemantics | None = None
 
 
 class RawObligationDraft(BaseModel):
@@ -585,19 +586,29 @@ def _expr_has_rand(node: Any) -> bool:
 
 
 def derive_archetype(
-    ir: SciIR,
+    ir: SciIR | FrozenSymbolTable,
     requested_analysis: Literal["TIME_EVOLUTION", "EQUILIBRIUM", "SWEEP", "MONTE_CARLO", "ALGEBRAIC"] = "TIME_EVOLUTION",
+    *,
+    draft: ModelBodyDraft | None = None,
 ) -> tuple[Archetype, list[Any]]:
     """UPG-004: Structurally derive canonical Archetype from equations & semantics (first match wins)."""
     from .diagnostics import Diagnostic
 
     diags: list[Diagnostic] = []
-    all_eqs = [*ir.dynamics_or_residuals, *ir.observables]
+    body = draft if draft is not None else ir
+    all_eqs = [*body.dynamics_or_residuals, *body.observables]
+
+    def has_rand(entry):
+        if draft is None:
+            return _expr_has_rand(entry.expr)
+        from .typechecker import parse_sci_expr
+        try:
+            return _expr_has_rand(parse_sci_expr(entry.expr_text))
+        except ValueError:
+            return False
 
     # 1. Any rand node => MONTE_CARLO
-    if any(_expr_has_rand(getattr(eq, "expr", None)) for eq in all_eqs) or any(
-        _expr_has_rand(getattr(lb, "expr", None)) for lb in ir.let_bindings
-    ):
+    if any(has_rand(entry) for entry in [*all_eqs, *body.let_bindings]):
         if ir.archetype != Archetype.MONTE_CARLO:
             diags.append(
                 Diagnostic(
@@ -608,7 +619,7 @@ def derive_archetype(
             )
         return Archetype.MONTE_CARLO, diags
 
-    sems = [getattr(eq, "semantics", None) for eq in ir.dynamics_or_residuals]
+    sems = [eq.semantics for eq in body.dynamics_or_residuals]
     has_deriv = any(s == EquationSemantics.DERIVATIVE for s in sems)
     has_res_or_map = any(s in (EquationSemantics.RESIDUAL, EquationSemantics.MAP) for s in sems)
     all_assign = bool(sems) and all(s == EquationSemantics.ASSIGN for s in sems)
@@ -647,7 +658,7 @@ def derive_archetype(
     if ir.archetype in (Archetype.ODE_PDE, Archetype.FIXED_POINT):
         return ir.archetype, diags
     state_names = {s.name for s in ir.symbols if s.role == SlotRole.STATE}
-    if any(eq.target in state_names for eq in ir.dynamics_or_residuals):
+    if any(eq.target in state_names for eq in body.dynamics_or_residuals):
         diags.append(
             Diagnostic(
                 code="EQUATION_SEMANTICS_REQUIRED",

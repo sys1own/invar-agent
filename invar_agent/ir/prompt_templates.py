@@ -33,7 +33,7 @@ CRITICAL RULES:
    - `INDEPENDENT_VAR`: independent variable such as time `t`.
 4. Every missing equation constant, domain bound, or initial condition inferred from scientific literature or physical defaults MUST be transparently logged in `assumptions_ledger`.
 5. Use exact `archetype` from: `ODE_PDE`, `MONTE_CARLO`, `FIXED_POINT`, `PARAM_SWEEP`, `ALGEBRAIC_CLOSURE`.
-6. Use exact `domain` from: `PHYSICS_THERMO`, `BIOCHEM_SYSTEMS`, `CLIMATE_EARTH`, `ECOLOGY_EPIDEM`, `FLUID_CONTINUUM`, `QUANTUM_STATMECH`, `ENGINEERING_CTRL`, `ECON_COMPLEX`.
+6. Use exact `domain` from: `PHYSICS_THERMO`, `BIOCHEM_SYSTEMS`, `CLIMATE_EARTH`, `ECOLOGY_EPIDEM`, `FLUID_CONTINUUM`, `QUANTUM_STATMECH`, `ENGINEERING_CTRL`, `ECON_COMPLEX`, `MATHEMATICS`.
 7. If conserved stoichiometric pools exist (e.g. `A + B = const`), declare them in `conservation_pools`.
 8. For each symbol's `dimension`, supply `"unit_label"` ONLY (omit `"exponents"` — the compiler computes exact SI exponents in `[M, L, T, I, Theta, N, J]` order from `unit_label`). Use `"1"` for dimensionless quantities.
 
@@ -67,6 +67,8 @@ CRITICAL RULES:
 3. `Chk-ODE-RHS` INVARIANT: `DERIVED_OBSERVABLE` symbols MUST NEVER appear in `let_bindings` or `dynamics_or_residuals`! Use `let_bindings` for shared fluxes/intermediates instead.
 4. Every `STATE` symbol MUST have an entry in `dynamics_or_residuals` with `"target": "<state_name>"`.
 5. Every `DERIVED_OBSERVABLE` symbol MUST have an entry in `observables` with `"target": "<obs_name>"`.
+   Every equation MUST specify `semantics`: DERIVATIVE, RESIDUAL, MAP or ASSIGN, independent of the proposed archetype.
+   Specify `reduction` (TRAJECTORY_MAX, TRAJECTORY_MIN, TRAJECTORY_FINAL, or null). A peak, ever, always, or window claim requires a trajectory reduction, not a final-value expression.
 6. Encode the user's scientific hypothesis FAITHFULLY in `obligations` WITHOUT weakening thresholds or shrinking operating domains. If the claim is physically impossible (e.g. exceeding Carnot efficiency), encode the EXACT claim so the deterministic engine refutes it honestly.
 7. Set `config.kind` to match `archetype` using ONLY that variant's keys:
    - `ODE_PDE` -> `{{"kind": "ode_pde", "t_span": [0.0, 50.0], "sample_points": 200, "rtol": 1e-7, "atol": 1e-10, "preferred_solver": "AUTO", "enable_buckingham_scaling": true}}`
@@ -87,11 +89,11 @@ JSON EXEMPLAR:
     {{"name": "J_net", "expr_text": "k_f * A - k_r * B"}}
   ],
   "dynamics_or_residuals": [
-    {{"target": "A", "expr_text": "-J_net"}},
-    {{"target": "B", "expr_text": "J_net"}}
+    {{"target": "A", "expr_text": "-J_net", "semantics": "DERIVATIVE", "reduction": null}},
+    {{"target": "B", "expr_text": "J_net", "semantics": "DERIVATIVE", "reduction": null}}
   ],
   "observables": [
-    {{"target": "ratio_BA", "expr_text": "B / max(A, 1e-12)"}}
+    {{"target": "ratio_BA", "expr_text": "B / max(A, 1e-12)", "semantics": "ASSIGN", "reduction": "TRAJECTORY_FINAL"}}
   ],
   "obligations": [
     {{"id": "ob_eq_ratio", "quantifier": "FORALL", "lhs_text": "ratio_BA", "comparator": ">=", "rhs_text": "2.0", "tolerance": 1e-3, "provenance": {{"origin":"USER_PROMPT","span":[0,10],"quote":"B/A >= 2.0","thresholds":["2.0"]}}}}

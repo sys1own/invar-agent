@@ -1,6 +1,7 @@
 """Deterministic lowering from sealed `SciIR` (`CanonicalResearchIR`) to Builder Studio UAST."""
 from __future__ import annotations
 
+import ast
 from typing import Any, Optional, TYPE_CHECKING
 
 from invar_agent.ir.function_registry import FUNCTION_REGISTRY, lower_nary_binary_tree
@@ -410,6 +411,11 @@ def emit_python_kernel_from_sciir(ir: SciIR) -> str:
     state_syms = [s for s in symbols_sorted if s.role == SlotRole.STATE]
     state_names = [s.name for s in state_syms]
     state_eqs = {eq.target: eq for eq in ir.dynamics_or_residuals}
+    if ir.archetype.value == "ODE_PDE" and any(
+        eq.semantics not in (None, "DERIVATIVE") or eq.target not in state_names
+        for eq in ir.dynamics_or_residuals
+    ):
+        raise ValueError("ARCHETYPE_EQUATION_MISMATCH: ODE_PDE dynamics must be state derivatives")
 
     # Reject archetype/equation mismatches: PARAM_SWEEP / ALGEBRAIC_CLOSURE cannot
     # assign ODE derivatives directly onto evolving STATE variables.
@@ -547,6 +553,24 @@ def emit_python_kernel_from_sciir(ir: SciIR) -> str:
     return code
 
 
+def sciir_temporal_scope_diagnostics(ir, user_prompt: str, question_kind: str):
+    from invar_agent.research.claims import check_bound_temporal_scope
+    from invar_agent.research.formal_evidence import bind_obligation_provenance
+
+    names = {s.name for s in ir.symbols}
+    obligations = []
+    for ob in ir.obligations:
+        lhs = _render_expr_to_python(ob.lhs_expr, names, for_ihcg=True)
+        rhs = _render_expr_to_python(ob.rhs_expr, names, for_ihcg=True)
+        obligations.append(bind_obligation_provenance(user_prompt, {
+            "id": ob.id,
+            "expression": f"{lhs} {ob.comparator} {rhs}",
+            "provenance": ob.provenance.model_dump(mode="json") if ob.provenance else None,
+        }, question_kind=question_kind))
+    reductions = {obs.target: obs.reduction for obs in ir.observables if obs.reduction}
+    return check_bound_temporal_scope(user_prompt, obligations, reductions)
+
+
 def sciir_to_research_blueprint(
     sealed: SealedSciIR,
     *,
@@ -564,6 +588,13 @@ def sciir_to_research_blueprint(
     from invar_agent.research.formal_evidence import bind_obligation_provenance
 
     ir = sealed.ir
+    temporal = sciir_temporal_scope_diagnostics(ir, user_prompt, question_kind)
+    if temporal:
+        from .diagnostics import Diagnostic, LoweringError
+        raise LoweringError([
+            Diagnostic(code=d["code"], field="obligations", symbol=d["claim_id"], message=d["message"])
+            for d in temporal
+        ])
     symbols_sorted = sorted(ir.symbols, key=lambda x: (x.slot_index, x.name))
     sym_names = {s.name for s in symbols_sorted}
     slot_map = {s.name: idx for idx, s in enumerate(symbols_sorted)}
@@ -580,9 +611,14 @@ def sciir_to_research_blueprint(
     domain: dict[str, list[float]] = {}
     initial_state: list[float] = []
     mechanism_params: list[str] = []
+    control_values: dict[str, float] = {}
 
     ledger = extract_claim_ledger(user_prompt)
-    pinned_syms = {lit.symbol for lit in ledger.pinned_literals} | {lit.symbol.lower() for lit in ledger.pinned_literals}
+    from invar_agent.research.claim_ledger import user_locked_constants
+
+    control_names = {s.name for s in symbols_sorted if s.role in (SlotRole.CONSTANT, SlotRole.CONTROL_PARAM)}
+    locked = user_locked_constants(ledger, control_names)
+    claim_bounds = {name: list(bounds) for name, bounds in ledger.intervals.items() if name in sym_names}
 
     for idx, s in enumerate(symbols_sorted):
         si_dim = [
@@ -590,7 +626,19 @@ def sciir_to_research_blueprint(
             for n, d in s.dimension.exponents
         ]
         ihcg_role = role_map.get(s.role, "CONTROL_PARAM")
-        if s.domain is not None:
+        if s.name in locked or s.role == SlotRole.CONSTANT:
+            init_v = locked[s.name] if s.name in locked else float(s.initial_or_default)
+            domain[s.name] = [init_v, init_v]
+            control_values[s.name] = init_v
+            if s.name in locked:
+                claim_bounds[s.name] = [init_v, init_v]
+        elif s.name in claim_bounds:
+            lo, hi = claim_bounds[s.name]
+            domain[s.name] = [lo, hi]
+            init_v = float(s.initial_or_default)
+            if not lo <= init_v <= hi:
+                init_v = 0.5 * (lo + hi)
+        elif s.domain is not None:
             lo, hi = float(s.domain.lo), float(s.domain.hi)
             if lo > hi:
                 lo, hi = hi, lo
@@ -598,30 +646,16 @@ def sciir_to_research_blueprint(
             init_v = float(s.initial_or_default if s.initial_or_default is not None else 0.5 * (lo + hi))
             if init_v < lo or init_v > hi:
                 init_v = 0.5 * (lo + hi)
-        elif s.role == SlotRole.DERIVED_OBSERVABLE:
-            # Leave DERIVED_OBSERVABLE domain omitted so blueprint_compiler derives the exact
-            # interval-arithmetic bounds from its governing equation (never a tiny [0, 1] box!).
-            init_v = float(s.initial_or_default or 0.0)
         else:
-            v0 = float(s.initial_or_default or 0.0)
-            is_pinnable = s.role in (SlotRole.CONSTANT, SlotRole.CONTROL_PARAM)
-            if s.role == SlotRole.CONSTANT or (is_pinnable and (s.name in pinned_syms or s.name.lower() in pinned_syms)) or s.role == SlotRole.CONTROL_PARAM:
-                lo, hi = v0, v0
-            else:
-                span = max(1.0, abs(v0) * 1.5)
-                lo = 0.0 if s.strictly_positive else (v0 - span)
-                hi = v0 + span
-            if lo > hi:
-                lo, hi = hi, lo
-            domain[s.name] = [lo, hi]
-            init_v = v0 if lo <= v0 <= hi else 0.5 * (lo + hi)
+            init_v = float(s.initial_or_default or 0.0)
+            if s.role == SlotRole.CONTROL_PARAM:
+                domain[s.name] = [init_v, init_v]
         initial_state.append(init_v)
         if (
             s.role == SlotRole.CONTROL_PARAM
             and s.name in domain
             and domain[s.name][1] > domain[s.name][0]
-            and s.name not in pinned_syms
-            and s.name.lower() not in pinned_syms
+            and s.name not in locked
         ):
             mechanism_params.append(s.name)
         ihcg_slots.append({
@@ -647,11 +681,27 @@ def sciir_to_research_blueprint(
         return out
 
     sym_by_name = {s.name: s for s in symbols_sorted}
-    # UPG-008: Neutral time dimension when all declared symbols are strictly dimensionless.
+    derivative_states = {eq.target for eq in ir.dynamics_or_residuals if eq.semantics in (None, "DERIVATIVE")}
     all_dimensionless = all(
         all(n == 0 for n, _d in s.dimension.exponents)
-        for s in symbols_sorted
+        for s in symbols_sorted if s.role == SlotRole.INDEPENDENT_VAR
+        or (s.role == SlotRole.STATE and s.name in derivative_states)
     )
+    if (all_dimensionless and not any(s.role == SlotRole.INDEPENDENT_VAR for s in symbols_sorted)
+            and all(eq.semantics is None for eq in ir.dynamics_or_residuals)):
+        # Legacy sealed bodies may have supplied rates without explicit derivative semantics.
+        rhs_names = {
+            node.id for eq in ir.dynamics_or_residuals
+            for node in ast.walk(ast.parse(
+                _inline_lets(_render_expr_to_python(eq.expr, sym_names, for_ihcg=True)), mode="eval"
+            ))
+            if isinstance(node, ast.Name)
+        }
+        all_dimensionless = not any(
+            s.name in rhs_names and s.role in (SlotRole.CONSTANT, SlotRole.CONTROL_PARAM)
+            and tuple(s.dimension.exponents) == ((0, 1), (0, 1), (-1, 1), (0, 1), (0, 1), (0, 1), (0, 1))
+            for s in symbols_sorted
+        )
     ihcg_equations: dict[str, dict[str, Any]] = {}
     for eq in ir.dynamics_or_residuals:
         s_obj = sym_by_name.get(eq.target)
@@ -660,7 +710,8 @@ def sciir_to_research_blueprint(
             for n, d in s_obj.dimension.exponents
         ] if s_obj else [0] * 7
         rhs_ihcg = _inline_lets(_render_expr_to_python(eq.expr, sym_names, for_ihcg=True))
-        if ir.archetype.value == "ODE_PDE" and s_obj and s_obj.role == SlotRole.STATE:
+        if (ir.archetype.value == "ODE_PDE" and s_obj and s_obj.role == SlotRole.STATE
+                and eq.semantics in (None, "DERIVATIVE")):
             eq_dim = list(s_dim)
             if not all_dimensionless:
                 eq_dim[2] = eq_dim[2] - 1  # d/dt has T^-1 for dimensional systems
@@ -674,7 +725,7 @@ def sciir_to_research_blueprint(
             ihcg_equations[f"res_{eq.target}"] = {
                 "expression": rhs_ihcg,
                 "si_dim": s_dim,
-                "kind": "FIXED_POINT_RESIDUAL",
+                "kind": "FIXED_POINT_MAP" if eq.semantics == "MAP" else "FIXED_POINT_RESIDUAL",
                 "state_symbol": eq.target,
             }
         else:
@@ -819,6 +870,34 @@ def sciir_to_research_blueprint(
     if ledger.duration_si_s is not None and ir.archetype.value == "ODE_PDE":
         dt, steps = reconcile_si_horizon(ledger, dt, steps)
 
+    for s in symbols_sorted:
+        if s.role == SlotRole.INDEPENDENT_VAR and s.name not in domain:
+            t0 = float(s.initial_or_default)
+            domain[s.name] = [t0, t0 + dt * steps]
+    kernel_code = emit_python_kernel_from_sciir(ir)
+    missing_states = {s.name for s in symbols_sorted if s.role == SlotRole.STATE and s.name not in domain}
+    pilot_ledger = []
+    if missing_states:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        from invar_agent.research.pilot_domain import propose_domains
+        from invar_agent.runtime.cabi_bridge import DynamicCABIBridge
+
+        with TemporaryDirectory(prefix="invar-pilot-") as pilot_dir:
+            pilot = propose_domains(
+                kernel_code, ir, SimpleNamespace(initial_state=initial_state, dt=dt, steps=steps),
+                DynamicCABIBridge(Path(pilot_dir)), user_domains={name: tuple(b) for name, b in domain.items()},
+                mechanism_parameters=mechanism_params[:2],
+            )
+        domain.update({name: list(pilot.omega[name]) for name in missing_states})
+        for name, eq in ihcg_equations.items():
+            if eq["kind"] in {"TRAJECTORY_MAX", "TRAJECTORY_MIN"} and name not in domain:
+                domain[name] = list(domain[eq["state_symbol"]])
+        pilot_ledger = [entry for entry in pilot.ledger_entries if entry["symbol"] in missing_states]
+        dt, steps = pilot.dt, pilot.steps
+
     arch_map = {
         "ODE_PDE": "ODE_PDE",
         "MONTE_CARLO": "MONTE_CARLO",
@@ -836,6 +915,8 @@ def sciir_to_research_blueprint(
             "environmental_assumptions": [],
             "quantifier_mode": q_mode,
             "mechanism_parameters": mechanism_params[:2],
+            "control_values": control_values,
+            "claim_bounds": claim_bounds,
             "obligations": ihcg_obligations,
             "claimless": not any(ob["obligation_class"] == "HYPOTHESIS_TARGET" for ob in ihcg_obligations),
         },
@@ -846,7 +927,6 @@ def sciir_to_research_blueprint(
         if tok.lower() not in {"verify", "whether", "check", "compute", "model", "with", "that", "from", "this", "using", "given", "show", "prove"}
     ]
     derived_query = " ".join(prompt_tokens[:8]) or (title or getattr(ir, "title", None) or ir.ir_id)
-    kernel_code = emit_python_kernel_from_sciir(ir)
     return {
         "blueprint_id": ir.ir_id[:32],
         "title": title or getattr(ir, "title", None) or ir.ir_id,
@@ -857,6 +937,10 @@ def sciir_to_research_blueprint(
         "search_queries": [derived_query],
         "variable_map": slot_map,
         "code_template": kernel_code,
+        "assumptions_ledger": [
+            {"kind": "OPERATING_DOMAIN", "symbol_or_field": entry["symbol"], "bounds": entry["box"],
+             "source": "COMPILER_PILOT"} for entry in pilot_ledger
+        ],
         "contracts": [
             {
                 "contract_id": "c1_sciir_derived",

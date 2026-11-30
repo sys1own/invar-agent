@@ -162,6 +162,7 @@ AssumptionKind = Literal[
 ]
 
 AssumptionSource = Literal[
+    "COMPILER_PILOT",
     "USER_PROMPT",
     "LITERATURE",
     "REFERENCE_REGISTRY",
@@ -180,6 +181,7 @@ _VALID_ASSUMPTION_KINDS = {
     "NOTE",
 }
 _VALID_ASSUMPTION_SOURCES = {
+    "COMPILER_PILOT",
     "USER_PROMPT",
     "LITERATURE",
     "REFERENCE_REGISTRY",

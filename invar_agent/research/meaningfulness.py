@@ -114,6 +114,7 @@ class FormalizationAssumptionRecord(StrictModel):
         "REFERENCE_REGISTRY",
         "SHBT_REGISTRY",
         "LLM_DOMAIN_DEFAULT",
+        "COMPILER_PILOT",
     ] = "LLM_DOMAIN_DEFAULT"
     rationale: str = ""
 
@@ -204,12 +205,8 @@ class IhcgGraph(StrictModel):
         return data
 
     def effective_claim_bounds(self) -> Bounds:
-        """NF-09: Return Ω_claim (claim_bounds overrides omega per-symbol when set)."""
-        if not self.claim_bounds:
-            return dict(self.omega)
-        merged = dict(self.omega)
-        merged.update(self.claim_bounds)
-        return merged
+        """Use only explicit claim bounds; None denotes a legacy unsplit graph."""
+        return dict(self.omega if self.claim_bounds is None else self.claim_bounds)
 
     def assert_sealed(self) -> None:
         if not hmac.compare_digest(self.h_ihcg, _native.py_compute_ihcg_digest(self.model_dump_json())):
@@ -688,13 +685,23 @@ class IhcgCompiler:
         return self.compile_from_prompt(prompt, evidence, domain, archetype, question_kind=question_kind)
 
     def compile_from_prompt(self, prompt: str, evidence: Mapping[str, Any], domain: Mapping[str, Sequence[float]], archetype: Archetype, *, question_kind: str = "MIXED") -> IhcgGraph:
+        from .claims import check_bound_temporal_scope
         from .formal_evidence import classify_obligation_evidence
 
         data = copy.deepcopy(dict(evidence))
         data.update(omega=_bounds(domain), archetype=archetype)
         classify_obligation_evidence(prompt, data, question_kind=question_kind)
+        temporal = check_bound_temporal_scope(prompt, data.get("obligations", ()), {
+            name: eq.get("kind") for name, eq in data.get("equations", {}).items() if isinstance(eq, Mapping)
+        })
+        if temporal:
+            raise ValueError(f"{temporal[0]['code']}: {temporal[0]['message']}")
+        if data.get("claim_bounds") is not None:
+            data["claim_bounds"] = _bounds(data["claim_bounds"])
         graph = IhcgGraph.model_validate_json(_json(data))
         names = {s.symbol for s in graph.slots}
+        if graph.claim_bounds is not None and not graph.claim_bounds.keys() <= names:
+            raise ValueError("claim_bounds contains undeclared symbols")
         if names != set(graph.omega) or len(names) != len(graph.slots) or len({s.slot_idx for s in graph.slots}) != len(names):
             raise ValueError(f"IHCG slots and Omega must be one-to-one; missing_domain={sorted(names-set(graph.omega))}; undeclared_domain={sorted(set(graph.omega)-names)}; symbols={[s.symbol for s in graph.slots]}; indices={[s.slot_idx for s in graph.slots]}")
         has_hypothesis = any(o.obligation_class == "HYPOTHESIS_TARGET" for o in graph.obligations)
@@ -769,6 +776,10 @@ class IhcgCompiler:
             raise ValueError("stage extension may not change the foundation's quantifier or archetype")
         if not set(parent.slots) <= set(child.slots) or any(child.omega.get(s) != bounds for s, bounds in parent.omega.items()):
             raise ValueError("stage extension may not change foundation slots or domains")
+        if parent.claim_bounds is not None and (child.claim_bounds is None or any(
+            parent.claim_bounds.get(s) != child.claim_bounds.get(s) for s in parent.omega
+        )):
+            raise ValueError("stage extension may not change foundation claim bounds")
         if any(child.equations.get(name) != equation for name,equation in parent.equations.items()) or not set(parent.mechanism_parameters) <= set(child.mechanism_parameters):
             raise ValueError("stage extension may not remove foundation equations or mechanisms")
         if not all(o in child.obligations for o in parent.obligations) or not set(parent.environmental_assumptions) <= set(child.environmental_assumptions):
@@ -1487,6 +1498,44 @@ def _and(expressions: Sequence[str]) -> str:
     return " and ".join(f"({e})" for e in expressions) or "True"
 
 
+def solve_claim_query(expression, domain, *, timeout_ms=800, _deadline=None):
+    """Do not invent bounds for symbols not restricted by the claim."""
+    node = _parse(expression)
+    names = _variables(node)
+    if names <= domain.keys():
+        return solve_query(expression, domain, witness=True, timeout_ms=timeout_ms, _deadline=_deadline)
+    from ..runtime.isolation import run_on_z3_thread
+
+    def exact():
+        deadline = min(_deadline or math.inf, time.monotonic() + timeout_ms / 1000)
+        token = _QUERY_DEADLINE.set(deadline)
+        try:
+            degree = _degree(node)
+            if degree <= 6:
+                tier = "QF_LRA" if degree <= 1 else "QF_NRA"
+                tr = _Translator(_bounds(domain), False)
+                tr.vars.update({s: z3.Real(s) for s in names - domain.keys()})
+                formula = tr.formula(node)
+                remaining = int((deadline - time.monotonic()) * 1000)
+                if remaining > 0:
+                    solver = z3.SolverFor(tier)
+                    solver.set(timeout=remaining, rlimit=1_000_000)
+                    solver.add(*tr.constraints, formula)
+                    answer = solver.check()
+                    if answer == z3.unsat:
+                        return QueryResult(status="UNSAT", z3_tier_used=tier)
+                    if answer == z3.sat:
+                        model = solver.model()
+                        return QueryResult(status="SAT", z3_tier_used=tier, witness=_model_point(model, tr.vars))
+        except (ValueError, KeyError, _DeadlineExceeded, z3.Z3Exception):
+            pass
+        finally:
+            _QUERY_DEADLINE.reset(token)
+        return QueryResult(status="UNKNOWN", z3_tier_used="UNKNOWN", reason="UNBOUNDED_CLAIM_QUERY_UNDECIDED")
+
+    return run_on_z3_thread(exact)
+
+
 def _worst_tier(results: Sequence[QueryResult]) -> Tier:
     order = ("QF_LRA", "QF_NRA", "MCCORMICK_QF_LRA", "WITNESS_PROBE", "UNKNOWN")
     return max((r.z3_tier_used for r in results), key=order.index, default="UNKNOWN")
@@ -1511,7 +1560,11 @@ def _classify(
     claim_box = ihcg.effective_claim_bounds()
     queries = {}
     def query(name, clauses, witness=True):
-        queries[name] = solve_query(_and(clauses), claim_box, witness=witness, _deadline=deadline)
+        expression = _and(clauses)
+        if ihcg.claim_bounds is None:
+            queries[name] = solve_query(expression, claim_box, witness=witness, _deadline=deadline)
+        else:
+            queries[name] = solve_claim_query(expression, claim_box, _deadline=deadline)
     query("Q1", [base]); query("Q2", [base, hypothesis]); query("Q3", [base, f"not ({hypothesis})"])
     redundant = []
     for i, claim in enumerate(claims):

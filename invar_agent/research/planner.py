@@ -3008,7 +3008,14 @@ async def generate_plan_with_feasibility(question: str,
             "Running 3-pass StagedSciIRSynthesizer (FrozenSymbolTable -> ModelBody -> ScopeCheck -> Seal)...",
         )
         synth = StagedSciIRSynthesizer(llm_call=staged_llm_call, check_dimensions=True)
-        synth_res = await synth.synthesize(question, grounded_context=grounded_ctx)
+        synth_res = await synth.synthesize(question, grounded_context=grounded_ctx, question_kind=question_kind)
+        if synth_res.reason_code.value == "CLAIM_TEMPORAL_SCOPE_UNBOUND":
+            raise FormalizationError([{
+                "attempt": 1, "ok": False, "error_type": "TemporalScopeError",
+                "code": "CLAIM_TEMPORAL_SCOPE_UNBOUND",
+                "error": "CLAIM_TEMPORAL_SCOPE_UNBOUND: temporal claim requires a trajectory functional.",
+                "diagnostics": synth_res.diagnostics,
+            }])
         if synth_res.ok and synth_res.sealed is not None:
             if literature_digest:
                 from ..ir.ihcg_bridge import seal_sciir_ihcg
@@ -3042,7 +3049,7 @@ async def generate_plan_with_feasibility(question: str,
                 ledger,
                 ihcg_ev.get("obligations") or [],
                 ihcg_ev.get("environmental_assumptions") or [],
-                sciir_bp_dict.get("ihcg_evidence", {}).get("domain") or {},
+                ihcg_ev["claim_bounds"] if "claim_bounds" in ihcg_ev else sciir_bp_dict["ihcg_evidence"]["domain"],
                 equations=ihcg_ev.get("equations") or {},
             )
             if any(getattr(d, "code", "") == "TAUTOLOGICAL_TARGET" for d in fidelity_diags):
@@ -3061,6 +3068,13 @@ async def generate_plan_with_feasibility(question: str,
                     "error_type": "ClaimUncoveredError",
                     "code": "CLAIM_UNCOVERED",
                     "error": "CLAIM_UNCOVERED: prompt claim thresholds are missing from HYPOTHESIS_TARGET obligations",
+                    "diagnostics": [{"code": d.code, "message": d.message} for d in fidelity_diags],
+                }])
+            if any(d.code == "NONTRIVIALITY_UNDECIDED" for d in fidelity_diags):
+                raise FormalizationError([{
+                    "attempt": 1, "ok": False, "error_type": "NontrivialityUndecidedError",
+                    "code": "NONTRIVIALITY_UNDECIDED",
+                    "error": "NONTRIVIALITY_UNDECIDED: could not establish claim nontriviality",
                     "diagnostics": [{"code": d.code, "message": d.message} for d in fidelity_diags],
                 }])
             preflight = await asyncio.to_thread(

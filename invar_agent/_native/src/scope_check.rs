@@ -2,7 +2,7 @@
 //! Provably Injective 4-Tier Alias Resolver (Theorem A.1), and Bidirectional Q^7 SI Checker.
 
 use crate::expr_parser::{parse_expr, RawExpr};
-use crate::sci_ir::{Archetype, BinaryOp, ExprNode, SiDimension, SlotRole, SymbolDecl, TrajectoryReduction, UnaryOp};
+use crate::sci_ir::{Archetype, BinaryOp, EquationSemantics, ExprNode, SiDimension, SlotRole, SymbolDecl, TrajectoryReduction, UnaryOp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -407,6 +407,8 @@ pub struct RawEquationDraft {
     pub expr_text: String,
     #[serde(default)]
     pub reduction: Option<TrajectoryReduction>,
+    #[serde(default)]
+    pub semantics: Option<EquationSemantics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -461,6 +463,8 @@ pub struct ResolvedEquation {
     pub source_text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduction: Option<TrajectoryReduction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantics: Option<EquationSemantics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -911,8 +915,14 @@ pub fn check_scope_and_lower(req: &ScopeCheckRequest) -> ScopeCheckResponse {
 
     let mut let_map: HashMap<String, (ExprNode, OptDim)> = HashMap::new();
     let mut resolved_lets: Vec<ResolvedLet> = Vec::new();
-    let all_dimensionless = req.symbols.iter().all(|s| dim_is_zero(&s.dimension.exponents));
-    let time_dim: [(i32, i32); 7] = if all_dimensionless {
+    let neutral_time = req.symbols.iter().filter(|s| s.role == SlotRole::IndependentVar)
+        .all(|s| dim_is_zero(&s.dimension.exponents))
+        && req.dynamics_or_residuals.iter()
+            .filter(|eq| matches!(eq.semantics, None | Some(EquationSemantics::Derivative)))
+            .filter_map(|eq| sym_map.get(&eq.target))
+            .filter(|s| s.role == SlotRole::State)
+            .all(|s| dim_is_zero(&s.dimension.exponents));
+    let time_dim: [(i32, i32); 7] = if neutral_time {
         [(0, 1); 7]
     } else {
         [(0, 1), (0, 1), (1, 1), (0, 1), (0, 1), (0, 1), (0, 1)]
@@ -1009,7 +1019,8 @@ pub fn check_scope_and_lower(req: &ScopeCheckRequest) -> ScopeCheckResponse {
                     &mut diags,
                 ) {
                     if req.check_dimensions {
-                        let expected_dim = if req.archetype == Archetype::OdePde && target_decl.role == SlotRole::State {
+                        let expected_dim = if req.archetype == Archetype::OdePde && target_decl.role == SlotRole::State
+                            && matches!(eq.semantics, None | Some(EquationSemantics::Derivative)) {
                             dim_sub(&target_decl.dimension.exponents, &time_dim)
                         } else {
                             target_decl.dimension.exponents
@@ -1037,6 +1048,7 @@ pub fn check_scope_and_lower(req: &ScopeCheckRequest) -> ScopeCheckResponse {
                         expr: node,
                         source_text: eq.expr_text.clone(),
                         reduction: None,
+                        semantics: eq.semantics,
                     });
                 }
             }
@@ -1101,6 +1113,7 @@ pub fn check_scope_and_lower(req: &ScopeCheckRequest) -> ScopeCheckResponse {
                         expr: node,
                         source_text: eq.expr_text.clone(),
                         reduction: eq.reduction,
+                        semantics: eq.semantics,
                     });
                 }
             }
@@ -1266,8 +1279,8 @@ mod tests {
                 },
             ],
             let_bindings: vec![],
-            dynamics_or_residuals: vec![RawEquationDraft { target: "x".into(), expr_text: "-obs_y".into(), reduction: None }],
-            observables: vec![RawEquationDraft { target: "obs_y".into(), expr_text: "2*x".into(), reduction: None }],
+            dynamics_or_residuals: vec![RawEquationDraft { target: "x".into(), expr_text: "-obs_y".into(), reduction: None, semantics: None }],
+            observables: vec![RawEquationDraft { target: "obs_y".into(), expr_text: "2*x".into(), reduction: None, semantics: None }],
             obligations: vec![],
             check_dimensions: false,
         };

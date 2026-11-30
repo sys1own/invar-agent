@@ -31,8 +31,10 @@ def test_bug008_integral_float_exponents_render_and_bind():
     assert val2[0] >= 0.99 and val2[1] <= 4.01 and err2 >= 0.0
     valm1, errm1 = ro.expression(_parse("x ** -1.0"), env, 0)
     assert valm1[0] >= 0.49 and valm1[1] <= 1.01 and errm1 >= 0.0
+    valf, errf = ro.expression(_parse("x ** 0.5"), env, 0)
+    assert valf[0] <= 1.0 and valf[1] >= 2.0 ** 0.5 and errf >= 0.0
     with pytest.raises(UnsupportedVerification):
-        ro.expression(_parse("x ** 0.5"), env, 0)
+        ro.expression(_parse("x ** 0.5"), {"x": ((0.0, 2.0), 0.0)}, 0)
 
 
 def test_bug027_constant_vs_equation_grammar_and_sci_notation():

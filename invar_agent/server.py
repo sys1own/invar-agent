@@ -540,8 +540,8 @@ def _staged_llm_callable(state: ServerState):
 
     async def _call(messages: List[Dict[str, str]], max_tokens: int, tier: str) -> str:
         use_tier = Tier.FAST
-        phase = "sciir_pass1" if tier == "fast" and max_tokens > 512 else (
-            "sciir_pass3_micro_repair" if max_tokens <= 512 else "sciir_pass2"
+        phase = "sciir_pass1" if tier == "fast" and max_tokens > 1024 else (
+            "sciir_pass3_micro_repair" if tier == "fast" else "sciir_pass2"
         )
         if tier == "reasoning":
             pass2_calls["n"] += 1

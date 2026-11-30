@@ -1866,18 +1866,27 @@ def compile_and_preflight_blueprint(
     # 7. Compile and validate IHCG structure.
     # ARCH-002 (BUG-026): Pin user-fixed prompt literals (e.g. T_hot=600 K, gamma=0.1/day)
     # to exact point domains so the LLM can never silently widen them.
-    from .claim_ledger import extract_claim_ledger, pin_user_literals_in_domain
+    from .claim_ledger import extract_claim_ledger, user_locked_constants
 
     prompt_for_ledger = question or bp.get("research_prompt") or ""
     if prompt_for_ledger and isinstance(compile_kwargs.get("domain"), dict):
-        ledger = extract_claim_ledger(prompt_for_ledger)
-        if ledger.pinned_literals:
-            # Never clobber an explicit non-degenerate sweep/boundary domain when quantifier_mode == 'BOUNDARY'
-            # or when the symbol is a swept mechanism parameter.
-            if str(evidence.get("quantifier_mode") or "").upper() != "BOUNDARY":
-                pinned_dom = pin_user_literals_in_domain(ledger, compile_kwargs["domain"])
-                compile_kwargs["domain"] = pinned_dom
-                pack["domain"] = pinned_dom
+        locked = user_locked_constants(extract_claim_ledger(prompt_for_ledger), (
+            slot["symbol"] for slot in evidence["slots"] if slot["role"] == "CONTROL_PARAM"
+        ))
+        if locked:
+            domain.update({name: [value, value] for name, value in locked.items()})
+            evidence["control_values"] = {**evidence.get("control_values", {}), **locked}
+            evidence["mechanism_parameters"] = [
+                name for name in evidence.get("mechanism_parameters", ()) if name not in locked
+            ]
+            for contract in bp.get("contracts", []):
+                values = contract.get("initial_state")
+                if isinstance(values, list):
+                    for name, value in locked.items():
+                        if name in variable_map and variable_map[name] < len(values):
+                            values[variable_map[name]] = value
+    if evidence.get("claim_bounds") is not None:
+        evidence["claim_bounds"] = {name: bounds for name, bounds in evidence["claim_bounds"].items() if name in references}
 
     try:
         graph = m.IhcgCompiler().compile_from_spec(
@@ -1889,7 +1898,7 @@ def compile_and_preflight_blueprint(
         )
     except ValueError as exc:
         diagnostics.append(BlueprintDiagnostic(
-            code="IHCG_STRUCTURAL_ERROR",
+            code="CLAIM_TEMPORAL_SCOPE_UNBOUND" if str(exc).startswith("CLAIM_TEMPORAL_SCOPE_UNBOUND:") else "IHCG_STRUCTURAL_ERROR",
             field="ihcg_evidence",
             message=str(exc),
         ))

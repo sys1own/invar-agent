@@ -187,40 +187,29 @@ def propose_domains(
     base_steps = int(getattr(contract, "steps", 100))
     horizon = base_dt * base_steps
 
-    # Fixed-point Newton + Krawczyk shortcut
     if sealed_ir.archetype == Archetype.FIXED_POINT:
         omega: Dict[str, Tuple[float, float]] = {}
-        envelopes: Dict[str, Tuple[float, float]] = {}
-        ledger: List[Dict[str, Any]] = []
         for s in symbols_sorted:
             if s.name in user_dom:
                 omega[s.name] = (float(user_dom[s.name][0]), float(user_dom[s.name][1]))
             elif s.domain is not None:
                 omega[s.name] = (float(s.domain.lo), float(s.domain.hi))
             else:
-                v0 = float(s.initial_or_default)
                 if s.role in (SlotRole.STATE, SlotRole.DERIVED_OBSERVABLE):
-                    w = max(abs(v0) * 0.25, 1e-3)
-                    lo, hi = (max(0.5 * v0, v0 - w), v0 + w) if v0 > 0 else (v0 - w, v0 + w)
-                    omega[s.name] = (lo, hi)
-                    envelopes[s.name] = (v0, v0)
-                    ledger.append({
-                        "symbol": s.name,
-                        "source": "COMPILER_PILOT",
-                        "envelope": [v0, v0],
-                        "box": [lo, hi],
-                    })
-                else:
-                    omega[s.name] = (v0, v0)
+                    raise PilotDomainError(
+                        "FIXED_POINT_DOMAIN_UNCERTIFIED",
+                        f"No declared equilibrium domain for {s.name!r}; a trajectory pilot cannot enclose a root.",
+                    )
+                v0 = float(s.initial_or_default)
+                omega[s.name] = (v0, v0)
         claim_bounds = dict(user_dom)
         return PilotResult(
             omega=omega,
             claim_bounds=claim_bounds,
             dt=base_dt,
             steps=base_steps,
-            envelopes=envelopes,
+            envelopes={},
             spectral_radius=0.0,
-            ledger_entries=ledger,
         )
 
     # Build initial vector and parameter boxes

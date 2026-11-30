@@ -77,6 +77,13 @@ def test_upg007_pilot_derives_oscillator_envelope_and_stiffness_steps(tmp_path: 
     assert any(entry["source"] == "COMPILER_PILOT" and entry["symbol"] == "x" for entry in res.ledger_entries)
 
 
+def test_fixed_point_without_declared_domain_cannot_use_padded_initial_guess(tmp_path):
+    ir = _harmonic_ir().model_copy(update={"archetype": Archetype.FIXED_POINT})
+    contract = SimpleNamespace(dt=0.05, steps=20)
+    with pytest.raises(PilotDomainError, match="FIXED_POINT_DOMAIN_UNCERTIFIED"):
+        propose_domains("", ir, contract, DynamicCABIBridge(tmp_path))
+
+
 def test_upg007_pilot_sign_preservation_and_singular_exclusion(tmp_path: Path):
     # Positive decaying state dT/dt = -0.1 * T with T(0) = 10.0 and observable log(T)
     ir = SciIR(
