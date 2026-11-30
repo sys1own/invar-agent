@@ -215,10 +215,10 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
                 )
             )
 
-    # Extract explicit time horizon (prefer matches preceded by "over/for/during/horizon/t")
+    # Prefer an explicit duration to a time marker; multiple time markers include integration stops.
     best_dur: Optional[Tuple[int, float, str]] = None
     for m_dur in _DURATION_RE.finditer(text):
-        prefix = m_dur.group(0).lower()
+        prefix = text[m_dur.start():m_dur.start(1)].strip().lower()
         unit = m_dur.group(2).lower()
         if unit not in TIME_UNIT_TO_SECONDS:
             continue
@@ -232,8 +232,8 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
         if num <= 0:
             continue
         si_s = num * TIME_UNIT_TO_SECONDS[unit]
-        priority = 2 if any(k in prefix for k in ("over", "for", "during", "horizon", "t ")) else 1
-        if best_dur is None or priority > best_dur[0]:
+        priority = 2 if prefix and not re.match(r"t\s*=", prefix) else 1
+        if best_dur is None or (priority, si_s) > best_dur[:2]:
             best_dur = (priority, si_s, m_dur.group(0).strip())
     if best_dur is not None:
         ledger.duration_si_s = best_dur[1]

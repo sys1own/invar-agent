@@ -585,6 +585,33 @@ def _expr_has_rand(node: Any) -> bool:
     return False
 
 
+def trajectory_reduction_diagnostics(
+    ir: SciIR | FrozenSymbolTable, *, draft: ModelBodyDraft | None = None,
+) -> list[Any]:
+    from .diagnostics import Diagnostic
+
+    body = draft if draft is not None else ir
+    states = {s.name for s in ir.symbols if s.role == SlotRole.STATE}
+    if any(
+        eq.target in states and (
+            eq.semantics == EquationSemantics.DERIVATIVE
+            or (eq.semantics is None and ir.archetype == Archetype.ODE_PDE)
+        )
+        for eq in body.dynamics_or_residuals
+    ):
+        return []
+    return [
+        Diagnostic(
+            code="TRAJECTORY_REDUCTION_REQUIRES_DIFFERENTIATED_STATE",
+            field="observables",
+            symbol=obs.target,
+            message=f"Observable {obs.target!r} uses {obs.reduction} but the model has no differentiated STATE. "
+            "Omit the reduction and use a plain predicate for an algebraic claim.",
+        )
+        for obs in body.observables if obs.reduction is not None
+    ]
+
+
 def derive_archetype(
     ir: SciIR | FrozenSymbolTable,
     requested_analysis: Literal["TIME_EVOLUTION", "EQUILIBRIUM", "SWEEP", "MONTE_CARLO", "ALGEBRAIC"] = "TIME_EVOLUTION",
@@ -594,7 +621,7 @@ def derive_archetype(
     """UPG-004: Structurally derive canonical Archetype from equations & semantics (first match wins)."""
     from .diagnostics import Diagnostic
 
-    diags: list[Diagnostic] = []
+    diags = trajectory_reduction_diagnostics(ir, draft=draft)
     body = draft if draft is not None else ir
     all_eqs = [*body.dynamics_or_residuals, *body.observables]
 

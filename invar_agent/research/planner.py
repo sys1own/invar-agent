@@ -2229,6 +2229,11 @@ def _reconcile_time_horizon(
         if dt <= 0.0 or steps <= 0:
             continue
         sim_t = dt * steps
+        schedule = (((bp_dict.get("ihcg_evidence") or {}).get("evidence") or {}).get("forcing_schedule"))
+        if schedule:
+            if not math.isclose(sim_t, raw_val * unit_factor, rel_tol=1e-12):
+                raise ValueError("SEGMENT_GRID_UNALIGNED: compiler forcing horizon does not match the requested duration")
+            continue
         # Only rescale when dt * steps matches the raw (unconverted) prompt horizon
         # while the kernel itself uses SI 1/s rates (off by ~unit_factor).
         if 0.5 * raw_val <= sim_t <= 2.0 * raw_val and unit_factor >= 60.0:

@@ -7,14 +7,17 @@ import pytest
 from scipy.integrate import solve_ivp
 from scipy.optimize import brentq
 
-from invar_agent.ir.lower_uast import sciir_to_research_blueprint
+from invar_agent.ir.diagnostics import LoweringError
+from invar_agent.ir.lower_uast import emit_python_kernel_from_sciir, sciir_to_research_blueprint
 from invar_agent.ir.staged_synthesizer import StagedSciIRSynthesizer
 from invar_agent.research import meaningfulness as m
 from invar_agent.research.blueprint_compiler import compile_and_preflight_blueprint
 from invar_agent.research.claim_ledger import extract_claim_ledger, verify_claim_fidelity
+from invar_agent.research.default_verification import _Kernel
 from invar_agent.research.formalization import FormalizationError
-from invar_agent.research.planner import generate_plan_with_feasibility
-from invar_agent.research.state_machine import ResearchStateMachine
+from invar_agent.research.forcing import forcing_grid
+from invar_agent.research.planner import generate_plan_with_feasibility, parse_blueprint
+from invar_agent.research.state_machine import ResearchRunState, ResearchStateMachine
 from invar_agent.research.stochastic_equilibrium import UnsupportedVerification, _Roundoff
 
 
@@ -103,6 +106,103 @@ async def test_round5_rlc_mode2a(reduction, tmp_path):
         result.status, result.meaningfulness_certificate,
     )
     assert result.meaningfulness_certificate.falsification_certificate.mode == "MODE2A_COUNTEREXAMPLE"
+
+
+@pytest.mark.parametrize("reduction", ["TRAJECTORY_MAX", "TRAJECTORY_MIN", "TRAJECTORY_FINAL"])
+async def test_time_free_reduction_retries_with_plain_predicate(reduction, tmp_path):
+    quote = "Can the ideal actuator disk reach Cp >= 0.65?"
+    table = dict(ir_id="actuator_disk", archetype="PARAM_SWEEP", domain="MATHEMATICS", symbols=[
+        dict(name="a", role="CONTROL_PARAM", dimension={"unit_label": "1"},
+             initial_or_default=0.3, domain={"lo": 0, "hi": 0.5}),
+        dict(name="Cp", role="DERIVED_OBSERVABLE", dimension={"unit_label": "1"},
+             initial_or_default=0, domain={"lo": 0, "hi": 1}),
+    ])
+    observable = dict(target="Cp", expr_text="4*a*(1-a)**2", semantics="ASSIGN")
+    body = dict(observables=[observable], obligations=[
+        dict(id="target", lhs_text="Cp", comparator=">=", rhs_text="0.65",
+             provenance=dict(origin="USER_PROMPT", quote=quote)),
+    ])
+    responses = iter([table, {**body, "observables": [{**observable, "reduction": reduction}]}, body])
+    diagnostic = "TRAJECTORY_REDUCTION_REQUIRES_DIFFERENTIATED_STATE"
+    messages_seen = []
+
+    async def fake(messages, *_):
+        messages_seen.append(json.dumps(messages))
+        return json.dumps(next(responses))
+
+    staged = await StagedSciIRSynthesizer(fake, check_dimensions=True).synthesize(quote)
+    assert staged.sealed is not None, staged.diagnostics
+    assert staged.pass2_attempts == 2
+    assert diagnostic in messages_seen[2] and reduction in messages_seen[2]
+    assert staged.sealed.ir.observables[0].reduction is None
+    blueprint = sciir_to_research_blueprint(staged.sealed, user_prompt=quote)
+    pack = blueprint["ihcg_evidence"]
+    assert pack["evidence"]["obligations"][0]["expression"] == "Cp >= 0.65"
+    assert pack["evidence"]["equations"]["Cp"]["kind"] == "ALGEBRAIC"
+    invalid = staged.sealed.ir.model_copy(update={"observables": [
+        staged.sealed.ir.observables[0].model_copy(update={"reduction": reduction}),
+    ]})
+    with pytest.raises(LoweringError, match=diagnostic):
+        emit_python_kernel_from_sciir(invalid)
+    result = await ResearchStateMachine(tmp_path).run(parse_blueprint(blueprint))
+    assert result.epistemic_verdict == "VERIFIED_FALSIFICATION"
+    assert result.meaningfulness_certificate.falsification_certificate.mode == "MODE1_DEDUCTIVE_MUS"
+
+
+async def test_production_lowering_pins_pulse_breakpoints(tmp_path):
+    def symbol(name, role, value, domain=None):
+        return dict(name=name, role=role, initial_or_default=value,
+                    dimension={"unit_label": "1"}, domain=domain)
+
+    table = dict(ir_id="pulse", archetype="ODE_PDE", domain="MATHEMATICS", symbols=[
+        symbol("x", "STATE", 5),
+        symbol("t", "INDEPENDENT_VAR", 0),
+        symbol("onset", "CONSTANT", 1.1),
+        symbol("offset", "CONSTANT", 2.3),
+        symbol("gain", "CONSTANT", 0.8),
+        symbol("k", "CONTROL_PARAM", 0.5, {"lo": 0.2, "hi": 0.8}),
+    ])
+    body = dict(dynamics_or_residuals=[
+        dict(target="x", expr_text="-k*x*(gain if onset <= t < offset else 0)", semantics="DERIVATIVE")
+    ], obligations=[dict(id="depletion", lhs_text="x", comparator="<=", rhs_text="3",
+                         provenance=dict(origin="USER_PROMPT", quote="Is x <= 3?"))],
+        config=dict(kind="ode_pde", t_span=[0, 2.3], sample_points=33))
+    responses = iter([table, body])
+
+    async def fake(*_):
+        return json.dumps(next(responses))
+
+    prompt = "The square pulse ends at t=2.3 seconds. Evaluate the final state at t=4 seconds. Is x <= 3?"
+    staged = await StagedSciIRSynthesizer(fake).synthesize(prompt)
+    assert staged.sealed is not None, staged.diagnostics
+    blueprint = sciir_to_research_blueprint(staged.sealed, user_prompt=prompt)
+    pack = blueprint["ihcg_evidence"]
+    graph = m.IhcgCompiler().compile_from_prompt(prompt, pack["evidence"], pack["domain"], pack["archetype"],
+                                                question_kind="MIXED")
+    schedule = graph.forcing_schedule
+    assert schedule is not None
+    assert [(s.t_start, s.t_end) for s in schedule.segments] == [("0", "11/10"), ("11/10", "23/10"), ("23/10", "4")]
+    assert " if " not in graph.equations["d_x_dt"].expression
+    assert schedule.symbols[0] in pack["evidence"]["equations"]["d_x_dt"]["expression"]
+    contract = blueprint["contracts"][0]
+    dt, steps = contract["dt"], contract["steps"]
+    slots = blueprint["variable_map"]
+    coarse = list(forcing_grid(schedule, slots, dt, steps))
+    fine = list(forcing_grid(schedule, slots, dt / 2, steps * 2))
+    assert fine == [(count * 2, values) for count, values in coarse]
+    with pytest.raises(ValueError, match="SEGMENT_GRID_UNALIGNED"):
+        list(forcing_grid(schedule, slots, 4 / 33, 33))
+    parsed = parse_blueprint(blueprint)
+    assert parsed.ihcg_evidence["evidence"]["forcing_schedule"] == schedule.model_dump(mode="json")
+    [forcing_note] = parsed.ihcg_evidence["notes"]
+    assert " if " in forcing_note
+    assert forcing_note.endswith(graph.equations["d_x_dt"].expression)
+    state = ResearchRunState(parsed, ihcg=graph)
+    kernel = _Kernel(ResearchStateMachine(tmp_path), state, blueprint["code_template"])
+    point, audit = kernel.run()
+    assert point["x"] == pytest.approx(5 * math.exp(-0.5 * 0.8 * 1.2), abs=1e-8)
+    assert audit.total_steps == 4 * steps
+    assert kernel.fidelity().passed
 
 
 def test_round5_inlined_tautology():

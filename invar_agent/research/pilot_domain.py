@@ -18,6 +18,7 @@ from invar_agent import _native
 from invar_agent.ir.lower_uast import _render_expr_to_python
 from invar_agent.ir.schema import Archetype, SciIR, SlotRole
 from invar_agent.research import meaningfulness as m
+from invar_agent.research.forcing import aligned_steps, apply_forcing, forcing_grid, merge_segment_result
 from invar_agent.runtime.cabi_bridge import DynamicCABIBridge, KernelExecutionError
 
 
@@ -171,6 +172,9 @@ def propose_domains(
     mechanism_parameters: Optional[Sequence[str]] = None,
     claim_margin_scale: float = 0.0,
     wall_budget_s: float = 20.0,
+    forcing_schedule: m.ForcingSchedule | None = None,
+    forcing_slots: Mapping[str, int] | None = None,
+    forcing_rhs: Mapping[str, str] | None = None,
 ) -> PilotResult:
     """UPG-007: Derive certified domain `omega`, `claim_bounds`, and stiffness-aware `(dt, steps)`.
 
@@ -186,6 +190,18 @@ def propose_domains(
     base_dt = float(getattr(contract, "dt", 0.01))
     base_steps = int(getattr(contract, "steps", 100))
     horizon = base_dt * base_steps
+
+    def run(vector, dt, steps, **kwargs):
+        if forcing_schedule is None:
+            return bridge.run_python(kernel_code, vector, dt, steps, **kwargs)
+        result = None
+        for count, values in forcing_grid(forcing_schedule, forcing_slots or slot_map, dt, steps):
+            segment = bridge.run_python(kernel_code, apply_forcing(vector, values), dt, count, **kwargs)
+            if not segment.get("finite"):
+                return segment
+            result = merge_segment_result(result, segment)
+            vector = segment["state"]
+        return result
 
     if sealed_ir.archetype == Archetype.FIXED_POINT:
         omega: Dict[str, Tuple[float, float]] = {}
@@ -215,9 +231,10 @@ def propose_domains(
     # Build initial vector and parameter boxes
     init_vec = [float(s.initial_or_default) for s in symbols_sorted]
     if getattr(contract, "initial_state", None):
-        for i, v in enumerate(contract.initial_state):
-            if i < len(init_vec):
-                init_vec[i] = float(v)
+        values = list(map(float, contract.initial_state))
+        if forcing_schedule is None:
+            values = values[:len(init_vec)]
+        init_vec[:len(values)] = values
 
     param_boxes: Dict[str, Tuple[float, float]] = {}
     defaults = {s.name: float(s.initial_or_default) for s in symbols_sorted}
@@ -239,7 +256,8 @@ def propose_domains(
     # Step 2: dt_p = dt / 8, steps_p = min(8 * steps, 65536)
     steps_p = min(max(8 * base_steps, 8), 65536)
     dt_p = horizon / steps_p if horizon > 0 else base_dt / 8.0
-    trace_slots = tuple(range(len(symbols_sorted)))
+    trace_map = forcing_slots or slot_map
+    trace_slots = tuple(range(len(trace_map)))
 
     envelopes: Dict[str, Tuple[float, float]] = {}
     trace_samples_for_jac: List[Dict[str, float]] = []
@@ -259,8 +277,7 @@ def propose_domains(
             else:
                 envelopes[s.name] = (min(envelopes[s.name][0], val0), max(envelopes[s.name][1], val0))
         try:
-            res = bridge.run_python(
-                kernel_code,
+            res = run(
                 vec,
                 dt_p,
                 steps_p,
@@ -293,7 +310,7 @@ def propose_domains(
         if tvals:
             stride = max(1, len(tvals) // 64)
             for row in tvals[::stride][:64]:
-                trace_samples_for_jac.append({s.name: float(row[slot_map[s.name]]) for s in symbols_sorted})
+                trace_samples_for_jac.append({name: float(row[idx]) for name, idx in trace_map.items()})
 
     # Steps 4 & 5: Padded envelope + sign preservation
     omega: Dict[str, Tuple[float, float]] = {}
@@ -328,11 +345,14 @@ def propose_domains(
 
     # Step 6: Singular set exclusion
     expr_strs = [
-        _render_expr_to_python(eq.expr, sym_names, for_ihcg=True)
+        (forcing_rhs or {}).get(eq.target) or _render_expr_to_python(eq.expr, sym_names, for_ihcg=True)
         for eq in [*sealed_ir.dynamics_or_residuals, *sealed_ir.observables]
         if getattr(eq, "expr", None) is not None
     ]
     denoms, pos_args, nonneg_args = _collect_singular_terms(expr_strs)
+    if forcing_schedule is not None:
+        for name in forcing_schedule.symbols:
+            omega[name] = envelopes[name] = user_dom[name]
     _check_singular_exclusion(omega, envelopes, denoms, pos_args, nonneg_args)
 
     # Step 7: Stiffness-aware step size via PyAdjointHin spectral radius
@@ -343,7 +363,7 @@ def propose_domains(
         for eq in sealed_ir.dynamics_or_residuals:
             if eq.target in state_syms and getattr(eq, "expr", None) is not None:
                 try:
-                    py_s = _render_expr_to_python(eq.expr, sym_names, for_ihcg=True)
+                    py_s = (forcing_rhs or {}).get(eq.target) or _render_expr_to_python(eq.expr, sym_names, for_ihcg=True)
                     eq_csel[eq.target] = m._csel(m._parse(py_s))
                 except Exception:
                     pass
@@ -371,6 +391,10 @@ def propose_domains(
         steps_out = max(base_steps, int(steps_req))
         dt_out = horizon / steps_out
 
+    if forcing_schedule is not None:
+        steps_out = aligned_steps(forcing_schedule, steps_out, budget=4096)
+        dt_out = horizon / steps_out
+
     # Step 8: Halving check (up to 3 halvings)
     if sealed_ir.archetype == Archetype.ODE_PDE and horizon > 0.0:
         mid_vec = list(init_vec)
@@ -381,8 +405,8 @@ def propose_domains(
         for _halve in range(4):
             if steps_out * 2 > 8192 and _halve > 0:
                 break
-            r1 = bridge.run_python(kernel_code, mid_vec, dt_out, steps_out, timeout_seconds=3.0)
-            r2 = bridge.run_python(kernel_code, mid_vec, dt_out / 2.0, steps_out * 2, timeout_seconds=3.0)
+            r1 = run(mid_vec, dt_out, steps_out, timeout_seconds=3.0)
+            r2 = run(mid_vec, dt_out / 2.0, steps_out * 2, timeout_seconds=3.0)
             if not (r1.get("finite") and r2.get("finite")):
                 raise PilotDomainError("PILOT_DIVERGED", "Non-finite trajectory during halving check")
             s1, s2 = r1["state"], r2["state"]

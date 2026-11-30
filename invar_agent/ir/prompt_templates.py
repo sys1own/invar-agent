@@ -67,12 +67,15 @@ CRITICAL RULES:
 2. Every symbol referenced in `let_bindings`, `dynamics_or_residuals`, `observables`, and `obligations` MUST exist in the `FrozenSymbolTable`, be a previously defined `let_binding` (strict acyclic DAG), or be a built-in ({_BUILTIN_VOCAB_LIST}).
 3. `Chk-ODE-RHS` INVARIANT: `DERIVED_OBSERVABLE` symbols MUST NEVER appear in `let_bindings` or `dynamics_or_residuals`! Use `let_bindings` for shared fluxes/intermediates instead.
    Write piecewise expressions as `if(time < cutoff, before, after)` (nest calls for multiple transitions). Do not write Python inline conditionals.
+   If a time-dependent input drives a derivative, define the complete input in a let binding and reference that binding in the derivative. Do not replace it with a constant or put its definition only in a post-step observable.
 4. Every `STATE` symbol MUST have an entry in `dynamics_or_residuals` with `"target": "<state_name>"`.
 5. Every `DERIVED_OBSERVABLE` symbol MUST have an entry in `observables` with `"target": "<obs_name>"`.
    Every equation MUST specify `semantics`: DERIVATIVE, RESIDUAL, MAP or ASSIGN, independent of the proposed archetype.
-   Specify `reduction` (TRAJECTORY_MAX, TRAJECTORY_MIN, TRAJECTORY_FINAL, or null). A peak, ever, always, or window claim requires a trajectory reduction, not a final-value expression.
-   For a trajectory maximum/minimum, reference a single STATE symbol directly. A maximum over a parameter range is not a trajectory reduction.
+   Specify `reduction` (TRAJECTORY_MAX, TRAJECTORY_MIN, TRAJECTORY_FINAL, or null). Reductions apply only to time-trajectory observables of differentiated STATE symbols.
+   A peak, ever, always, or window claim about a time trajectory requires the corresponding reduction, not a final-value expression.
+   For a trajectory maximum/minimum, reference a single differentiated STATE symbol directly. For algebraic models and extrema over parameter ranges, set reduction to null and encode the plain predicate in obligations.
 6. Encode the user's scientific hypothesis FAITHFULLY in `obligations` WITHOUT weakening thresholds or shrinking operating domains. If the claim is physically impossible (e.g. exceeding Carnot efficiency), encode the EXACT claim so the deterministic engine refutes it honestly.
+   For a boundary at which a simulated quantity reaches a threshold, use quantifier BOUNDARY and compare the simulated final state or trajectory observable directly to the user's threshold. Do not substitute an analytic estimate for that simulated quantity. Keep separately requested calculations out of the claim predicate.
 7. Set `config.kind` to match `archetype` using ONLY that variant's keys:
    - `ODE_PDE` -> `{{"kind": "ode_pde", "t_span": [0.0, 50.0], "sample_points": 200, "rtol": 1e-7, "atol": 1e-10, "preferred_solver": "AUTO", "enable_buckingham_scaling": true}}`
    - `MONTE_CARLO` -> `{{"kind": "monte_carlo", "base_seed": 42, "replicates": 4096, "confidence_alpha": 0.05, "use_crn": true}}`

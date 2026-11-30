@@ -170,6 +170,22 @@ class ForcingSchedule(StrictModel):
     symbols: tuple[str, ...]
     segments: tuple[ForcingSegment, ...]
 
+    @model_validator(mode="after")
+    def validate_segments(self):
+        names = set(self.symbols)
+        if not names or len(names) != len(self.symbols) or not self.segments:
+            raise ValueError("forcing schedule requires unique symbols and nonempty segments")
+        end = None
+        for segment in self.segments:
+            start, stop = Fraction(segment.t_start), Fraction(segment.t_end)
+            if (end is not None and start != end) or start >= stop or set(segment.values) != names:
+                raise ValueError("forcing segments must be contiguous and bind every forcing symbol")
+            for value in segment.values.values():
+                if not math.isfinite(float(Fraction(value))):
+                    raise ValueError("forcing values must be finite")
+            end = stop
+        return self
+
 
 class IhcgGraph(StrictModel):
     slots: tuple[SlotSpec, ...]
@@ -722,6 +738,17 @@ class IhcgCompiler:
             if not variables <= names:
                 raise ValueError(f"ihcg_evidence.evidence.{path}: undeclared IHCG symbol: {sorted(variables-names)}")
         controls = {s.symbol for s in graph.slots if s.role == "CONTROL_PARAM"}
+        if graph.forcing_schedule:
+            schedule = graph.forcing_schedule
+            scheduled = set(schedule.symbols)
+            if (graph.archetype != "ODE_PDE" or not scheduled <= controls
+                    or scheduled & (set(graph.control_values) | set(graph.mechanism_parameters))):
+                raise ValueError("time forcing must bind independent, unswept ODE control slots")
+            for segment in schedule.segments:
+                for name, value in segment.values.items():
+                    lo, hi = graph.omega[name]
+                    if not lo <= float(Fraction(value)) <= hi:
+                        raise ValueError(f"forcing value outside Omega for {name!r}")
         states = {s.symbol for s in graph.slots if s.role == "DYNAMIC_STATE"}
         evolved = [e.state_symbol for e in graph.equations.values() if e.kind == "ODE_RHS"]
         if len(evolved) != len(set(evolved)):

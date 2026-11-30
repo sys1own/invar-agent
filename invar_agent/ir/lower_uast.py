@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import ast
+from fractions import Fraction
 from typing import Any, Optional, TYPE_CHECKING
 
 from invar_agent.ir.function_registry import FUNCTION_REGISTRY, lower_nary_binary_tree
 from invar_agent.ir.ihcg_bridge import SealedSciIR, seal_sciir_ihcg
-from invar_agent.ir.schema import SciIR, SlotRole
+from invar_agent.ir.schema import SciIR, SlotRole, trajectory_reduction_diagnostics
+from invar_agent.healing.deterministic_ast import MATH_FUNCS
+from invar_agent.research.forcing import aligned_steps
 
 if TYPE_CHECKING:
     from invar_agent.research.meaningfulness import ForcingSchedule
@@ -252,6 +255,8 @@ def compile_time_forcing_schedule(
     *,
     state_symbols: Optional[set[str]] = None,
     param_prefix: str = "u__",
+    fixed_values: dict[str, float] | None = None,
+    selectors: bool = False,
 ) -> tuple[str, Optional["ForcingSchedule"], dict[str, tuple[float, float]]]:
     """UPG-006 / NF-04: Lower time-only `Cond`s in an ODE expression into a smooth
     `ForcingSchedule` over compiler-owned `CONTROL_PARAM` slots `u__0`, `u__1`, ...
@@ -269,6 +274,12 @@ def compile_time_forcing_schedule(
         return expr_str, None, {}
 
     state_set = set(state_symbols or ())
+
+    class _BindFixed(_ast.NodeTransformer):
+        def visit_Name(self, node):
+            if node.id in (fixed_values or {}):
+                return _ast.copy_location(_ast.Constant(fixed_values[node.id]), node)
+            return node
 
     def _free_names(node: _ast.AST) -> set[str]:
         return {n.id for n in _ast.walk(node) if isinstance(n, _ast.Name)}
@@ -298,6 +309,8 @@ def compile_time_forcing_schedule(
             _extract_t_breakpoints(test.operand, bps)
             return
         if isinstance(test, _ast.Compare):
+            if not all(isinstance(op, (_ast.Lt, _ast.LtE, _ast.Gt, _ast.GtE, _ast.Eq, _ast.NotEq)) for op in test.ops):
+                raise ValueError("PIECEWISE_STATE_DEPENDENT_UNSUPPORTED: unsupported comparison")
             operands = [test.left, *test.comparators]
             for a, b in zip(operands, operands[1:]):
                 if isinstance(a, _ast.Name) and a.id == t_symbol and _const_frac(b) is not None:
@@ -344,7 +357,23 @@ def compile_time_forcing_schedule(
     class _Replacer(_ast.NodeTransformer):
         def visit_IfExp(self, node: _ast.IfExp) -> _ast.AST:
             nonlocal counter
+            node.test = _BindFixed().visit(node.test)
             _extract_t_breakpoints(node.test, breakpoints)
+            if selectors:
+                allowed = (_ast.Constant, _ast.Name, _ast.IfExp)
+                if any(not isinstance(branch, allowed) and _const_frac(branch) is None
+                       for branch in (node.body, node.orelse)):
+                    raise ValueError("PIECEWISE_STATE_DEPENDENT_UNSUPPORTED: factor branch arithmetic outside the time forcing")
+                key = _ast.unparse(node.test)
+                if key not in slot_for_cond:
+                    slot_for_cond[key] = (f"{param_prefix}{counter}", node)
+                    counter += 1
+                name = slot_for_cond[key][0]
+                parts = []
+                for branch, factor in ((node.body, name), (node.orelse, f"(1 - {name})")):
+                    if _const_frac(branch) != 0:
+                        parts.append(f"({factor}) * ({_ast.unparse(self.visit(branch))})")
+                return _ast.copy_location(_ast.parse(" + ".join(parts) or "0", mode="eval").body, node)
             b_val = _const_frac(node.body)
             e_val = _const_frac(node.orelse)
             if b_val is None or e_val is None:
@@ -376,7 +405,8 @@ def compile_time_forcing_schedule(
         mid = (a + b) / 2
         vals: dict[str, str] = {}
         for _key, (sname, cnode) in slot_for_cond.items():
-            chosen = _const_frac(cnode.body) if _eval_pred_at(cnode.test, mid) else _const_frac(cnode.orelse)
+            active = _eval_pred_at(cnode.test, mid)
+            chosen = Fraction(int(active)) if selectors else _const_frac(cnode.body if active else cnode.orelse)
             assert chosen is not None
             vals[sname] = f"{chosen.numerator}/{chosen.denominator}" if chosen.denominator != 1 else str(chosen.numerator)
             fv = float(chosen)
@@ -395,7 +425,9 @@ def compile_time_forcing_schedule(
     return _ast.unparse(new_tree.body), sched, domains
 
 
-def emit_python_kernel_from_sciir(ir: SciIR) -> str:
+def emit_python_kernel_from_sciir(
+    ir: SciIR, *, forcing_rhs: dict[str, str] | None = None, forcing_slots: tuple[str, ...] = (),
+) -> str:
     """ARCH-006: Deterministically emit a pure v9-friendly Python kernel from SciIR.
 
     - ODE_PDE emits genuine 4-stage classical RK4 matching ``_prove_rk4_assignments``.
@@ -405,6 +437,9 @@ def emit_python_kernel_from_sciir(ir: SciIR) -> str:
       observable reductions.
     - Control parameters are strictly read-only.
     """
+    if diagnostics := trajectory_reduction_diagnostics(ir):
+        from .diagnostics import LoweringError
+        raise LoweringError(diagnostics)
     symbols_sorted = sorted(ir.symbols, key=lambda x: (x.slot_index, x.name))
     slot_idx_map = {s.name: idx for idx, s in enumerate(symbols_sorted)}
     sym_names = set(slot_idx_map.keys())
@@ -457,18 +492,34 @@ def emit_python_kernel_from_sciir(ir: SciIR) -> str:
                     if sub is not None:
                         _scan_expr_for_indep(sub)
 
-            for lb in ir.let_bindings:
-                _scan_expr_for_indep(getattr(lb, "expr", None))
+            clock_lets = {lb.name: _render_expr_to_python(lb.expr, sym_names) for lb in ir.let_bindings}
+
+            def _scan_with_lets(entry):
+                expr = _render_expr_to_python(entry.expr, sym_names)
+                for name, value in reversed(tuple(clock_lets.items())):
+                    expr = _substitute_state_vars(expr, {name: value})
+                used_indep.update(n.id for n in ast.walk(ast.parse(expr, mode="eval"))
+                                  if isinstance(n, ast.Name) and n.id in indep_names)
+
+            if not forcing_rhs:
+                for lb in ir.let_bindings:
+                    _scan_expr_for_indep(getattr(lb, "expr", None))
             for eq in ir.dynamics_or_residuals:
-                _scan_expr_for_indep(getattr(eq, "expr", None))
+                if eq.target in (forcing_rhs or {}):
+                    used_indep.update(n.id for n in ast.walk(ast.parse(forcing_rhs[eq.target], mode="eval"))
+                                      if isinstance(n, ast.Name) and n.id in indep_names)
+                else:
+                    _scan_expr_for_indep(getattr(eq, "expr", None))
             for obs in ir.observables:
-                _scan_expr_for_indep(getattr(obs, "expr", None))
+                _scan_with_lets(obs)
             clock_syms = [s for s in indep_syms if s.name in used_indep]
 
     lines: list[str] = ["import math", "", "def simulation_step(buf, dt):"]
     # 1. Read all symbols from their unique contiguous canonical slots (CONTROL_PARAM / CONSTANT read-only)
     for idx, s in enumerate(symbols_sorted):
         lines.append(f"    {s.name} = buf.data[{idx}]")
+    for idx, name in enumerate(forcing_slots, start=len(symbols_sorted)):
+        lines.append(f"    {name} = buf.data[{idx}]")
 
     # Build inlined let-binding map so RK4 stages re-evaluate let-bindings at intermediate states
     let_exprs: list[tuple[str, str]] = []
@@ -487,6 +538,15 @@ def emit_python_kernel_from_sciir(ir: SciIR) -> str:
         for s in rk4_syms:
             if s.name in clock_name_set:
                 raw_rhs[s.name] = "1.0"
+            elif s.name in (forcing_rhs or {}):
+                class _MathCalls(ast.NodeTransformer):
+                    def visit_Call(self, node):
+                        self.generic_visit(node)
+                        if isinstance(node.func, ast.Name) and node.func.id in MATH_FUNCS:
+                            node.func = ast.Attribute(value=ast.Name(id="math", ctx=ast.Load()),
+                                                      attr=node.func.id, ctx=ast.Load())
+                        return node
+                raw_rhs[s.name] = ast.unparse(_MathCalls().visit(ast.parse(forcing_rhs[s.name], mode="eval")).body)
             else:
                 eq = state_eqs.get(s.name)
                 base_rhs = _render_expr_to_python(eq.expr, sym_names) if eq else "0.0"
@@ -514,6 +574,17 @@ def emit_python_kernel_from_sciir(ir: SciIR) -> str:
             )
             lines.append(f"    buf.data[{slot_idx_map[s.name]}] = {s.name}")
         # Re-emit let-bindings at the updated state for downstream observables
+        if forcing_rhs:
+            required = {
+                node.id for obs in ir.observables
+                for node in ast.walk(ast.parse(_render_expr_to_python(obs.expr, sym_names), mode="eval"))
+                if isinstance(node, ast.Name)
+            }
+            for lname, lrhs in reversed(let_exprs):
+                if lname in required:
+                    required.update(node.id for node in ast.walk(ast.parse(lrhs, mode="eval"))
+                                    if isinstance(node, ast.Name))
+            let_exprs = [(name, rhs) for name, rhs in let_exprs if name in required]
         for lname, lrhs in let_exprs:
             lines.append(f"    {lname} = {lrhs}")
     else:
@@ -588,6 +659,9 @@ def sciir_to_research_blueprint(
     from invar_agent.research.formal_evidence import bind_obligation_provenance
 
     ir = sealed.ir
+    if diagnostics := trajectory_reduction_diagnostics(ir):
+        from .diagnostics import LoweringError
+        raise LoweringError(diagnostics)
     temporal = sciir_temporal_scope_diagnostics(ir, user_prompt, question_kind)
     if temporal:
         from .diagnostics import Diagnostic, LoweringError
@@ -870,11 +944,51 @@ def sciir_to_research_blueprint(
     if ledger.duration_si_s is not None and ir.archetype.value == "ODE_PDE":
         dt, steps = reconcile_si_horizon(ledger, dt, steps)
 
+    forcing_schedule = None
+    forcing_rhs: dict[str, str] = {}
+    forcing_notes: list[str] = []
+    if ir.archetype.value == "ODE_PDE":
+        ode_items = [(name, eq) for name, eq in ihcg_equations.items() if eq["kind"] == "ODE_RHS"]
+        discontinuous = [(name, eq) for name, eq in ode_items
+                         if any(isinstance(n, ast.IfExp) for n in ast.walk(ast.parse(eq["expression"], mode="eval")))]
+        if discontinuous:
+            clocks = [s for s in symbols_sorted if s.role == SlotRole.INDEPENDENT_VAR]
+            if len(clocks) != 1:
+                raise ValueError("PIECEWISE_TIME_CLOCK_UNBOUND: time forcing requires one independent variable")
+            clock = clocks[0]
+            start = Fraction(str(initial_state[slot_map[clock.name]]))
+            horizon = Fraction(str(ledger.duration_si_s if ledger.duration_si_s is not None else span))
+            raw = "(" + ", ".join(f"({eq['expression']})" for _, eq in discontinuous) + ",)"
+            prefix = "u__forcing_"
+            while any(name.startswith(prefix) for name in (*sym_names, *let_map)):
+                prefix += "_"
+            rewritten, forcing_schedule, forcing_domains = compile_time_forcing_schedule(
+                raw, clock.name, start, start + horizon, state_symbols=derivative_states,
+                param_prefix=prefix, fixed_values={
+                    name: domain[name][0] for name in control_names
+                    if name in domain and domain[name][0] == domain[name][1]
+                }, selectors=True,
+            )
+            steps = aligned_steps(forcing_schedule, steps, budget=4096)
+            dt = float(horizon / steps)
+            for (name, eq), rhs_node in zip(discontinuous, ast.parse(rewritten, mode="eval").body.elts):
+                lowered_rhs = ast.unparse(rhs_node)
+                forcing_notes.append(f"{name}: {eq['expression']} lowered to {lowered_rhs}")
+                eq["expression"] = forcing_rhs[eq["state_symbol"]] = lowered_rhs
+            for name in forcing_schedule.symbols:
+                idx = slot_map[name] = len(initial_state)
+                ihcg_slots.append({"slot_idx": idx, "symbol": name, "si_dim": [0] * 7,
+                                   "role": "CONTROL_PARAM", "semantic_tag": 0})
+                domain[name] = list(forcing_domains[name])
+                initial_state.append(float(Fraction(forcing_schedule.segments[0].values[name])))
+
     for s in symbols_sorted:
         if s.role == SlotRole.INDEPENDENT_VAR and s.name not in domain:
             t0 = float(s.initial_or_default)
             domain[s.name] = [t0, t0 + dt * steps]
-    kernel_code = emit_python_kernel_from_sciir(ir)
+    kernel_code = emit_python_kernel_from_sciir(
+        ir, forcing_rhs=forcing_rhs, forcing_slots=forcing_schedule.symbols if forcing_schedule else (),
+    )
     missing_states = {s.name for s in symbols_sorted if s.role == SlotRole.STATE and s.name not in domain}
     pilot_ledger = []
     if missing_states:
@@ -890,6 +1004,9 @@ def sciir_to_research_blueprint(
                 kernel_code, ir, SimpleNamespace(initial_state=initial_state, dt=dt, steps=steps),
                 DynamicCABIBridge(Path(pilot_dir)), user_domains={name: tuple(b) for name, b in domain.items()},
                 mechanism_parameters=mechanism_params[:2],
+                forcing_schedule=forcing_schedule,
+                forcing_slots=slot_map,
+                forcing_rhs=forcing_rhs,
             )
         domain.update({name: list(pilot.omega[name]) for name in missing_states})
         for name, eq in ihcg_equations.items():
@@ -921,6 +1038,9 @@ def sciir_to_research_blueprint(
             "claimless": not any(ob["obligation_class"] == "HYPOTHESIS_TARGET" for ob in ihcg_obligations),
         },
     }
+    if forcing_schedule is not None:
+        ihcg_evidence["evidence"]["forcing_schedule"] = forcing_schedule.model_dump(mode="json")
+        ihcg_evidence["notes"] = forcing_notes
 
     prompt_tokens = [
         tok for tok in _re.findall(r"[A-Za-z][A-Za-z0-9_-]{3,}", user_prompt or "")

@@ -3972,8 +3972,26 @@ class ResearchStateMachine:
                 if e.get("kind") in {"TRAJECTORY_MAX","TRAJECTORY_MIN"}}
             if reductions:
                 km_kw["trace_slots"] = tuple(bp.variable_map[e["state_symbol"]] for e in reductions.values())
-            run = await self._run_kernel_guarded(cpp_code, py_code, initial, contract, entry,
-                                                 stage, **km_kw)
+            schedule_data = pack.get("evidence", {}).get("forcing_schedule")
+            if schedule_data:
+                from .forcing import apply_forcing, forcing_grid, merge_segment_result
+                from .meaningfulness import ForcingSchedule
+
+                schedule = ForcingSchedule.model_validate_json(json.dumps(schedule_data))
+                run = None
+                vector = initial
+                for count, values in forcing_grid(schedule, bp.variable_map, contract.dt, contract.steps):
+                    segment = await self._run_kernel_guarded(
+                        cpp_code, py_code, apply_forcing(vector, values),
+                        contract.model_copy(update={"steps": count}), entry, stage, **km_kw,
+                    )
+                    run = merge_segment_result(run, segment)
+                    if not segment.get("finite"):
+                        break
+                    vector = segment["state"]
+            else:
+                run = await self._run_kernel_guarded(cpp_code, py_code, initial, contract, entry,
+                                                     stage, **km_kw)
             if reductions:
                 from .meaningfulness import quadratic_peak
                 run["state"] = list(run["state"])

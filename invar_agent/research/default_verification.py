@@ -22,6 +22,7 @@ import z3
 from invar_agent import _native
 from . import meaningfulness as m
 from .accretion import code_hash
+from .forcing import apply_forcing, forcing_grid, merge_segment_result
 from .epistemic import ExecutionEvidence
 from .evolution import _SymbolicKernel
 from .falsification import MarginSpec, WitnessEvaluation, _claim_margin, _model_constraints, _is_formula, _ExactTranslator
@@ -733,32 +734,15 @@ class _Kernel:
             initial.append(0.0)
         self._compile(code,already_instrumented=True)
         cpp = self.compiled[code]
-        if self.graph.forcing_schedule is not None and self.graph.forcing_schedule.segments:
-            from fractions import Fraction
-            sched = self.graph.forcing_schedule
-            dt_frac = Fraction(str(dt))
-            seg_steps_list: list[tuple[int, dict[str, float]]] = []
-            total_seg_steps = 0
-            for seg in sched.segments:
-                dur = Fraction(seg.t_end) - Fraction(seg.t_start)
-                ratio = dur / dt_frac
-                if ratio.denominator != 1 or ratio.numerator <= 0 or (ratio.numerator % 2 != 0):
-                    raise UnsupportedVerification(
-                        f"SEGMENT_GRID_UNALIGNED: segment [{seg.t_start}, {seg.t_end}] has {ratio} steps at dt={dt}"
-                    )
-                n_seg = int(ratio.numerator)
-                total_seg_steps += n_seg
-                seg_vals = {sym: float(Fraction(val_s)) for sym, val_s in seg.values.items()}
-                seg_steps_list.append((n_seg, seg_vals))
-            if total_seg_steps > 65536:
-                raise UnsupportedVerification("VERIFICATION_GRID_BUDGET_EXCEEDED")
+        if self.graph.forcing_schedule is not None:
+            try:
+                seg_steps_list = list(forcing_grid(self.graph.forcing_schedule, self.slots, dt, steps))
+            except ValueError as error:
+                raise UnsupportedVerification(str(error)) from error
             cur_state = list(initial)
-            all_trace_vals: list[list[float]] = []
-            last_diag = {"projected_steps": 0, "stabilized_steps": 0}
+            result = None
             for n_seg, seg_vals in seg_steps_list:
-                for sym, fv in seg_vals.items():
-                    if sym in self.slots:
-                        cur_state[self.slots[sym]] = fv
+                cur_state = apply_forcing(cur_state, seg_vals)
                 try:
                     seg_res = (
                         self.machine.bridge.run(
@@ -784,13 +768,7 @@ class _Kernel:
                 if not seg_res.get("finite"):
                     raise UnsupportedVerification("NONFINITE_EXECUTABLE_RESULT")
                 cur_state = list(seg_res["state"])
-                if trace and seg_res.get("trace_values"):
-                    all_trace_vals.extend(seg_res["trace_values"])
-                d = seg_res.get("diag") or {}
-                last_diag["projected_steps"] = int(last_diag.get("projected_steps", 0)) + int(d.get("projected_steps", 0))
-                last_diag["stabilized_steps"] = int(last_diag.get("stabilized_steps", 0)) + int(d.get("stabilized_steps", 0))
-            result = {"finite": True, "state": cur_state, "trace_values": all_trace_vals, "diag": last_diag}
-            steps = total_seg_steps
+                result = merge_segment_result(result, seg_res)
         else:
             try:
                 result = self.machine.bridge.run(cpp, initial, dt, steps, timeout_seconds=min(2.0,self.contract.timeout_seconds),trace_slots=(index,*[self.slots[e.state_symbol] for e in self.temporal.values()]) if trace else ()) if cpp else self.machine.bridge.run_python(code, initial, dt, steps, timeout_seconds=2.0,trace_slots=(index,*[self.slots[e.state_symbol] for e in self.temporal.values()]) if trace else ())
