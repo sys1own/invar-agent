@@ -109,6 +109,15 @@ _CLAIM_CMP_RE = re.compile(
     rf"\b([A-Za-z][A-Za-z0-9_]{{0,24}})\s*(<=|>=|<|>)\s*({_NUM_RE})\s*(%|K|W|nW|mV|V)?"
 )
 
+_EXPLICIT_CLAIM_PREFIX_RE = re.compile(
+    r"\b(?:claim|hypothesis)\s*(?:is(?:\s+that)?\s+|:\s*)$",
+    re.I,
+)
+_BOUNDARY_TARGET_RE = re.compile(
+    rf"\b(?:find|determine|identify)\s+(?:the\s+)?boundary\b[^.!?;]*?"
+    rf"\bat\s+which\s+\w+(?:\(\s*{_NUM_RE}\s*\))?\s*(?:==?|equals\s+)\s*{_NUM_RE}",
+    re.I,
+)
 _PCT_CLAIM_RE = re.compile(
     rf"\b(?:at\s+least|exceed\w*|>=?|above|greater\s+than|reach\w*|achieve\w*)\s+({_NUM_RE})\s*%",
     re.I,
@@ -242,6 +251,19 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
     return ledger
 
 
+def reconcile_question_kind(prompt: str, question_kind: str) -> str:
+    if question_kind != "COMPUTE":
+        return question_kind
+    if any(
+        _EXPLICIT_CLAIM_PREFIX_RE.search(prompt[:match.start()])
+        for match in _CLAIM_CMP_RE.finditer(prompt)
+    ):
+        return "MIXED"
+    if _BOUNDARY_TARGET_RE.search(prompt):
+        return "DESIGN"
+    return question_kind
+
+
 def user_locked_constants(ledger: ClaimLedger, symbols: Iterable[str]) -> Dict[str, float]:
     """Resolve only user-fixed scalar inputs, without consulting a candidate box."""
     pinned_by_sym: Dict[str, PinnedLiteral] = {}
@@ -346,6 +368,7 @@ def verify_claim_fidelity(
     domain: Mapping[str, Sequence[float]],
     *,
     equations: Optional[Mapping[str, Any]] = None,
+    locked_constants: Optional[Mapping[str, float]] = None,
 ) -> List[ClaimFidelityViolation]:
     """Verify obligations against the prompt's ClaimLedger (ARCH-008 / BUG-012).
 
@@ -355,7 +378,7 @@ def verify_claim_fidelity(
     3. Checks that explicit numeric claim thresholds from the prompt are covered
        by at least one HYPOTHESIS_TARGET obligation.
     """
-    from .meaningfulness import _and, solve_claim_query
+    from .meaningfulness import _and, _parse, _variables, solve_claim_query
 
     violations: List[ClaimFidelityViolation] = []
     hyp_obs = [
@@ -386,7 +409,17 @@ def verify_claim_fidelity(
         audit = {}
         detail = {"obligation_id": ob.get("id"), "expression": expr, "inlined": inlined_expr, "query_audit": audit}
         try:
-            q_neg = solve_claim_query(_and([*env_list, f"not ({inlined_expr})"]), box, timeout_ms=800, audit=audit)
+            query = _and([*env_list, f"not ({inlined_expr})"])
+            q_neg = solve_claim_query(query, box, timeout_ms=800, audit=audit)
+            if q_neg.status == "UNKNOWN" and locked_constants:
+                missing = _variables(_parse(query)) - box.keys()
+                fixed = {name: (value, value) for name, value in locked_constants.items() if name in missing}
+                if fixed:
+                    fixed_audit: dict[str, Any] = {}
+                    detail["locked_constant_query_audit"] = fixed_audit
+                    fixed_neg = solve_claim_query(query, {**box, **fixed}, timeout_ms=800, audit=fixed_audit)
+                    if fixed_neg.status == "UNSAT":
+                        q_neg = fixed_neg
             if q_neg.status == "UNSAT":
                 violations.append(ClaimFidelityViolation(
                     code="TAUTOLOGICAL_TARGET",

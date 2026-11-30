@@ -592,24 +592,37 @@ def trajectory_reduction_diagnostics(
 
     body = draft if draft is not None else ir
     states = {s.name for s in ir.symbols if s.role == SlotRole.STATE}
-    if any(
+    differentiated = {
+        eq.target for eq in body.dynamics_or_residuals if
         eq.target in states and (
             eq.semantics == EquationSemantics.DERIVATIVE
             or (eq.semantics is None and ir.archetype == Archetype.ODE_PDE)
         )
-        for eq in body.dynamics_or_residuals
-    ):
-        return []
-    return [
-        Diagnostic(
-            code="TRAJECTORY_REDUCTION_REQUIRES_DIFFERENTIATED_STATE",
-            field="observables",
-            symbol=obs.target,
-            message=f"Observable {obs.target!r} uses {obs.reduction} but the model has no differentiated STATE. "
-            "Omit the reduction and use a plain predicate for an algebraic claim.",
-        )
-        for obs in body.observables if obs.reduction is not None
-    ]
+    }
+    diagnostics = []
+    for obs in body.observables:
+        if obs.reduction is None:
+            continue
+        if not differentiated:
+            diagnostics.append(Diagnostic(
+                code="TRAJECTORY_REDUCTION_REQUIRES_DIFFERENTIATED_STATE",
+                field="observables",
+                symbol=obs.target,
+                message=f"Observable {obs.target!r} uses {obs.reduction} but the model has no differentiated STATE. "
+                "Omit the reduction and use a plain predicate for an algebraic claim.",
+            ))
+        elif obs.reduction in {"TRAJECTORY_MAX", "TRAJECTORY_MIN"}:
+            source = obs.expr_text.strip() if draft is not None else getattr(obs.expr, "name", None)
+            if source not in differentiated:
+                diagnostics.append(Diagnostic(
+                    code="TRAJECTORY_EXPRESSION_UNSUPPORTED",
+                    field="observables",
+                    symbol=obs.target,
+                    message=f"Observable {obs.target!r} uses {obs.reduction} on a composite expression or "
+                    "an undifferentiated symbol. Certified extrema currently require a direct differentiated STATE. "
+                    "Keep the user's claim unchanged; omit unsupported auxiliary extrema, not the claimed extremum.",
+                ))
+    return diagnostics
 
 
 def derive_archetype(

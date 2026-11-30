@@ -28,6 +28,7 @@ from invar_agent.llm.errors import (
     is_retryable_status,
 )
 from invar_agent.llm.telemetry import current_llm_context, extract_usage_tokens, record_llm_call
+from invar_agent.llm.response_capture import capture_response
 
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEEPSEEK_PROVIDER = "deepseek"
@@ -243,7 +244,21 @@ class DeepSeekChatClient:
                     raise mapped from exc
                 raise
 
-        response = call_with_retries(lambda: _call_once(max_tokens))
+        def _call_and_capture(budget_val, req_extra):
+            response = call_with_retries(lambda: _call_once(budget_val, req_extra))
+            if response.choices:
+                choice = response.choices[0]
+                capture_response(
+                    dict(model=self.model, messages=messages, max_tokens=budget_val, **req_extra),
+                    getattr(choice.message, "content", "") or "",
+                    phase=ctx.get("phase") or "deepseek_generate",
+                    attempt=ctx.get("attempt"),
+                    finish_reason=getattr(choice, "finish_reason", None),
+                    api_key=self.api_key,
+                )
+            return response
+
+        response = _call_and_capture(max_tokens, extra)
         # Thinking models spend completion tokens on reasoning first; when the
         # budget is exhausted the visible content comes back empty with
         # finish_reason="length". Retry at most ONCE with a bounded budget (<=16384),
@@ -271,7 +286,7 @@ class DeepSeekChatClient:
             retry_extra = dict(extra)
             if self.tier == Tier.FAST and not self._injected_client:
                 retry_extra["extra_body"] = {"thinking": {"type": "disabled"}}
-            response = call_with_retries(lambda b=budget, rx=retry_extra: _call_once(b, rx))
+            response = _call_and_capture(budget, retry_extra)
         latency = (time.perf_counter() - start) * 1000.0
         choice_msg = response.choices[0].message
         choice = getattr(choice_msg, "content", "") or ""

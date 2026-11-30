@@ -894,6 +894,15 @@ def sciir_to_research_blueprint(
         if lhs_txt.strip() in indicator_predicates:
             expr_t = indicator_predicates[lhs_txt.strip()]
         else:
+            threshold = sym_by_name.get(rhs_txt)
+            if threshold and threshold.role == SlotRole.CONSTANT and not any(n for n, _ in threshold.dimension.exponents):
+                value = control_values[rhs_txt]
+                candidate = f"{lhs_txt} {ob.comparator} {value}"
+                if bind_obligation_provenance(user_prompt, {
+                    "expression": candidate,
+                    "provenance": ob.provenance.model_dump(mode="json") if ob.provenance else None,
+                }, question_kind=question_kind)["obligation_class"] == "HYPOTHESIS_TARGET":
+                    rhs_txt = str(value)
             expr_t = f"{lhs_txt} {ob.comparator} {rhs_txt}"
         grounded = bind_obligation_provenance(user_prompt, {
             "id": ob.id,
@@ -1029,7 +1038,11 @@ def sciir_to_research_blueprint(
         "evidence": {
             "slots": ihcg_slots,
             "equations": ihcg_equations,
-            "environmental_assumptions": [],
+            "environmental_assumptions": [
+                f"{name} >= {lo!r} and {name} <= {hi!r}"
+                for name, (lo, hi) in ledger.intervals.items()
+                if name in mechanism_params and domain[name] == [lo, hi]
+            ],
             "quantifier_mode": q_mode,
             "mechanism_parameters": mechanism_params[:2],
             "control_values": control_values,

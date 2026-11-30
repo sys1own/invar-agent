@@ -2963,6 +2963,8 @@ async def generate_plan_with_feasibility(question: str,
             contradiction_items, contradiction_advisories = await asyncio.to_thread(
                 detect_contradiction, claim_set_obj, question
             )
+    from .claim_ledger import reconcile_question_kind
+    question_kind = reconcile_question_kind(question, question_kind)
     if contradiction_items:
         core_strs = [
             f"{it.quote} => {it.quantity} {it.relation} {it.si_value} {it.si_unit}"
@@ -2999,6 +3001,7 @@ async def generate_plan_with_feasibility(question: str,
     import os as _os
     if staged_llm_call is not None and _os.environ.get("INVAR_USE_STAGED_SYNTHESIZER", "1") != "0":
         from ..ir.lower_uast import sciir_to_research_blueprint
+        from ..ir.schema import SlotRole
         from ..ir.staged_synthesizer import StagedSciIRSynthesizer
         from .blueprint_compiler import compile_and_preflight_blueprint
         from .claim_ledger import extract_claim_ledger, verify_claim_fidelity
@@ -3055,6 +3058,10 @@ async def generate_plan_with_feasibility(question: str,
                 ihcg_ev.get("environmental_assumptions") or [],
                 ihcg_ev["claim_bounds"] if "claim_bounds" in ihcg_ev else sciir_bp_dict["ihcg_evidence"]["domain"],
                 equations=ihcg_ev.get("equations") or {},
+                locked_constants={
+                    symbol.name: ihcg_ev["control_values"][symbol.name]
+                    for symbol in sealed_for_bp.ir.symbols if symbol.role == SlotRole.CONSTANT
+                },
             )
             if any(getattr(d, "code", "") == "TAUTOLOGICAL_TARGET" for d in fidelity_diags):
                 raise FormalizationError([{
