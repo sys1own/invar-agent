@@ -278,7 +278,7 @@ class ObligationProvenance(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     origin: Literal["USER_PROMPT", "MODEL_DEFAULT"]
-    span: tuple[int, int] | None
+    span: tuple[int, int] | None = None
     quote: str = ""
     thresholds: tuple[str, ...] = ()
 
@@ -289,7 +289,7 @@ class ObligationProvenance(BaseModel):
             not isinstance(value, (tuple, list)) or len(value) != 2
             or any(type(offset) is not int for offset in value)
         ):
-            raise ValueError("span must contain two integer offsets")
+            return None
         return value
 
 

@@ -383,25 +383,27 @@ def verify_claim_fidelity(
                 detail={"obligation_id": ob.get("id"), "expression": expr, "inlined": inlined_expr},
             ))
             continue
+        audit = {}
+        detail = {"obligation_id": ob.get("id"), "expression": expr, "inlined": inlined_expr, "query_audit": audit}
         try:
-            q_neg = solve_claim_query(_and([*env_list, f"not ({inlined_expr})"]), box, timeout_ms=800)
+            q_neg = solve_claim_query(_and([*env_list, f"not ({inlined_expr})"]), box, timeout_ms=800, audit=audit)
             if q_neg.status == "UNSAT":
                 violations.append(ClaimFidelityViolation(
                     code="TAUTOLOGICAL_TARGET",
                     message=f"HYPOTHESIS_TARGET {expr!r} is already entailed by domain/environment alone (tautology).",
-                    detail={"obligation_id": ob.get("id"), "expression": expr},
+                    detail=detail,
                 ))
             elif q_neg.status != "SAT":
                 violations.append(ClaimFidelityViolation(
                     code="NONTRIVIALITY_UNDECIDED",
                     message=f"Nontriviality solver returned {q_neg.status}: {q_neg.reason}",
-                    detail={"obligation_id": ob.get("id"), "expression": expr, "inlined": inlined_expr},
+                    detail=detail,
                 ))
         except Exception as exc:
             violations.append(ClaimFidelityViolation(
                 code="NONTRIVIALITY_UNDECIDED",
                 message=f"Nontriviality check raised {type(exc).__name__}: {exc}",
-                detail={"obligation_id": ob.get("id"), "expression": expr},
+                detail=detail,
             ))
 
     # Check threshold coverage for explicit prompt claim clauses

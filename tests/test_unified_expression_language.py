@@ -32,9 +32,18 @@ from invar_agent.ir.function_registry import (
     register,
 )
 from invar_agent.ir.lower_uast import compile_time_forcing_schedule
+from invar_agent.ir.typechecker import parse_sci_expr
 from invar_agent.research import meaningfulness as m
 from invar_agent.research.stochastic_equilibrium import _Roundoff
 from invar_agent.research.uniqueness import _scale_fractional_si_dims
+
+
+def test_python_pulse_conditional_lowers_to_native_conditionals():
+    assert parse_sci_expr("level if start <= time < stop else 0.0") == parse_sci_expr(
+        "if(start <= time, if(time < stop, level, 0.0), 0.0)"
+    )
+    with pytest.raises(ValueError):
+        parse_sci_expr("level if start <= time < stop else")
 
 
 def test_python_rust_function_registry_parity():

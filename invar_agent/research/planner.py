@@ -34,7 +34,8 @@ Use four cleanly separated namespaces:
 - `typed_slots`: mutable simulation buffer slots ONLY (DYNAMIC_STATE, CONTROL_PARAM, DERIVED_OBSERVABLE, CONSERVATION_AUX, TIME_STEP).
 - `constants`: immutable typed SI physical/model constants (`R_gas`, `F_far`, `T_K`, `C_m`, pool totals, etc.). Constants are NEVER required to exist in `typed_slots`.
 - `derived_expressions`: pure algebraic definitions (`delta_p`, `aec_ratio`, etc.) over `typed_slots` and `constants`. Derived expressions are NEVER required to exist in `typed_slots` unless promoted.
-- `ihcg_evidence`: `{"evidence":{"slots":[...],"equations":{},"environmental_assumptions":[],"obligations":[{"id":"h","expression":"<formal claim>","obligation_class":"HYPOTHESIS_TARGET","prompt_quote":"<optional provenance quote>"}],"quantifier_mode":"FORALL","mechanism_parameters":[],"assumptions_ledger":[]},"domain":{},"archetype":"ODE_PDE"}`.
+- `ihcg_evidence`: `{"evidence":{"slots":[...],"equations":{},"environmental_assumptions":[],"obligations":[{"id":"h","expression":"<formal claim>","obligation_class":"HYPOTHESIS_TARGET","provenance":{"origin":"USER_PROMPT","quote":"<verbatim user claim with all threshold literals>"}}],"quantifier_mode":"FORALL","mechanism_parameters":[],"assumptions_ledger":[]},"domain":{},"archetype":"ODE_PDE"}`.
+Copy claim quotes verbatim from the user request. Do not supply offsets or paraphrase a quote.
 Keep physical symbols, variable_map indices, domains, code and contracts consistent. A claimed bound must apply to the computed physical observable, not an input containing the desired answer. Retain strictness and quantifiers exactly; an execution tolerance must not weaken a sealed inequality.
 For a single bounded study use one stage. Later stages require explicit sealed IHCG extensions; do not manufacture stages just to rephrase a refutation.
 Formal JSON shapes are strict:
@@ -284,9 +285,7 @@ _FORMAL_EXAMPLE_PACK = {
         "equations": {"y": {"expression": "2*x", "si_dim": [0]*7}},
         "environmental_assumptions": ["x >= 0"],
         "obligations": [{"id": "h", "expression": "y >= x", "obligation_class": "HYPOTHESIS_TARGET",
-            "provenance": {"origin": "USER_PROMPT", "quote": "y >= x",
-                "span": [_FORMAL_EXAMPLE_PROMPT.index("y >= x"), _FORMAL_EXAMPLE_PROMPT.index("y >= x")+len("y >= x")]},
-            "prompt_quote": "y >= x", "prompt_span": [_FORMAL_EXAMPLE_PROMPT.index("y >= x"), _FORMAL_EXAMPLE_PROMPT.index("y >= x")+len("y >= x")]}],
+            "provenance": {"origin": "USER_PROMPT", "quote": "y >= x"}}],
         "quantifier_mode": "FORALL", "mechanism_parameters": ["x"],
     },
     "domain": {"x": [0, 1], "y": [0, 2]}, "archetype": "ODE_PDE",
@@ -3059,7 +3058,7 @@ async def generate_plan_with_feasibility(question: str,
                     "error_type": "TautologicalTargetError",
                     "code": "TAUTOLOGICAL_TARGET",
                     "error": "TAUTOLOGICAL_TARGET: TRIVIAL_DEDUCIBLE_WITHOUT_MODEL — claim is entailed without model dynamics",
-                    "diagnostics": [{"code": d.code, "message": d.message} for d in fidelity_diags],
+                    "diagnostics": [{"code": d.code, "message": d.message, "detail": d.detail} for d in fidelity_diags],
                 }])
             if any(getattr(d, "code", "") == "CLAIM_UNCOVERED" for d in fidelity_diags):
                 raise FormalizationError([{
@@ -3068,14 +3067,14 @@ async def generate_plan_with_feasibility(question: str,
                     "error_type": "ClaimUncoveredError",
                     "code": "CLAIM_UNCOVERED",
                     "error": "CLAIM_UNCOVERED: prompt claim thresholds are missing from HYPOTHESIS_TARGET obligations",
-                    "diagnostics": [{"code": d.code, "message": d.message} for d in fidelity_diags],
+                    "diagnostics": [{"code": d.code, "message": d.message, "detail": d.detail} for d in fidelity_diags],
                 }])
             if any(d.code == "NONTRIVIALITY_UNDECIDED" for d in fidelity_diags):
                 raise FormalizationError([{
                     "attempt": 1, "ok": False, "error_type": "NontrivialityUndecidedError",
                     "code": "NONTRIVIALITY_UNDECIDED",
                     "error": "NONTRIVIALITY_UNDECIDED: could not establish claim nontriviality",
-                    "diagnostics": [{"code": d.code, "message": d.message} for d in fidelity_diags],
+                    "diagnostics": [{"code": d.code, "message": d.message, "detail": d.detail} for d in fidelity_diags],
                 }])
             preflight = await asyncio.to_thread(
                 compile_and_preflight_blueprint,

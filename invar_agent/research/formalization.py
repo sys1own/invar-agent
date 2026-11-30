@@ -7,6 +7,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from contextvars import ContextVar
 from fractions import Fraction
 from pathlib import Path
@@ -488,12 +489,14 @@ async def formalize_blueprint(question, blueprint, complete, *, repair_complete=
         'Quantified example: "for all R0 in [2,4], Reff<1" -> `quantifier_mode="BOUNDARY"`, `domain={"R0":[2,4],...}`, '
         '`quantifier_binders=[{"symbol":"R0","lo":2,"hi":4,"lo_open":false,"hi_open":false}]`, '
         'and obligation `{"id":"h0","expression":"Reff < 1","obligation_class":"HYPOTHESIS_TARGET"}` (bare inequality, never "For all ..."). '
-        'Each user claim requires `provenance` with origin USER_PROMPT, span [start,end] into the NFC-normalized original request, '
-        'the exact quote, and thresholds as verbatim numeric strings. Never fabricate a claim for a compute-only request. '
+        'Each user claim requires `provenance` with origin USER_PROMPT and a `quote` copied verbatim from the original request, '
+        'including every threshold literal. Do not supply offsets. Never fabricate a claim for a compute-only request. '
         'Preserve strict criteria exactly: x < 1 must not become x < 1 - epsilon.\n'
+        'List swept inputs in mechanism_parameters with their full domain, not in control_values. '
+        'Reserve control_values for fixed inputs.\n'
         'JSON schema derived from the compiler models:\n' + json.dumps(judgment_json_schema()) +
         '\nWorked example (unrelated; blueprint has typed dimensionless x,y):\n' + _FORMAL_EXAMPLE_PROMPT + '\n' + json.dumps(example) +
-        '\nOriginal request:\n' + question + '\nImmutable blueprint:\n' + json.dumps(blueprint)
+        '\nOriginal request:\n' + unicodedata.normalize("NFC", question) + '\nImmutable blueprint:\n' + json.dumps(blueprint)
     )
     base_prompt = prompt
     errors = []

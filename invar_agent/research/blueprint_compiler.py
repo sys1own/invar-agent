@@ -1768,6 +1768,7 @@ def compile_and_preflight_blueprint(
             assumptions_ledger=assumptions_ledger,
         )
     domain = pack["domain"]
+    evidence = pack["evidence"]
 
     for sym in sorted(references):
         if sym in domain:
@@ -1885,6 +1886,28 @@ def compile_and_preflight_blueprint(
                     for name, value in locked.items():
                         if name in variable_map and variable_map[name] < len(values):
                             values[variable_map[name]] = value
+    control_values = evidence.get("control_values")
+    if isinstance(control_values, dict):
+        for name in evidence.get("mechanism_parameters", ()):
+            bounds = domain.get(name)
+            value = control_values.get(name)
+            if (
+                bounds is not None and bounds[0] < bounds[1]
+                and type(value) in (int, float) and math.isfinite(value)
+                and not bounds[0] <= value <= bounds[1]
+                and name not in slot_fixed_values
+            ):
+                del control_values[name]
+                midpoint = bounds[0] / 2 + bounds[1] / 2
+                for contract in bp.get("contracts", ()):
+                    values = contract.get("initial_state")
+                    index = variable_map.get(name)
+                    if isinstance(values, list) and index is not None and index < len(values):
+                        if not bounds[0] <= values[index] <= bounds[1]:
+                            values[index] = midpoint
+                    named = contract.get("initial_values")
+                    if isinstance(named, dict) and name in named and not bounds[0] <= named[name] <= bounds[1]:
+                        named[name] = midpoint
     if evidence.get("claim_bounds") is not None:
         evidence["claim_bounds"] = {name: bounds for name, bounds in evidence["claim_bounds"].items() if name in references}
 

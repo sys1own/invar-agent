@@ -1345,7 +1345,7 @@ def _witness_probe(node, box, deadline):
 
 def _solve_query(expression: str, domain: Mapping[str, Sequence[float]], *, witness: bool = False,
                 timeout_ms: int = SMT_TIMEOUT_MS, max_boxes: int = MAX_BOXES, _deadline: float | None = None,
-                prefer_linear_outer: bool = False) -> QueryResult:
+                prefer_linear_outer: bool = False, audit: dict | None = None) -> QueryResult:
     """Four-tier solver; outer-relaxation SAT is never an exact SAT result."""
     if not 0 < timeout_ms <= SMT_TIMEOUT_MS or not 0 < max_boxes <= MAX_BOXES: raise ValueError("SMT budget outside deterministic caps")
     deadline = min(_deadline or math.inf, time.monotonic() + timeout_ms/1000)
@@ -1379,7 +1379,7 @@ def _solve_query(expression: str, domain: Mapping[str, Sequence[float]], *, witn
         reduced = _and([ast.unparse(part) for part in clauses])
         remaining = int((deadline-time.monotonic())*1000)
         if remaining <= 0: return QueryResult(status="UNKNOWN",z3_tier_used="UNKNOWN",reason="TIME_BUDGET_EXHAUSTED")
-        result = _solve_query(reduced,box,witness=witness,timeout_ms=min(timeout_ms,remaining),max_boxes=max_boxes,_deadline=deadline,prefer_linear_outer=prefer_linear_outer)
+        result = _solve_query(reduced,box,witness=witness,timeout_ms=min(timeout_ms,remaining),max_boxes=max_boxes,_deadline=deadline,prefer_linear_outer=prefer_linear_outer,audit=audit)
         return result.model_copy(update={"witness":None,"exact_model":"; ".join(eliminated)+"; "+(result.exact_model or "")})
     # Propagate exact top-level constant equalities (name == literal) into box before Fixed()
     # so constant-bound nonlinear systems collapse to their true active dimension & degree.
@@ -1414,12 +1414,20 @@ def _solve_query(expression: str, domain: Mapping[str, Sequence[float]], *, witn
     if degree <= 1 or not prefer_linear_outer and degree <= 6 and len(_variables(node)) <= 8:
         tier = "QF_LRA" if degree <= 1 else "QF_NRA"
         tr = _Translator(box, False)
-        formula = tr.formula(node)
+        try:
+            formula = tr.formula(node)
+        except (ValueError, OverflowError, ZeroDivisionError) as exc:
+            if audit is None:
+                raise
+            audit["translation_error"] = str(exc)
+            formula = None
         solver = z3.SolverFor(tier)
         remaining = max(0, int((deadline-time.monotonic())*1000))
-        if remaining:
+        if remaining and formula is not None:
             solver.set(timeout=min(500 if tier == "QF_LRA" else 1200, remaining), rlimit=1_000_000 if tier == "QF_LRA" else 5_000_000)
             solver.add(*tr.constraints, formula)
+            if audit is not None:
+                audit["z3_queries"].append(solver.to_smt2())
             answer = solver.check()
             if answer == z3.unsat: return QueryResult(status="UNSAT", z3_tier_used=tier)
             if answer == z3.sat:
@@ -1430,11 +1438,20 @@ def _solve_query(expression: str, domain: Mapping[str, Sequence[float]], *, witn
     while queue and evaluated < max_boxes and time.monotonic() < outer_deadline:
         current = queue.pop(); evaluated += 1
         candidate = None
+        if audit is not None:
+            try:
+                if _truth(node, current) is False:
+                    continue
+            except (ValueError, KeyError, OverflowError, ZeroDivisionError):
+                pass
         try:
             tr = _Translator(current, True); formula = tr.formula(node)
             solver = z3.SolverFor("QF_LRA")
             solver.set(timeout=max(1, min(100, int((outer_deadline-time.monotonic())*1000))), rlimit=1_000_000)
-            solver.add(*tr.constraints, formula); answer = solver.check()
+            solver.add(*tr.constraints, formula)
+            if audit is not None:
+                audit["z3_queries"].append(solver.to_smt2())
+            answer = solver.check()
             if answer == z3.unsat: continue
             if answer == z3.sat:
                 candidate = _model_point(solver.model(), tr.vars)
@@ -1460,7 +1477,7 @@ def _solve_query(expression: str, domain: Mapping[str, Sequence[float]], *, witn
 
 def solve_query(expression: str, domain: Mapping[str, Sequence[float]], *, witness: bool = False,
                 timeout_ms: int = SMT_TIMEOUT_MS, max_boxes: int = MAX_BOXES, _deadline: float | None = None,
-                prefer_linear_outer: bool = False) -> QueryResult:
+                prefer_linear_outer: bool = False, audit: dict | None = None) -> QueryResult:
     from ..runtime.isolation import run_on_z3_thread
 
     return run_on_z3_thread(
@@ -1472,12 +1489,13 @@ def solve_query(expression: str, domain: Mapping[str, Sequence[float]], *, witne
         max_boxes=max_boxes,
         _deadline=_deadline,
         prefer_linear_outer=prefer_linear_outer,
+        audit=audit,
     )
 
 
 def _solve_query_entry(expression: str, domain: Mapping[str, Sequence[float]], *, witness: bool = False,
                        timeout_ms: int = SMT_TIMEOUT_MS, max_boxes: int = MAX_BOXES, _deadline: float | None = None,
-                       prefer_linear_outer: bool = False) -> QueryResult:
+                       prefer_linear_outer: bool = False, audit: dict | None = None) -> QueryResult:
     """Run a shared 1500 ms cooperative budget, including native witness work.
 
     Parsing, one native call, solver teardown and OS scheduling are not preemptible.
@@ -1487,7 +1505,7 @@ def _solve_query_entry(expression: str, domain: Mapping[str, Sequence[float]], *
     try:
         if not 0 < timeout_ms <= SMT_TIMEOUT_MS or not 0 < max_boxes <= MAX_BOXES: raise ValueError("SMT budget outside deterministic caps")
         _check_query_deadline()
-        return _solve_query(expression, domain, witness=witness, timeout_ms=timeout_ms, max_boxes=max_boxes, _deadline=deadline,prefer_linear_outer=prefer_linear_outer)
+        return _solve_query(expression, domain, witness=witness, timeout_ms=timeout_ms, max_boxes=max_boxes, _deadline=deadline,prefer_linear_outer=prefer_linear_outer,audit=audit)
     except _DeadlineExceeded:
         return QueryResult(status="UNKNOWN", z3_tier_used="UNKNOWN", reason="TOTAL_TIME_BUDGET_EXHAUSTED")
     finally:
@@ -1498,12 +1516,29 @@ def _and(expressions: Sequence[str]) -> str:
     return " and ".join(f"({e})" for e in expressions) or "True"
 
 
-def solve_claim_query(expression, domain, *, timeout_ms=800, _deadline=None):
+class _UnboundedClaimTranslator(_Translator):
+    def __init__(self, box):
+        super().__init__(box, False)
+        self.divisions = []
+
+    def term(self, node):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) and _fraction(node.right) in (None, 0):
+            _check_query_deadline()
+            numerator, divisor = self.term(node.left), self.term(node.right)
+            quotient = z3.FreshReal("claim_quotient")
+            self.divisions.append((divisor, quotient * divisor == numerator))
+            return quotient
+        return super().term(node)
+
+
+def solve_claim_query(expression, domain, *, timeout_ms=800, _deadline=None, audit=None):
     """Do not invent bounds for symbols not restricted by the claim."""
+    if audit is not None:
+        audit.update(query=expression, claim_bounds=dict(domain), z3_queries=[])
     node = _parse(expression)
     names = _variables(node)
     if names <= domain.keys():
-        return solve_query(expression, domain, witness=True, timeout_ms=timeout_ms, _deadline=_deadline)
+        return solve_query(expression, domain, witness=True, timeout_ms=timeout_ms, _deadline=_deadline, audit=audit)
     from ..runtime.isolation import run_on_z3_thread
 
     def exact():
@@ -1513,22 +1548,44 @@ def solve_claim_query(expression, domain, *, timeout_ms=800, _deadline=None):
             degree = _degree(node)
             if degree <= 6:
                 tier = "QF_LRA" if degree <= 1 else "QF_NRA"
-                tr = _Translator(_bounds(domain), False)
+                tr = _UnboundedClaimTranslator(_bounds(domain))
                 tr.vars.update({s: z3.Real(s) for s in names - domain.keys()})
                 formula = tr.formula(node)
+                solver = z3.SolverFor(tier)
+                solver.add(*tr.constraints)
+                for divisor, definition in tr.divisions:
+                    remaining = int((deadline - time.monotonic()) * 1000)
+                    if remaining <= 0:
+                        raise _DeadlineExceeded()
+                    solver.set(timeout=remaining, rlimit=1_000_000)
+                    solver.push()
+                    solver.add(divisor == 0)
+                    if audit is not None:
+                        audit["z3_queries"].append(solver.to_smt2())
+                    answer = solver.check()
+                    solver.pop()
+                    if answer != z3.unsat:
+                        raise _DomainError("Could not exclude a zero divisor over the claim domain")
+                    solver.add(definition)
                 remaining = int((deadline - time.monotonic()) * 1000)
                 if remaining > 0:
-                    solver = z3.SolverFor(tier)
                     solver.set(timeout=remaining, rlimit=1_000_000)
-                    solver.add(*tr.constraints, formula)
+                    solver.add(formula)
+                    if audit is not None:
+                        audit["z3_queries"].append(solver.to_smt2())
                     answer = solver.check()
                     if answer == z3.unsat:
                         return QueryResult(status="UNSAT", z3_tier_used=tier)
                     if answer == z3.sat:
                         model = solver.model()
                         return QueryResult(status="SAT", z3_tier_used=tier, witness=_model_point(model, tr.vars))
-        except (ValueError, KeyError, _DeadlineExceeded, z3.Z3Exception):
-            pass
+                    if audit is not None:
+                        audit["z3_reason"] = solver.reason_unknown()
+            elif audit is not None:
+                audit["translation_error"] = "Non-polynomial expression over an unbounded claim domain"
+        except (ValueError, KeyError, _DeadlineExceeded, z3.Z3Exception) as exc:
+            if audit is not None:
+                audit["translation_error"] = str(exc) or type(exc).__name__
         finally:
             _QUERY_DEADLINE.reset(token)
         return QueryResult(status="UNKNOWN", z3_tier_used="UNKNOWN", reason="UNBOUNDED_CLAIM_QUERY_UNDECIDED")

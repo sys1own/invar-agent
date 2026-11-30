@@ -112,6 +112,28 @@ def test_round5_inlined_tautology():
     result = verify_claim_fidelity(extract_claim_ledger("Is observed <= 3?"), clauses, [],
                                    {"x": (0, 2), "observed": (0, 10)}, equations=evidence)
     assert [violation.code for violation in result] == ["TAUTOLOGICAL_TARGET"]
+    detail = result[0].detail
+    assert detail["inlined"] == "(x + 1) <= 3"
+    assert detail["query_audit"]["query"] == "(not ((x + 1) <= 3))"
+    assert "(check-sat)" in detail["query_audit"]["z3_queries"][0]
+
+
+@pytest.mark.parametrize(("denominator", "status"), [
+    ("x ** 2 + 1", "UNSAT"),
+    ("x ** 2 - 1", "UNKNOWN"),
+])
+def test_unbounded_rational_claim(denominator, status):
+    audit = {}
+    assert m.solve_claim_query(f"not (x ** 2 / ({denominator}) <= 1.05)", {}, audit=audit).status == status
+    assert "(check-sat)" in audit["z3_queries"][0]
+
+
+def test_transcendental_nontriviality_uses_only_claim_bounds():
+    query = "not (exp(x) <= 1.1)"
+    assert m.solve_claim_query(query, {"x": (-2, 0)}, audit={}).status == "UNSAT"
+    audit = {}
+    assert m.solve_claim_query(query, {}, audit=audit).status == "UNKNOWN"
+    assert audit["query"] == query and audit["claim_bounds"] == {} and not audit["z3_queries"]
 
 
 @pytest.mark.parametrize("raises", [False, True])

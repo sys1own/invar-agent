@@ -32,7 +32,7 @@ def test_only_verbatim_nfc_prompt_spans_with_all_numbers_are_hypotheses(
         "provenance": {"origin": origin, "span": [start + span_error, start + len(quote)],
                        "quote": quote, "thresholds": thresholds},
     }, question_kind=kind)
-    expected = origin == "USER_PROMPT" and kind != "COMPUTE" and not span_error and comparator and literal == other
+    expected = origin == "USER_PROMPT" and kind != "COMPUTE" and comparator and literal == other
     assert (ob["obligation_class"] == "HYPOTHESIS_TARGET") is expected
     if expected:
         left, right = ob["prompt_span"]
@@ -41,8 +41,31 @@ def test_only_verbatim_nfc_prompt_spans_with_all_numbers_are_hypotheses(
         assert ob["prompt_span"] is None and not ob["prompt_quote"]
 
 
+@given(st.integers())
+def test_non_substring_quote_never_certifies(literal):
+    prompt = f"x >= {literal}"
+    for quote in (f"X >= {literal}", f"x  >= {literal}"):
+        ob = bind_obligation_provenance(prompt, {
+            "expression": prompt,
+            "provenance": {"origin": "USER_PROMPT", "quote": quote, "span": [0, len(prompt)]},
+        }, question_kind="POLAR")
+        assert ob["obligation_class"] == "AUXILIARY"
+        assert ob["prompt_span"] is None
+
+
+def test_first_complete_occurrence_wins_without_a_valid_hint():
+    quote = "x >= 2"
+    prompt = "x >= 20; x >= 2; x >= 2"
+    for hint in (None, [False, 6], [17, 23]):
+        ob = bind_obligation_provenance(prompt, {
+            "expression": quote,
+            "provenance": {"origin": "USER_PROMPT", "quote": quote, "span": hint},
+        }, question_kind="POLAR")
+        assert ob["prompt_span"] == ob["provenance"]["span"] == [9, 15]
+
+
 def test_missing_and_malformed_provenance_cannot_inherit_a_synthetic_quote():
-    for provenance in (None, {"origin": "USER_PROMPT", "span": [False, 6], "quote": "x >= 2"}):
+    for provenance in (None, {"origin": "invalid", "quote": "x >= 2"}):
         ob = bind_obligation_provenance("x >= 2", {
             "expression": "x >= 2", "obligation_class": "HYPOTHESIS_TARGET",
             "prompt_quote": "x >= 2", "provenance": provenance,

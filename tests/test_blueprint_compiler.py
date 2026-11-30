@@ -386,6 +386,18 @@ def test_preflight_catches_degenerate_point_domain_on_mechanism_parameter():
     assert any(d.code == "DEGENERATE_MECHANISM_DOMAIN" and d.symbol == "g_unc" for d in res.diagnostics)
 
 
+def test_out_of_range_sweep_default_does_not_lock_a_mechanism_parameter():
+    bp, pack = _oxphos_four_namespace_payload()
+    bp["contracts"][0]["initial_state"][5] = -1.0
+    pack["evidence"]["control_values"] = {"g_unc": -1.0}
+    res = compile_and_preflight_blueprint(bp, pack, question=bp["research_prompt"])
+    assert res.ok, res.error_summary()
+    assert res.compiled_graph.omega["g_unc"] == (0.0, 2.5e-3)
+    assert "g_unc" in res.compiled_graph.mechanism_parameters
+    assert "g_unc" not in res.compiled_graph.control_values
+    assert res.compiled_blueprint["contracts"][0]["initial_state"][5] == 1.25e-3
+
+
 def test_trajectory_max_tag_derived_even_when_slot_had_dummy_semantic_tag():
     """TRAJECTORY_MAX tag (252) must be derived cleanly even if the LLM initially placed a dummy
     sequential semantic_tag (1..250) on the observable slot."""

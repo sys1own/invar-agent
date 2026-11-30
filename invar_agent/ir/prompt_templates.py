@@ -10,6 +10,7 @@ Every prompt is structured for maximum KV-cache prefix reuse:
 from __future__ import annotations
 
 import json
+import unicodedata
 from typing import Any
 
 from invar_agent.ir.function_registry import BUILTIN_CONSTANTS, prompt_function_vocabulary
@@ -65,10 +66,12 @@ CRITICAL RULES:
 1. Output ONLY a single valid json object. Put `"rationale"` FIRST.
 2. Every symbol referenced in `let_bindings`, `dynamics_or_residuals`, `observables`, and `obligations` MUST exist in the `FrozenSymbolTable`, be a previously defined `let_binding` (strict acyclic DAG), or be a built-in ({_BUILTIN_VOCAB_LIST}).
 3. `Chk-ODE-RHS` INVARIANT: `DERIVED_OBSERVABLE` symbols MUST NEVER appear in `let_bindings` or `dynamics_or_residuals`! Use `let_bindings` for shared fluxes/intermediates instead.
+   Write piecewise expressions as `if(time < cutoff, before, after)` (nest calls for multiple transitions). Do not write Python inline conditionals.
 4. Every `STATE` symbol MUST have an entry in `dynamics_or_residuals` with `"target": "<state_name>"`.
 5. Every `DERIVED_OBSERVABLE` symbol MUST have an entry in `observables` with `"target": "<obs_name>"`.
    Every equation MUST specify `semantics`: DERIVATIVE, RESIDUAL, MAP or ASSIGN, independent of the proposed archetype.
    Specify `reduction` (TRAJECTORY_MAX, TRAJECTORY_MIN, TRAJECTORY_FINAL, or null). A peak, ever, always, or window claim requires a trajectory reduction, not a final-value expression.
+   For a trajectory maximum/minimum, reference a single STATE symbol directly. A maximum over a parameter range is not a trajectory reduction.
 6. Encode the user's scientific hypothesis FAITHFULLY in `obligations` WITHOUT weakening thresholds or shrinking operating domains. If the claim is physically impossible (e.g. exceeding Carnot efficiency), encode the EXACT claim so the deterministic engine refutes it honestly.
 7. Set `config.kind` to match `archetype` using ONLY that variant's keys:
    - `ODE_PDE` -> `{{"kind": "ode_pde", "t_span": [0.0, 50.0], "sample_points": 200, "rtol": 1e-7, "atol": 1e-10, "preferred_solver": "AUTO", "enable_buckingham_scaling": true}}`
@@ -77,9 +80,9 @@ CRITICAL RULES:
    - `PARAM_SWEEP` -> `{{"kind": "param_sweep", "grid_strategy": "uniform", "points_per_axis": 25, "bisection_tol": 1e-4}}`
    - `ALGEBRAIC_CLOSURE` -> `{{"kind": "algebraic_closure", "shbt_federation_enabled": true, "open_boundary_vars": []}}`
 8. Every obligation MUST have a strictly positive finite `"tolerance"` (e.g. `1e-6`).
-   For an explicit user claim, include `provenance` with origin USER_PROMPT, an exact [start,end]
-   character span into the NFC-normalized request, its verbatim quote, and each threshold's
-   literal spelling in that quote. Use MODEL_DEFAULT with a null span for model assumptions.
+   For an explicit user claim, include `provenance` with origin USER_PROMPT and a `quote`
+   copied verbatim from the user's request, including every threshold literal. Do not supply offsets.
+   Omit provenance for model assumptions.
    Never invent a claim for a computation-only request.
 
 JSON EXEMPLAR:
@@ -96,7 +99,7 @@ JSON EXEMPLAR:
     {{"target": "ratio_BA", "expr_text": "B / max(A, 1e-12)", "semantics": "ASSIGN", "reduction": "TRAJECTORY_FINAL"}}
   ],
   "obligations": [
-    {{"id": "ob_eq_ratio", "quantifier": "FORALL", "lhs_text": "ratio_BA", "comparator": ">=", "rhs_text": "2.0", "tolerance": 1e-3, "provenance": {{"origin":"USER_PROMPT","span":[0,10],"quote":"B/A >= 2.0","thresholds":["2.0"]}}}}
+    {{"id": "ob_eq_ratio", "quantifier": "FORALL", "lhs_text": "ratio_BA", "comparator": ">=", "rhs_text": "2.0", "tolerance": 1e-3, "provenance": {{"origin":"USER_PROMPT","quote":"B/A >= 2.0"}}}}
   ],
   "config": {{
     "kind": "ode_pde",
@@ -146,7 +149,7 @@ def build_pass2_messages(
     """Build append-only [Block A || Block B] messages for Pass 2."""
     frozen_json = json.dumps(frozen_table.model_dump(mode="json"), indent=2)
     block_b = (
-        f"USER RESEARCH PROMPT:\n{user_prompt.strip()}\n\n"
+        f"USER RESEARCH PROMPT:\n{unicodedata.normalize('NFC', user_prompt)}\n\n"
         f"FROZEN SYMBOL TABLE (IMMUTABLE):\n{frozen_json}\n"
     )
     if grounded_context.strip():

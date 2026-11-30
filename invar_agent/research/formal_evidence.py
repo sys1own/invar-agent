@@ -24,33 +24,36 @@ _CLAIM = re.compile(
 
 
 def bind_obligation_provenance(prompt: str, obligation: dict, *, question_kind: str) -> dict:
-    """Classify a model obligation without manufacturing or relocating its source span."""
+    """Bind a verbatim model quote to its first valid occurrence in the prompt."""
     try:
         provenance = ObligationProvenance.model_validate(obligation.get("provenance"))
     except ValidationError:
         provenance = ObligationProvenance(origin="MODEL_DEFAULT", span=None)
     prompt = unicodedata.normalize("NFC", prompt)
-    quote = provenance.quote
-    span = provenance.span
+    quote = unicodedata.normalize("NFC", provenance.quote)
     quote_matches = tuple(_NUMBER.finditer(quote))
     quote_numbers = {match[0] for match in quote_matches}
     expression = str(obligation.get("expression") or "")
     expression_numbers = {
         Decimal(value.replace("−", "-")) for value in _NUMBER.findall(expression)
     }
-    grounded = (
+    span = None
+    if (
         question_kind != "COMPUTE"
         and provenance.origin == "USER_PROMPT"
-        and span is not None
-        and 0 <= span[0] < span[1] <= len(prompt)
-        and prompt[span[0]:span[1]] == quote
         and _CLAIM.search(quote) is not None
         and set(provenance.thresholds) <= quote_numbers
-        and {
-            (span[0] + match.start(), span[0] + match.end()) for match in quote_matches
-        } <= {match.span() for match in _NUMBER.finditer(prompt)}
         and expression_numbers <= {Decimal(value.replace("−", "-")) for value in quote_numbers}
-    )
+    ):
+        prompt_number_spans = {match.span() for match in _NUMBER.finditer(prompt)}
+        start = prompt.find(quote)
+        while start >= 0:
+            if all((start + m.start(), start + m.end()) in prompt_number_spans for m in quote_matches):
+                span = (start, start + len(quote))
+                break
+            start = prompt.find(quote, start + 1)
+    grounded = span is not None
+    provenance = provenance.model_copy(update={"quote": quote, "span": span})
     return {
         **obligation,
         "provenance": provenance.model_dump(mode="json"),
