@@ -292,8 +292,8 @@ pub fn repair_uast_expression(expr_json: &str) -> PyResult<String> {
         .map_err(|e| PyValueError::new_err(format!("invalid expression JSON: {}", e)))?;
 
     let mut expr = RecExpr::<AeroAstLanguage>::default();
-    let root = match value_to_recexpr(&value, &mut expr) {
-        Ok(id) => id,
+    match value_to_recexpr(&value, &mut expr) {
+        Ok(_) => (),
         Err(_) => {
             // Unsupported fragment: return the original expression unchanged.
             return Ok(expr_json.to_string());
@@ -303,7 +303,7 @@ pub fn repair_uast_expression(expr_json: &str) -> PyResult<String> {
     let rules = make_ast_rewrite_rules();
     let runner = Runner::default().with_expr(&expr).run(&rules);
     let extractor = Extractor::new(&runner.egraph, AstSize);
-    let (_cost, best) = extractor.find_best(root);
+    let (_cost, best) = extractor.find_best(runner.roots[0]);
 
     let root_id = Id::from(best.as_ref().len().saturating_sub(1));
     let out = rec_expr_to_value(&best, root_id);

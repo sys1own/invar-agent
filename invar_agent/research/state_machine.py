@@ -1979,8 +1979,10 @@ class ResearchStateMachine:
         total = blueprint.target_research_stages
         pinned_code = ""          # verified layers only (drivers renamed)
         pinned_layers: List[ModuleLayer] = list(blueprint.verified_layers)
-        if pinned_layers:
-            pinned_code = blueprint.unified_module_code or ""
+        verified_source = blueprint.unified_module_code if pinned_layers else None
+        if verified_source:
+            pinned_code = pin_layer_code(verified_source, pinned_layers[-1].stage)
+        verified_digest = state.executed_module_digest
         stage = len(pinned_layers) + 1
         last_telemetry: Dict[str, Any] = (pinned_layers[-1].telemetry if pinned_layers else {})
         round_idx = 0
@@ -2079,11 +2081,12 @@ class ResearchStateMachine:
                 if outcome["status"] == "commit":
                     pinned_code = outcome["pinned_code"]
                     pinned_layers.append(outcome["layer"])
+                    verified_source = state.blueprint.unified_module_code
+                    verified_digest = state.executed_module_digest
                     last_telemetry = outcome["layer"].telemetry
                     state.blueprint = state.blueprint.model_copy(update={
                         "verified_layers": list(pinned_layers),
                         "current_stage": min(stage + 1, total) if stage < total else stage,
-                        "unified_module_code": unified_from_layers(pinned_code, stage),
                         "evolution_history": list(state.blueprint.evolution_history) + [
                             StageTelemetry(stage=stage, status="VERIFIED",
                                            bundle_hash=outcome["layer"].bundle_hash,
@@ -2294,6 +2297,8 @@ class ResearchStateMachine:
                     state.results = list(state.results[:base]) + list(best_attempt["results"])
                     candidate_code = best_attempt.get("candidate_code") or candidate_code
                 if pinned_layers:
+                    state.blueprint = state.blueprint.model_copy(update={"unified_module_code": verified_source})
+                    state.executed_module_digest = verified_digest
                     state.checkpoint_path = self._export_checkpoint(
                         state.blueprint, len(pinned_layers))
                     state.blueprint = state.blueprint.model_copy(update={
@@ -2330,10 +2335,6 @@ class ResearchStateMachine:
                         stage += 1
                         continue
                     state.status = "ABORTED" if state.aborted else "PARTIAL"
-                    # Roll back unverified Stage N code to the last verified pinned layer.
-                    restored_code = pinned_layers[-1].code
-                    state.blueprint = state.blueprint.model_copy(update={"unified_module_code": restored_code})
-                    state.executed_module_digest = hashlib.sha256(restored_code.encode("utf-8")).hexdigest()
                     self.blueprint = state.blueprint
                     await self.emit_activity(
                         "VAULT", "partial_finalization",
