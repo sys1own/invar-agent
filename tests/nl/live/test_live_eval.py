@@ -85,10 +85,16 @@ def repeat_live_eval(task_id: str):
                     try:
                         await fn(*args, **kwargs)
                     except BaseException as exc:
+                        detail = ""
+                        if hasattr(exc, "structured_detail"):
+                            try:
+                                detail = json.dumps(exc.structured_detail(), default=str)[:4000]
+                            except Exception:
+                                detail = ""
                         failures.append({
                             "repetition": repetition,
                             "error_type": type(exc).__name__,
-                            "error": str(exc)[:1200],
+                            "error": (str(exc) + ("\n" + detail if detail else ""))[:5000],
                         })
                     else:
                         passed += 1
