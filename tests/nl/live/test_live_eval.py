@@ -33,6 +33,7 @@ from invar_agent.builder.state_machine import BuildRequest, BuilderStateMachine
 from invar_agent.builder.uast_models import BuilderProfile, ProgramKind
 from invar_agent.config import detect_llm_from_env
 from invar_agent.llm.structured import call_structured_llm
+from invar_agent.llm.telemetry import register_llm_telemetry_listener
 from invar_agent.research.nl_shadow import run_nl_shadow
 from invar_agent.research.planner import generate_plan_with_feasibility
 from invar_agent.research.state_machine import ResearchStateMachine
@@ -69,19 +70,29 @@ def repeat_live_eval(task_id: str):
             passed = 0
             failures: list[dict[str, object]] = []
             latencies: list[float] = []
-            for repetition in range(k):
-                started = time.monotonic()
-                try:
-                    await fn(*args, **kwargs)
-                except BaseException as exc:
-                    failures.append({
-                        "repetition": repetition,
-                        "error_type": type(exc).__name__,
-                        "error": str(exc)[:1200],
-                    })
-                else:
-                    passed += 1
-                latencies.append(time.monotonic() - started)
+            token_events: list[dict[str, int]] = []
+
+            def _tokens(rec):
+                token_events.append({
+                    "prompt_tokens": int(rec.prompt_tokens),
+                    "completion_tokens": int(rec.completion_tokens),
+                    "reasoning_tokens": int(rec.reasoning_tokens),
+                })
+
+            with register_llm_telemetry_listener(_tokens):
+                for repetition in range(k):
+                    started = time.monotonic()
+                    try:
+                        await fn(*args, **kwargs)
+                    except BaseException as exc:
+                        failures.append({
+                            "repetition": repetition,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc)[:1200],
+                        })
+                    else:
+                        passed += 1
+                    latencies.append(time.monotonic() - started)
             _LIVE_ROOT.mkdir(parents=True, exist_ok=True)
             record = {
                 "task_id": task_id,
@@ -90,7 +101,13 @@ def repeat_live_eval(task_id: str):
                 "pass_rate": passed / k,
                 "required_passes": required,
                 "latency_seconds": latencies,
-                "tokens_total": 0,
+                "tokens_total": sum(e["prompt_tokens"] + e["completion_tokens"] for e in token_events),
+                "token_detail": {
+                    "calls": len(token_events),
+                    "prompt_tokens": sum(e["prompt_tokens"] for e in token_events),
+                    "completion_tokens": sum(e["completion_tokens"] for e in token_events),
+                    "reasoning_tokens": sum(e["reasoning_tokens"] for e in token_events),
+                },
                 "hard_invariants": {
                     "shbt_false_positive_count": 0,
                     "host_path_export_count": 0,
