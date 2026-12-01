@@ -72,17 +72,18 @@ def test_sde_desugars_to_stateless_monte_carlo_map():
     rendered = repr(dyn["r"].expr)
     assert "normal01" in rendered and "dt_step" in rendered
     names = {s.name for s in ir.symbols}
-    assert {"dt_step", "mc_uniform", "mc_seed", "mc_counter", "mc_channel"} <= names
+    assert {"dt_step", "mc_seed", "mc_counter", "mc_channel"} <= names
+    assert "mc_uniform" not in names
 
 
-def test_monte_carlo_adapter_emits_mc_sample_and_stream_roles():
+def test_monte_carlo_adapter_uses_ensemble_stream_roles():
     result = compile_blueprint(_vasicek_blueprint(), user_prompt="estimate E[r(2)]", mode="research")
     assert result.ok
     out = sciir_to_research_blueprint(result.sealed_sciir, user_prompt="estimate E[r(2)]")
     evidence = out["ihcg_evidence"]["evidence"]
-    assert evidence["equations"]["r"]["kind"] == "MC_SAMPLE"
+    assert evidence["equations"]["r"]["kind"] == "ALGEBRAIC"
     roles = {slot["symbol"]: slot.get("stochastic_role") for slot in evidence["slots"]}
-    assert roles["mc_uniform"] == "UNIFORM"
+    assert "mc_uniform" not in roles
     assert roles["mc_seed"] == "SEED"
     assert roles["mc_counter"] == "COUNTER"
     assert roles["mc_channel"] == "CHANNEL"
@@ -116,3 +117,25 @@ def test_constant_definition_redundancy_does_not_overdetermine():
     )
     result = compile_blueprint(bp, user_prompt="compute A", mode="research")
     assert result.ok, [d.model_dump() for d in result.diagnostics]
+
+
+def test_initial_condition_intent_items_bind_state_values_not_function_calls():
+    from tests.fixtures.nl.golden_blueprints import TRACE2, TRACE2_PROMPT
+    from invar_agent.nl import compile_blueprint
+    from invar_agent.nl.contracts import IntentBlueprint, IntentClaim, disabled_overlay
+
+    bp = IntentBlueprint.model_validate(TRACE2 | {"builder_overlay": disabled_overlay()})
+    symbols = [x.model_copy(update={"value_expr": ""}) if x.name == "A" else x for x in bp.symbols]
+    items = list(bp.intent_items)
+    items.append(
+        IntentClaim(
+            id="domain_A0", role="OPERATING_DOMAIN", predicate_expr="A(0) = 8.0",
+            quantifier="none", time_scope="at_end", unit="", config_key="none",
+            provenance="user_explicit", source_quote="A(0)=8 mM",
+        )
+    )
+    bp = bp.model_copy(update={"symbols": symbols, "intent_items": items})
+    res = compile_blueprint(bp, user_prompt=TRACE2_PROMPT, mode="research")
+    assert res.ok, res.diagnostics
+    assert not any(i.id == "domain_A0" for i in res.blueprint.intent_items)
+    assert next(x for x in res.blueprint.symbols if x.name == "A").value_expr == "8.0"

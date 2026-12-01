@@ -935,14 +935,22 @@ def sciir_to_research_blueprint(
                 "state_symbol": eq.target,
             }
         else:
-            if ir.archetype.value == "MONTE_CARLO":
-                # The population sample is the terminal state produced by the
-                # compiler-generated Euler-Maruyama kernel, not the one-step RHS.
+            if ir.archetype.value == "MONTE_CARLO" and getattr(eq.semantics, "value", eq.semantics) != "MAP":
+                # Direct population estimands use the strict single-uniform MC protocol.
                 ihcg_equations[eq.target] = {
                     "expression": eq.target,
                     "si_dim": s_dim,
                     "kind": "MC_SAMPLE",
                     "state_symbol": eq.target,
+                }
+            elif ir.archetype.value == "MONTE_CARLO":
+                # Euler-Maruyama recurrences are executable stochastic dynamics, not
+                # algebraic population samples.  The ensemble verifier certifies the
+                # compiled CRN macro-replications directly.
+                ihcg_equations[eq.target] = {
+                    "expression": eq.target,
+                    "si_dim": s_dim,
+                    "kind": "ALGEBRAIC",
                 }
             else:
                 ihcg_equations[eq.target] = {
@@ -1262,6 +1270,18 @@ def sciir_to_research_blueprint(
             "claimless": not any(ob["obligation_class"] == "HYPOTHESIS_TARGET" for ob in ihcg_obligations),
         },
     }
+    if ir.archetype.value == "MONTE_CARLO" and not any(
+        e.get("kind") == "MC_SAMPLE" for e in ihcg_equations.values()
+    ):
+        dyn_bounds = [
+            domain[s.name] for s in symbols_sorted
+            if s.role == SlotRole.STATE and s.name in domain
+        ]
+        widths = [float(hi) - float(lo) for lo, hi in dyn_bounds if hi > lo]
+        if widths:
+            width = max(widths)
+            ihcg_evidence["evidence"]["mc_difference_bounds"] = [-width, width]
+
     if forcing_schedule is not None:
         ihcg_evidence["evidence"]["forcing_schedule"] = forcing_schedule.model_dump(mode="json")
         ihcg_evidence["notes"] = forcing_notes

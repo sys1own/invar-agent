@@ -326,12 +326,15 @@ def lower_to_sciir(
                 description="Compiler-owned Monte Carlo stream control",
             )
 
-        for name, value, lo, hi in (
-            ("mc_uniform", "0.5", "0.0", "1.0"),
+        recurrent_sde = any(g.form == "discrete_recurrence" for g in analysis.groups.values())
+        stream_controls = [
             ("mc_seed", seed_val, seed_val, seed_val),
             ("mc_counter", "0", "0", "0"),
             ("mc_channel", "0", "0", "0"),
-        ):
+        ]
+        if not recurrent_sde:
+            stream_controls.insert(0, ("mc_uniform", "0.5", "0.0", "1.0"))
+        for name, value, lo, hi in stream_controls:
             if name not in existing_mc:
                 mc_sym = _mc_sym(name, value, lo, hi)
                 mc_symbols.append(mc_sym)

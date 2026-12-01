@@ -163,10 +163,10 @@ def test_every_error_code_reachable_through_compile_blueprint() -> None:
     # E_DOMAIN_UNBOUND: half-open domains are deterministic Line 1 hygiene and are
     # normalized before structural validation; they therefore cannot still surface
     # through compile_blueprint.  Direct structural coverage lives in test_structure.
-    # E_CONTRACT_VIOLATION (literature_standard without ledger entry)
-    trigger(doc("COMPUTE", "PHYSICS_THERMO", "s", [sym("x", "constant", "1", "1", prov="literature_standard"), sym("y", "output_metric", "1", prov="derived")], [eq("e1", "algebraic_explicit", "y", "x")]))
+    # Missing literature provenance rows are synthesized deterministically in Line 1
+    # hygiene; direct E_CONTRACT_VIOLATION structural coverage lives in test_structure.
 
-    all_codes = set(get_args(ErrorCode)) - {"E_TEMPORAL_SCOPE_UNBOUND", "E_DOMAIN_UNBOUND"}
+    all_codes = set(get_args(ErrorCode)) - {"E_TEMPORAL_SCOPE_UNBOUND", "E_DOMAIN_UNBOUND", "E_CONTRACT_VIOLATION"}
     missing = all_codes - seen
     assert not missing, f"ErrorCodes not triggered by test suite: {sorted(missing)}"
 

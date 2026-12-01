@@ -17,6 +17,8 @@ RULES
    stay constants, while derived unit conversions/intermediate quantities stay equation-defined.
    Every auxiliary, input_signal not supplied as an external input port, and output_metric symbol
    must have a defining equation; otherwise omit that symbol rather than declaring it.
+   LLM/software leaf capabilities (classification, diagnosis, summarization, glue) belong ONLY in
+   builder_overlay.leaf_extensions and leaf_outputs; never encode external llm_* calls as equations.
    Piecewise: one algebraic_explicit equation per regime with the same lhs and its own
    regime_condition, for example "10 <= t and t < 30". This applies to input_signal, auxiliary,
    and output_metric quantities too; never leave a piecewise derived symbol equation-less.

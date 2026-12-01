@@ -679,6 +679,59 @@ def normalize_blueprint(
             )
             ledger_notes.append("desugared_sde_euler_maruyama:dt_step")
 
+    # Builder LLM leaf capabilities are software proposals, not mathematical equations.
+    # External oracle calls such as llm_classify(...) have no executable semantics in the
+    # verified kernel and are represented by leaf_extensions/leaf_outputs instead.
+    if blueprint.builder_overlay.enabled and blueprint.builder_overlay.leaf_extensions:
+        kept_eqs: list[IntentEquation] = []
+        dropped_leaf_eqs: list[str] = []
+        for e in equations:
+            if e.provenance != "user_explicit" and re.search(r"\bllm_[A-Za-z0-9_]*\s*\(", e.rhs):
+                dropped_leaf_eqs.append(e.id)
+            else:
+                kept_eqs.append(e)
+        if dropped_leaf_eqs:
+            equations = kept_eqs
+            ledger_notes.append(f"rerouted_llm_leaf_equations:{','.join(dropped_leaf_eqs)}")
+
+    # Normalize accidental implicit multiplication introduced by prose-style projection.
+    # Only identifier-followed-by-parenthesis forms whose identifier is a declared symbol
+    # are rewritten; recognized mathematical function calls remain untouched.
+    declared_symbol_names = {x.name for x in symbols}
+    implicit_eqs: list[IntentEquation] = []
+    for e in equations:
+        def _mul_repl(match: re.Match[str]) -> str:
+            token = match.group(1)
+            return f"{token}*(" if token in declared_symbol_names else match.group(0)
+        rhs_norm = re.sub(r"\b([A-Za-z][A-Za-z0-9_]*)\s*\(", _mul_repl, e.rhs)
+        rhs_norm = re.sub(r"\b(\d+(?:\.\d+)?)\s*\(", r"\1*(", rhs_norm)
+        rhs_norm = re.sub(r"\)\s*\(", ")*(", rhs_norm)
+        implicit_eqs.append(e if rhs_norm == e.rhs else e.model_copy(update={"rhs": rhs_norm}))
+    equations = implicit_eqs
+
+    # Provenance-bearing compiler projections must remain reviewable even when Stage 2
+    # omits their ledger rows.  Synthesizing the row preserves the provenance contract
+    # without spending a probabilistic repair call on a purely mechanical omission.
+    existing_refs = {a.symbol_or_eq_ref for a in assumptions}
+    auto_rows: list[IntentAssumption] = []
+    auto_index = 0
+    for obj_id, prov in [(x.name, x.provenance) for x in symbols] + [(e.id, e.provenance) for e in equations]:
+        if prov in ("literature_standard", "assumed_default") and obj_id not in existing_refs:
+            auto_index += 1
+            auto_rows.append(
+                IntentAssumption(
+                    id=f"asm_auto_{auto_index}",
+                    symbol_or_eq_ref=obj_id,
+                    assumption_text=f"{obj_id} is used with declared {prov} provenance.",
+                    justification="Compiler-preserved provenance; requires scientific review before reliance.",
+                )
+            )
+            existing_refs.add(obj_id)
+    if auto_rows:
+        assumptions.extend(auto_rows)
+        ledger_notes.append(f"synthesized_provenance_ledger:{len(auto_rows)}")
+
+    # Definition promotion: LLMs often write piecewise input/auxiliary definitions as
     # Definition promotion: LLMs often write piecewise input/auxiliary definitions as
     # SIMULATION_CONFIG / OPERATING_DOMAIN prose (`R_in(t) = 30 for t < 6`) instead of
     # equation objects.  Promote only syntactically valid assignments into derived

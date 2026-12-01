@@ -376,6 +376,7 @@ async def run_frontend(
         )
         rep_user = _build_block_b(
             prompt=prompt_nfc,
+            derivation=derivation,
             diagnostic_slice_json=slc.model_dump_json(),
         )
         if last_patch_error:

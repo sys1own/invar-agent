@@ -47,7 +47,9 @@ Every value or mechanism the user did not supply, with its scientific basis. Whe
 physical constant or widely used physiological/engineering reference value is needed, supply a
 representative literature_standard or assumed_default value and record it here instead of asking
 for clarification; clarification is reserved for genuinely user-specific missing choices that
-change the mathematical object being requested.
+change the mathematical object being requested. If the user supplies an approximate observed
+or reference magnitude, use it as an empirical literature_standard input and do not ask for an
+underlying microscopic mechanism unless that mechanism is itself a required unspecified input.
 
 ## 6. Feasibility
 One of OPTIMAL_DIRECT, REFORMULATED_SURROGATE, REFUSED_IMPOSSIBLE, REFUSED_UNSUITABLE,
