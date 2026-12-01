@@ -879,7 +879,7 @@ def _mc_ensemble(machine, state, code):
     if seed_val != int(seed_val) or not 0 <= seed_val < 2**53:
         raise UnsupportedVerification("MC_INTEGER_STREAM_INPUT_UNREPRESENTABLE")
     seed_int = int(seed_val)
-    blocks, size = 32, 8
+    blocks, size = 64, 16
     n = blocks * size
     seed_stride = 1_000_003
     if seed_int + n * seed_stride >= 2**53:

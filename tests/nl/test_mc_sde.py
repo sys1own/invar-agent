@@ -139,3 +139,30 @@ def test_initial_condition_intent_items_bind_state_values_not_function_calls():
     assert res.ok, res.diagnostics
     assert not any(i.id == "domain_A0" for i in res.blueprint.intent_items)
     assert next(x for x in res.blueprint.symbols if x.name == "A").value_expr == "8.0"
+
+
+def test_rounded_literature_constant_binding_yields_to_defining_equation():
+    def s(name, role, unit, value, prov="literature_standard"):
+        return IntentSymbol(
+            name=name, role=role, unit=unit, value_expr=value,
+            domain_low="", domain_high="", positivity="unspecified",
+            discrete_values=[], provenance=prov, description=name,
+        )
+    bp = IntentBlueprint(
+        schema_version="invar.intent.v1", feasibility_verdict="OPTIMAL_DIRECT",
+        question_kind="COMPUTE", scientific_domain="PHYSICS_THERMO",
+        problem_summary="Use a rounded reference constant beside its definition.",
+        independent_var="", horizon_low="", horizon_high="",
+        symbols=[
+            s("T_C", "constant", "degC", "37"), s("T_K", "constant", "K", "310"),
+            s("y", "output_metric", "K", "", "derived"),
+        ],
+        equations=[
+            IntentEquation(id="eq_tk", form="algebraic_explicit", lhs="T_K", rhs="T_C + 273.15", solve_for="", regime_condition="", provenance="literature_standard"),
+            IntentEquation(id="eq_y", form="algebraic_explicit", lhs="y", rhs="T_K", solve_for="", regime_condition="", provenance="derived"),
+        ],
+        families=[], conservation_pools=[], functionals=[], intent_items=[], analyses=[],
+        assumptions_ledger=[], builder_overlay=disabled_overlay(), clarification_needed=[],
+    )
+    result = compile_blueprint(bp, user_prompt="compute y", mode="research")
+    assert result.ok, [d.model_dump() for d in result.diagnostics]

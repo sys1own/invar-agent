@@ -16,7 +16,7 @@ from invar_agent.ir.units import UnitError, parse_unit
 
 _PAREN_UNIT_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*)\s*\(([^)]+)\)$")
 _SUFFIX_UNIT_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]*)_([A-Za-z0-9^/*-]+)$")
-_TIME_NAMES = frozenset({"t", "time", "tau", "times", "timestamp", "timestamps", "elapsed", "elapsed_time"})
+_TIME_NAMES = frozenset({"t", "time", "tau", "elapsed", "timestamp", "seconds", "minutes", "hours", "times", "timestamps", "elapsed_time"})
 
 
 class InvarDomainError(ValueError):

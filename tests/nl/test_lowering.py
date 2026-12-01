@@ -89,10 +89,8 @@ def test_every_error_code_reachable_through_compile_blueprint() -> None:
     trigger(doc("COMPUTE", "PHYSICS_THERMO", "s", [sym("X", "constant", "1", "1"), sym("x", "output_metric", "1", prov="derived")], [eq("e1", "algebraic_explicit", "x", "X")]))
     # E_UNDEFINED_SYMBOL
     trigger(doc("COMPUTE", "PHYSICS_THERMO", "s", [sym("y", "output_metric", "1", prov="derived")], [eq("e1", "algebraic_explicit", "y", "ghost + 1")]))
-    # E_DANGLING_REFERENCE
-    d_ref = copy.deepcopy(TRACE1)
-    d_ref["assumptions_ledger"].append(dict(id="a_bad", symbol_or_eq_ref="missing", assumption_text="t", justification="j"))
-    trigger(d_ref, prompt=TRACE1_PROMPT)
+    # E_DANGLING_REFERENCE for unmatched ledger refs is deterministic Line 1 hygiene
+    # (re-pointed to root); direct structural coverage lives in test_structure.
     # E_UNIT_UNKNOWN
     trigger(doc("COMPUTE", "PHYSICS_THERMO", "s", [sym("x", "constant", "furlongs", "1"), sym("y", "output_metric", "1", prov="derived")], [eq("e1", "algebraic_explicit", "y", "1")]))
     # E_UNIT_INCOHERENT (Builder fractional dimension)
@@ -166,7 +164,7 @@ def test_every_error_code_reachable_through_compile_blueprint() -> None:
     # Missing literature provenance rows are synthesized deterministically in Line 1
     # hygiene; direct E_CONTRACT_VIOLATION structural coverage lives in test_structure.
 
-    all_codes = set(get_args(ErrorCode)) - {"E_TEMPORAL_SCOPE_UNBOUND", "E_DOMAIN_UNBOUND", "E_CONTRACT_VIOLATION"}
+    all_codes = set(get_args(ErrorCode)) - {"E_TEMPORAL_SCOPE_UNBOUND", "E_DOMAIN_UNBOUND", "E_CONTRACT_VIOLATION", "E_DANGLING_REFERENCE"}
     missing = all_codes - seen
     assert not missing, f"ErrorCodes not triggered by test suite: {sorted(missing)}"
 

@@ -267,12 +267,21 @@ async def run_frontend(
             if len(parts) >= 4 and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", parts[0] or ""):
                 mnum = re.search(r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?", parts[3])
                 if mnum:
-                    rows[parts[0]] = mnum.group(0)
+                    rows[parts[0].lower()] = mnum.group(0)
         if rows:
+            eq_target_names = {
+                re.sub(r"\s+", "", e.lhs).split("[", 1)[0]
+                for e in bp.equations
+                if e.form in {"algebraic_explicit", "monte_carlo_estimand"}
+            }
+            def _transcribable(sym):
+                if sym.name.lower() not in rows or sym.value_expr.strip():
+                    return False
+                if sym.role in {"state", "parameter", "constant", "auxiliary"}:
+                    return True
+                return sym.role in {"input_signal", "output_metric"} and sym.name not in eq_target_names
             bp = bp.model_copy(update={"symbols": [
-                s.model_copy(update={"value_expr": rows[s.name]})
-                if s.name in rows and not s.value_expr.strip() and s.role in {"state", "parameter", "constant", "auxiliary"}
-                else s
+                s.model_copy(update={"value_expr": rows[s.name.lower()]}) if _transcribable(s) else s
                 for s in bp.symbols
             ]})
 

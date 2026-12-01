@@ -99,7 +99,12 @@ def build_diagnostic_slice(
             if (
                 d.error_code == "E_UNDERDETERMINED_SYSTEM"
                 and sym_obj is not None
-                and sym_obj.role not in ("state", "parameter", "constant", "independent")
+                and sym_obj.role not in ("state", "parameter", "independent")
+                and not (
+                    sym_obj.role == "constant"
+                    and sym_obj.provenance == "user_explicit"
+                    and sym_obj.value_expr.strip()
+                )
             ):
                 # The only semantically valid repair for an undefined derived/input
                 # quantity is often a NEW defining equation.  `+` marks addition;

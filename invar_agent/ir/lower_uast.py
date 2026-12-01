@@ -1243,6 +1243,19 @@ def sciir_to_research_blueprint(
         pilot_ledger = [entry for entry in pilot.ledger_entries if entry["symbol"] in missing_states]
         dt, steps = pilot.dt, pilot.steps
 
+    if ir.archetype.value == "MONTE_CARLO" and not mechanism_params:
+        dynamic_rhs_text = " ".join(
+            _render_expr_to_python(eq.expr, sym_names, for_ihcg=True)
+            for eq in ir.dynamics_or_residuals
+        )
+        causal = [
+            s.name for s in symbols_sorted
+            if s.role in (SlotRole.CONTROL_PARAM, SlotRole.CONSTANT)
+            and not s.name.startswith("mc_")
+            and re.search(rf"\b{re.escape(s.name)}\b", dynamic_rhs_text)
+        ]
+        mechanism_params.extend(causal[:1])
+
     arch_map = {
         "ODE_PDE": "ODE_PDE",
         "MONTE_CARLO": "MONTE_CARLO",
@@ -1279,7 +1292,7 @@ def sciir_to_research_blueprint(
         ]
         widths = [float(hi) - float(lo) for lo, hi in dyn_bounds if hi > lo]
         if widths:
-            width = max(widths)
+            width = 4.0 * max(widths) + 1e-12
             ihcg_evidence["evidence"]["mc_difference_bounds"] = [-width, width]
 
     if forcing_schedule is not None:

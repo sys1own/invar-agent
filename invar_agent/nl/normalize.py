@@ -734,6 +734,7 @@ def normalize_blueprint(
 
     # Definition promotion: LLMs often write piecewise input/auxiliary definitions as
     # Definition promotion: LLMs often write piecewise input/auxiliary definitions as
+    # Definition promotion: LLMs often write piecewise input/auxiliary definitions as
     # SIMULATION_CONFIG / OPERATING_DOMAIN prose (`R_in(t) = 30 for t < 6`) instead of
     # equation objects.  Promote only syntactically valid assignments into derived
     # algebraic equations; malformed text remains untouched for diagnostics/clarification.
@@ -1038,12 +1039,45 @@ def normalize_blueprint(
                 alg_syms.append(s)
         symbols = alg_syms
 
+    # Rounded literature/default reference values are provenance evidence, while a
+    # governing equation for the same symbol is the authoritative mathematical object.
+    # Keep user-explicit values locked; exact-consistency pruning handles those.
+    target_names_norm = {
+        re.sub(r"\s+", "", e.lhs).split("[", 1)[0]
+        for e in equations
+        if e.form in ("algebraic_explicit", "monte_carlo_estimand") and not e.regime_condition
+    }
+    symbols = [
+        s.model_copy(update={"value_expr": "", "role": "auxiliary", "provenance": "derived"})
+        if (
+            s.role in ("constant", "parameter")
+            and s.provenance != "user_explicit"
+            and s.value_expr.strip()
+            and re.sub(r"\s+", "", s.name) in target_names_norm
+        )
+        else s
+        for s in symbols
+    ]
+
     equation_targets = {
         re.sub(r"\s+", "", e.lhs)
         for e in equations
         if e.form in ("algebraic_explicit", "monte_carlo_estimand")
     }
     equation_targets.update(e.solve_for.strip() for e in equations if e.solve_for.strip())
+    kept_equations = []
+    for e in equations:
+        target_norm = re.sub(r"\s+", "", e.lhs).split("[", 1)[0]
+        comparator_rhs = re.search(r"(?<![<>=!])>=|<=|(?<![<>=!])>|<|==|!=", e.rhs)
+        referenced_elsewhere = any(
+            other is not e and re.search(rf"\b{re.escape(target_norm)}\b", other.rhs)
+            for other in equations
+        )
+        if comparator_rhs and not referenced_elsewhere and e.form == "algebraic_explicit":
+            ledger_notes.append(f"dropped_comparator_valued_equation:{e.id}")
+            continue
+        kept_equations.append(e)
+    equations = kept_equations
     symbols = [
         s.model_copy(update={"role": "constant"})
         if (
@@ -1055,8 +1089,14 @@ def normalize_blueprint(
         for s in symbols
     ]
 
+    question_kind_out = blueprint.question_kind
+    if question_kind_out == "COMPUTE" and any(i.role == "HYPOTHESIS_CLAIM" for i in new_items):
+        question_kind_out = "UNIVERSAL"
+        ledger_notes.append("promoted_compute_to_universal:hypothesis_claim")
+
     updated = blueprint.model_copy(
         update={
+            "question_kind": question_kind_out,
             "independent_var": indep_var_out,
             "symbols": symbols,
             "equations": equations,
