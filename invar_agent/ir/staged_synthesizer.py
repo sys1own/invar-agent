@@ -27,10 +27,14 @@ from invar_agent.ir.prompt_templates import (
 )
 from invar_agent.ir.schema import (
     AssumptionEntry,
+    Archetype,
     BuilderStudioSpec,
+    EquationSemantics,
     FrozenSymbolTable,
     ModelBodyDraft,
     SingleSymbolRepairPayload,
+    SlotRole,
+    algebraic_readout_assignments,
     derive_archetype,
 )
 from invar_agent.ir.typechecker import scope_check_and_lower
@@ -148,6 +152,20 @@ class StagedSciIRSynthesizer:
                     raise ValueError("; ".join(f"{d.code}: {d.message}" for d in errors))
                 proposed = frozen_table.model_copy(update={"archetype": archetype})
                 body = ModelBodyDraft.model_validate(self._normalize_pass2_structural_fields(data, proposed))
+                if archetype == Archetype.ALGEBRAIC_CLOSURE:
+                    readouts = algebraic_readout_assignments(frozen_table, body)
+                    if readouts:
+                        body = body.model_copy(update={"dynamics_or_residuals": [
+                            eq.model_copy(update={"expr_text": readouts[eq.target], "semantics": EquationSemantics.ASSIGN})
+                            if eq.target in readouts else eq for eq in body.dynamics_or_residuals
+                        ]})
+                    assigned = {eq.target for eq in body.dynamics_or_residuals if eq.semantics == EquationSemantics.ASSIGN}
+                    if any(s.role == SlotRole.STATE and s.name in assigned for s in proposed.symbols):
+                        proposed = proposed.model_copy(update={"symbols": [
+                            s.model_copy(update={"role": SlotRole.DERIVED_OBSERVABLE})
+                            if s.role == SlotRole.STATE and s.name in assigned else s
+                            for s in proposed.symbols
+                        ]}).assign_canonical_slot_indices()
                 if archetype != frozen_table.archetype:
                     promoted = [d.message for d in diagnostics] or [f"{frozen_table.archetype.value} -> {archetype.value}"]
                     proposed = proposed.model_copy(update={"assumptions_ledger": [
@@ -176,7 +194,7 @@ class StagedSciIRSynthesizer:
             if obs.target and obs.target not in existing_names and obs.target.isidentifier()
         ]
         if missing_obs_targets:
-            from invar_agent.ir.schema import SiDimension, SlotRole, SymbolDecl
+            from invar_agent.ir.schema import SiDimension, SymbolDecl
             new_syms = list(frozen_table.symbols)
             new_ledger = list(frozen_table.assumptions_ledger)
             for tgt in dict.fromkeys(missing_obs_targets):

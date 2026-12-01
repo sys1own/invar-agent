@@ -1127,8 +1127,10 @@ class DefaultVerificationRunner:
                 if m.solve_query(query,graph.omega).status != "UNSAT":
                     raise UnsupportedVerification("UNIVERSAL_DOMAIN_UNVERIFIED")
         def boundary_runner(theta):
-            executed,_ = kernel.run({p:theta[p] for p in kernel.controls})
-            return WitnessEvaluation(signed_margin=_point_value(ast.unparse(kernel.raw_margin),executed),epsilon_total=fidelity.epsilon_total)
+            forcing = set(graph.forcing_schedule.symbols) if graph.forcing_schedule is not None else set()
+            executed,_ = kernel.run({p:theta[p] for p in kernel.controls if p not in forcing})
+            return WitnessEvaluation(signed_margin=_point_value(ast.unparse(kernel.raw_margin),executed),
+                epsilon_total=fidelity.epsilon_total, executed_point=executed)
         varying = [p for p in graph.mechanism_parameters if graph.omega[p][0] < graph.omega[p][1]]
         return ExecutionEvidence(executable_digest=code_hash(code),formal_uast=kernel.formal,purity=purity,identifiability=active,
             evaluation=evaluation,fidelity=fidelity,comparison=comparison,theta_star=point,

@@ -2963,7 +2963,7 @@ async def generate_plan_with_feasibility(question: str,
             contradiction_items, contradiction_advisories = await asyncio.to_thread(
                 detect_contradiction, claim_set_obj, question
             )
-    from .claim_ledger import reconcile_question_kind
+    from .claim_ledger import boundary_target_span, reconcile_question_kind
     question_kind = reconcile_question_kind(question, question_kind)
     if contradiction_items:
         core_strs = [
@@ -3104,7 +3104,10 @@ async def generate_plan_with_feasibility(question: str,
                     "error": "TAUTOLOGICAL_TARGET: TRIVIAL_DEDUCIBLE_WITHOUT_MODEL — claim holds tautologically without model dynamics",
                     "diagnostics": [d.to_dict() for d in preflight.diagnostics],
                 }])
-            if preflight.ok:
+            if preflight.ok and not (
+                boundary_target_span(question)
+                and (ihcg_ev.get("claimless") or ihcg_ev.get("quantifier_mode") != "BOUNDARY")
+            ):
                 validated_bp = _parse_planned_blueprint(
                     {**preflight.compiled_blueprint, "ihcg_evidence": preflight.compiled_ihcg_pack},
                     question,

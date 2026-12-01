@@ -27,7 +27,8 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, 
 
 from . import meaningfulness as m
 from .expr_frontend import normalize_expression as _fe_normalize
-from .formal_evidence import classify_evidence_provenance
+from .formal_evidence import classify_evidence_provenance, reconcile_boundary_obligations
+from .claim_ledger import reconcile_question_kind
 from .ihcg_normalization import normalize_ihcg_evidence
 
 # Unambiguous CODATA 2018 SI physical constants: symbol -> (value, si_unit, si_dim)
@@ -1255,8 +1256,11 @@ def compile_and_preflight_blueprint(
                 ]
 
     question = question or bp.get("research_prompt") or ""
-    pack = classify_evidence_provenance(question, pack, question_kind=question_kind or "MIXED")
+    question_kind = reconcile_question_kind(question, question_kind or "MIXED")
+    pack = classify_evidence_provenance(question, pack, question_kind=question_kind)
     evidence = pack["evidence"]
+    if reconcile_boundary_obligations(question, evidence.get("obligations", [])):
+        q_mode = evidence["quantifier_mode"] = "BOUNDARY"
 
     # Normalize obligations via front end (surfaces rich ExprDiagnostics on failure)
     for ob_idx, ob in enumerate(evidence.get("obligations") or []):
@@ -1769,6 +1773,24 @@ def compile_and_preflight_blueprint(
         )
     domain = pack["domain"]
     evidence = pack["evidence"]
+
+    if evidence.get("quantifier_mode") in {"EXISTS", "BOUNDARY"} and any(
+        ob.get("obligation_class") == "HYPOTHESIS_TARGET" for ob in evidence.get("obligations", ())
+    ):
+        equation_outputs = set(equations) | {eq.get("state_symbol") for eq in equations.values()}
+        free_sweeps = set(evidence.get("mechanism_parameters", ())) - equation_outputs - set(constants)
+        promoted = set()
+        for slot in evidence["slots"]:
+            name = slot["symbol"]
+            bounds = domain.get(name)
+            if (name in free_sweeps and bounds is not None and bounds[0] < bounds[1]
+                    and slot["role"] == "DYNAMIC_STATE" and not slot.get("semantic_tag")
+                    and not slot.get("stochastic_role") and name not in slot_fixed_values):
+                slot["role"] = "CONTROL_PARAM"
+                promoted.add(name)
+        for slot in bp.get("typed_slots") or ():
+            if slot["symbol"] in promoted:
+                slot["role"] = "CONTROL_PARAM"
 
     for sym in sorted(references):
         if sym in domain:

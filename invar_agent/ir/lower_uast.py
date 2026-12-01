@@ -655,10 +655,11 @@ def sciir_to_research_blueprint(
     are ALL compiler-derived — the LLM never authors raw `state[i]` expressions.
     """
     import re as _re
-    from invar_agent.research.claim_ledger import extract_claim_ledger, reconcile_si_horizon
-    from invar_agent.research.formal_evidence import bind_obligation_provenance
+    from invar_agent.research.claim_ledger import extract_claim_ledger, reconcile_question_kind, reconcile_si_horizon
+    from invar_agent.research.formal_evidence import bind_obligation_provenance, reconcile_boundary_obligations
 
     ir = sealed.ir
+    question_kind = reconcile_question_kind(user_prompt, question_kind)
     if diagnostics := trajectory_reduction_diagnostics(ir):
         from .diagnostics import LoweringError
         raise LoweringError(diagnostics)
@@ -919,6 +920,8 @@ def sciir_to_research_blueprint(
             "assertion": _to_state_expr(expr_t),
             "tolerance": float(getattr(ob, "tolerance", 1e-6) or 1e-6),
         })
+    if reconcile_boundary_obligations(user_prompt, ihcg_obligations):
+        q_mode = "BOUNDARY"
     if not invariants:
         invariants.append({"variable_name": "finite", "assertion": "telemetry['finite'] == 1.0", "tolerance": 0.0})
 

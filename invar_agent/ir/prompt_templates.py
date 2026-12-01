@@ -71,6 +71,7 @@ CRITICAL RULES:
 4. Every `STATE` symbol MUST have an entry in `dynamics_or_residuals` with `"target": "<state_name>"`.
 5. Every `DERIVED_OBSERVABLE` symbol MUST have an entry in `observables` with `"target": "<obs_name>"`.
    Every equation MUST specify `semantics`: DERIVATIVE, RESIDUAL, MAP or ASSIGN, independent of the proposed archetype.
+   Use ASSIGN for an explicit algebraic readout of controls. Do not write a stationarity condition for an optimization over controls as the residual of a readout state.
    Specify `reduction` (TRAJECTORY_MAX, TRAJECTORY_MIN, TRAJECTORY_FINAL, or null). Reductions apply only to time-trajectory observables of differentiated STATE symbols.
    A peak, ever, always, or window claim about a time trajectory requires the corresponding reduction, not a final-value expression.
    For a trajectory maximum/minimum, reference a single differentiated STATE symbol directly. For algebraic models and extrema over parameter ranges, set reduction to null and encode the plain predicate in obligations.

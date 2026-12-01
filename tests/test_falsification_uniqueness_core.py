@@ -88,6 +88,20 @@ def test_sharp_boundary_with_uncertain_midpoint():
     assert certificate.valid_margin_lower > 0 > certificate.falsified_margin_upper
 
 
+@pytest.mark.parametrize(("executed_point", "reason"), [
+    ({"x": 0.5}, "BOUNDARY_EXECUTABLE_INPUT_MISMATCH"),
+    ({"x": 0.0}, "EXECUTABLE_MARGIN_MISMATCH"),
+    ({}, "BOUNDARY_EXECUTABLE_INPUT_MISMATCH"),
+])
+def test_boundary_rejects_changed_input_or_unbound_margin(executed_point, reason):
+    g = graph("x == 0.5", mode="BOUNDARY", domain={"x": [0, 1]}, roles={"x": "CONTROL_PARAM"})
+    result = f.certify_phase_boundary(g, lambda _: f.WitnessEvaluation(
+        signed_margin=10, epsilon_total=1e-6, executed_point=executed_point,
+    ), 1e-3, fidelity=fidelity())
+    assert not result.passed
+    assert result.failure_reason == reason
+
+
 def cds(g, verdict=m.EpistemicVerdict.VERIFIED_DISCOVERY):
     return u.CanonicalSignatureEngine().compute_cds(g, {"equation_form": "residual"}, verdict)
 

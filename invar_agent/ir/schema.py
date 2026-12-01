@@ -6,7 +6,9 @@ Studio share a single canonical representation and identical BLAKE3 commitment.
 """
 from __future__ import annotations
 
+import ast
 import math
+import re
 from enum import Enum
 from typing import Annotated, Any, Literal, Optional, Union
 
@@ -625,6 +627,44 @@ def trajectory_reduction_diagnostics(
     return diagnostics
 
 
+def algebraic_readout_assignments(ir: FrozenSymbolTable, draft: ModelBodyDraft) -> dict[str, str]:
+    states = {symbol.name for symbol in ir.symbols if symbol.role == SlotRole.STATE}
+    outputs = states | {eq.target for eq in draft.dynamics_or_residuals}
+    for binding in draft.let_bindings:
+        try:
+            expr = ast.parse(binding.expr_text.replace("^", "**"), mode="eval").body
+        except SyntaxError:
+            outputs.add(binding.name)
+            continue
+        if any(isinstance(node, ast.Name) and node.id in outputs for node in ast.walk(expr)):
+            outputs.add(binding.name)
+    assignments = {}
+    for eq in draft.dynamics_or_residuals:
+        if eq.semantics == EquationSemantics.ASSIGN:
+            continue
+        if eq.semantics != EquationSemantics.RESIDUAL:
+            return {}
+        try:
+            expr = ast.parse(eq.expr_text.replace("^", "**"), mode="eval").body
+        except SyntaxError:
+            return {}
+        if not (isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Sub)
+                and isinstance(expr.left, ast.Name) and expr.left.id == eq.target):
+            return {}
+        if any(isinstance(node, ast.Name) and node.id in outputs for node in ast.walk(expr.right)):
+            return {}
+        assignments[eq.target] = ast.unparse(expr.right)
+    return assignments
+
+
+def _state_dependent_draft_names(ir: FrozenSymbolTable, draft: ModelBodyDraft) -> set[str]:
+    dependent = {symbol.name for symbol in ir.symbols if symbol.role == SlotRole.STATE}
+    for binding in draft.let_bindings:
+        if dependent.intersection(re.findall(r"\b[^\W\d]\w*\b", binding.expr_text)):
+            dependent.add(binding.name)
+    return dependent
+
+
 def derive_archetype(
     ir: SciIR | FrozenSymbolTable,
     requested_analysis: Literal["TIME_EVOLUTION", "EQUILIBRIUM", "SWEEP", "MONTE_CARLO", "ALGEBRAIC"] = "TIME_EVOLUTION",
@@ -679,6 +719,23 @@ def derive_archetype(
 
     # 3. Any RESIDUAL or MAP => FIXED_POINT
     if has_res_or_map:
+        if draft is not None and isinstance(ir, FrozenSymbolTable):
+            if algebraic_readout_assignments(ir, draft):
+                return Archetype.ALGEBRAIC_CLOSURE, [*diags, Diagnostic(
+                    code="ARCHETYPE_PROMOTION", field="archetype",
+                    message="Explicit residuals of the form readout - expression define algebraic assignments.",
+                )]
+            dependent = _state_dependent_draft_names(ir, draft)
+            if len(sems) == 1 and sems[0] == EquationSemantics.RESIDUAL:
+                residual = draft.dynamics_or_residuals[0]
+                if not dependent.intersection(re.findall(r"\b[^\W\d]\w*\b", residual.expr_text)):
+                    diags.append(Diagnostic(
+                        code="FIXED_POINT_RESIDUAL_UNBOUND",
+                        field=f"dynamics_or_residuals.{residual.target}",
+                        message=f"The residual does not determine {residual.target!r} or any other state. "
+                                "If this is an algebraic readout, use ASSIGN with its defining expression. "
+                                "Do not encode an optimization condition over controls as a state residual.",
+                    ))
         if ir.archetype != Archetype.FIXED_POINT:
             diags.append(
                 Diagnostic(

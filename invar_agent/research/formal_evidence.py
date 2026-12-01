@@ -70,6 +70,19 @@ def classify_evidence_provenance(prompt: str, pack: dict, *, question_kind: str)
     return pack
 
 
+def reconcile_boundary_obligations(prompt: str, obligations: list[dict]) -> bool:
+    from .claim_ledger import boundary_target_span
+
+    target = boundary_target_span(unicodedata.normalize("NFC", prompt))
+    if target is None:
+        return False
+    for ob in obligations:
+        span = ob.get("prompt_span")
+        if ob.get("obligation_class") == "HYPOTHESIS_TARGET" and span and span[0] <= target[0] < target[1] <= span[1]:
+            return True
+    return False
+
+
 def classify_obligation_evidence(prompt: str, evidence: dict, *, question_kind: str) -> None:
     obligations = evidence.get("obligations", ())
     if not isinstance(obligations, (tuple, list)):

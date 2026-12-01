@@ -425,6 +425,7 @@ async def _targeted_field_repair(
 
 async def formalize_blueprint(question, blueprint, complete, *, repair_complete=None, question_kind="MIXED"):
     from ..llm.telemetry import llm_call_context
+    from .claim_ledger import boundary_target_span
     from .planner import _FORMAL_EXAMPLE_PACK, _FORMAL_EXAMPLE_PROMPT, _extract_json, _parse_planned_blueprint, compute_healing_error_fingerprint
     example = copy.deepcopy(_FORMAL_EXAMPLE_PACK)
     example['evidence'].pop('slots')
@@ -469,8 +470,8 @@ async def formalize_blueprint(question, blueprint, complete, *, repair_complete=
         'expressed directly in terms of the governing physical/mathematical variables (e.g. `eta >= 0.65`), NEVER as an unmodeled boolean flag '
         'or sample counter like `feasible_count >= 1`; put governing dynamics/equilibrium equations in equations{}, NEVER duplicate '
         'large nonlinear equations inside implies(...) in obligations[], and NEVER emit duplicate obligations. '
-        'For quantifier_mode="BOUNDARY" problems, put ONLY the single valid-regime inequality as the HYPOTHESIS_TARGET '
-        '(e.g. `R_eff <= 1.0`) — NEVER put both opposing regimes (`x <= c` and `x > c`) into obligations[]; the boundary certifier brackets both sides. '
+        'For quantifier_mode="BOUNDARY", put ONLY the requested observable comparison to its threshold in HYPOTHESIS_TARGET. '
+        'For an equality crossing, use the direct equality, not an absolute-error inequality, optimizer, or expanded governing equation. '
         'Every ODE_RHS / FIXED_POINT_RESIDUAL / FIXED_POINT_MAP equation MUST include explicit state_symbol naming its DYNAMIC_STATE. '
         'Use wide physical domain bounds for DERIVED_OBSERVABLEs (never tight bounds that already imply a HYPOTHESIS_TARGET and cause redundant_conjuncts). '
         'For fixed-point equilibrium problems, set archetype="FIXED_POINT", quantifier_mode="EXISTS", and declare one '
@@ -547,6 +548,12 @@ async def formalize_blueprint(question, blueprint, complete, *, repair_complete=
                 raise ValueError(preflight.error_summary())
             compiled_bp = preflight.compiled_blueprint
             compiled_pack = preflight.compiled_ihcg_pack
+            if boundary_target_span(question) and (
+                compiled_pack["evidence"].get("claimless") or compiled_pack["evidence"].get("quantifier_mode") != "BOUNDARY"
+            ):
+                raise ValueError("NO_PROMPT_GROUNDED_HYPOTHESIS: copy the boundary request verbatim, "
+                                 "and compare the declared observable directly to the quoted threshold. "
+                                 "Keep domain bounds and model coefficients out of the hypothesis.")
             _evidence_pack_model().model_validate_json(json.dumps(
                 {k: v for k, v in compiled_pack.items() if k != 'execution'}, allow_nan=False
             ))

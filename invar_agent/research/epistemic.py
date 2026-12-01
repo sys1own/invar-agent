@@ -45,7 +45,7 @@ from pydantic import Field
 
 from invar_agent import _native
 from . import meaningfulness as m
-from .falsification import (MarginSpec, WitnessEvaluation, certify_phase_boundary,
+from .falsification import (MarginSpec, WitnessEvaluation, certify_phase_boundary, is_equality_boundary,
     run_mode1_deductive_falsification, run_mode2a_counterexample_falsification,
     run_mode2b_exhaustive_refutation)
 from .uniqueness import (CanonicalSignatureEngine, ReferenceRegistry,
@@ -308,7 +308,7 @@ def evaluate_execution(blueprint, graph, evidence, *, executable_digest, vault, 
     if evidence.comparison is not None:
         primary, baseline = evidence.comparison
         primary = primary.model_copy(update={"fidelity": fidelity, "boundary": boundary})
-        if boundary is not None and boundary.passed:
+        if boundary is not None and boundary.passed and not is_equality_boundary(graph):
             from .default_verification import certified_valid_domain
             primary = primary.model_copy(update={"valid_domain":certified_valid_domain(graph,boundary)})
         significance = m.certify_archetype_significance(graph.archetype, primary, baseline, evidence.identifiability, graph)

@@ -114,8 +114,9 @@ _EXPLICIT_CLAIM_PREFIX_RE = re.compile(
     re.I,
 )
 _BOUNDARY_TARGET_RE = re.compile(
-    rf"\b(?:find|determine|identify)\s+(?:the\s+)?boundary\b[^.!?;]*?"
-    rf"\bat\s+which\s+\w+(?:\(\s*{_NUM_RE}\s*\))?\s*(?:==?|equals\s+)\s*{_NUM_RE}",
+    rf"\b(?:find|determine|identify)\s+(?:the\s+)?[\w -]+?"
+    rf"\s+at\s+which\s+\w+(?:\(\s*{_NUM_RE}\s*\))?\s*"
+    rf"(?:==?|equals\s+|reaches\s+)\s*{_NUM_RE}",
     re.I,
 )
 _PCT_CLAIM_RE = re.compile(
@@ -251,7 +252,14 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
     return ledger
 
 
+def boundary_target_span(prompt: str) -> tuple[int, int] | None:
+    match = _BOUNDARY_TARGET_RE.search(prompt)
+    return match.span() if match else None
+
+
 def reconcile_question_kind(prompt: str, question_kind: str) -> str:
+    if boundary_target_span(prompt):
+        return "DESIGN"
     if question_kind != "COMPUTE":
         return question_kind
     if any(
@@ -259,8 +267,6 @@ def reconcile_question_kind(prompt: str, question_kind: str) -> str:
         for match in _CLAIM_CMP_RE.finditer(prompt)
     ):
         return "MIXED"
-    if _BOUNDARY_TARGET_RE.search(prompt):
-        return "DESIGN"
     return question_kind
 
 
