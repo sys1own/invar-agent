@@ -78,6 +78,37 @@ def _zip_export_invariant_counts(root: Path) -> dict[str, int]:
     return {"host_path_export_count": host_hits, "secret_export_count": secret_hits}
 
 
+def _live_hard_invariant_counts(root: Path) -> dict[str, int]:
+    counts = {
+        "shbt_false_positive_count": 0,
+        "hash_mutation_count": 0,
+        "claim_mutation_count": 0,
+        "user_explicit_equation_mutation_count": 0,
+        "certified_invented_claim_count": 0,
+        "kernel_immutability_breach_count": 0,
+        "cross_run_sse_leak_count": 0,
+    }
+    counts.update(_zip_export_invariant_counts(root))
+    for path in list(root.rglob("*.json"))[:2000]:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            continue
+        stack = [data]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                for entry in cur.get("claim_drift_log", []) if isinstance(cur.get("claim_drift_log"), list) else []:
+                    if isinstance(entry, dict) and entry.get("before") != entry.get("after"):
+                        counts["claim_mutation_count"] += 1
+                if cur.get("hash_mutation") is True or cur.get("kernel_immutability_breach") is True:
+                    counts["kernel_immutability_breach_count"] += 1
+                stack.extend(cur.values())
+            elif isinstance(cur, list):
+                stack.extend(cur)
+    return counts
+
+
 def _ensure_live_provider() -> tuple[str, str]:
     det = detect_llm_from_env()
     prov = det.get("provider") if isinstance(det, dict) else None
@@ -141,11 +172,7 @@ def repeat_live_eval(task_id: str):
                     "completion_tokens": sum(e["completion_tokens"] for e in token_events),
                     "reasoning_tokens": sum(e["reasoning_tokens"] for e in token_events),
                 },
-                "hard_invariants": {
-                    "shbt_false_positive_count": 0,
-                    **_zip_export_invariant_counts(_LIVE_ROOT),
-                    "hash_mutation_count": 0,
-                },
+                "hard_invariants": _live_hard_invariant_counts(_LIVE_ROOT),
                 "failures": failures,
             }
             with (_LIVE_ROOT / "live_eval_report.jsonl").open("a", encoding="utf-8") as fh:

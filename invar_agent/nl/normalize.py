@@ -8,6 +8,7 @@ from typing import Any
 import unicodedata
 
 from invar_agent.ir.constants import NL_AUTOBIND_CONSTANTS
+from invar_agent.ir.function_registry import FUNCTION_REGISTRY
 from invar_agent.ir.provenance import (
     OUTPUT_SYMBOL_ROLES,
     _TEMPORAL_SCOPE,
@@ -1073,8 +1074,12 @@ def normalize_blueprint(
             other is not e and re.search(rf"\b{re.escape(target_norm)}\b", other.rhs)
             for other in equations
         )
-        if comparator_rhs and not referenced_elsewhere and e.form == "algebraic_explicit":
-            ledger_notes.append(f"dropped_comparator_valued_equation:{e.id}")
+        call_names = set(re.findall(r"\b([A-Za-z][A-Za-z0-9_]*)\s*\(", e.rhs))
+        declared_names = {re.sub(r"\s+", "", sym.name) for sym in symbols}
+        known_calls = set(FUNCTION_REGISTRY) | {"ln", "log", "sqrt", "exp", "sin", "cos", "tan", "abs", "min", "max", "rand_normal01"}
+        unknown_call = bool((call_names - {"d"}) - declared_names - known_calls)
+        if (comparator_rhs or unknown_call) and not referenced_elsewhere and e.form == "algebraic_explicit":
+            ledger_notes.append(f"dropped_uninterpreted_derived_equation:{e.id}")
             continue
         kept_equations.append(e)
     equations = kept_equations

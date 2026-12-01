@@ -2493,7 +2493,7 @@ def build_meaningfulness_certificate(*, run_id: str, verdict: EpistemicVerdict, 
             (falsification_certificate.failure_reason if falsification_certificate and falsification_certificate.epistemic_verdict != EpistemicVerdict.VERIFIED_FALSIFICATION else None),
             (boundary_certificate.failure_reason if boundary_certificate and boundary_certificate.epistemic_verdict != EpistemicVerdict.VERIFIED_BOUNDARY_DISCOVERY else None),
             (f"UNIQUENESS_FAILED:{uniqueness_audit.vault_class or 'UNCLASSIFIED'}" if not uniqueness_audit.passed else None),
-            (f"CONTRACT_AUDIT_FAILED:{contract_audit.classification}" if not (contract_audit.entailment_locked and contract_audit.classification == "NON_TRIVIAL") else None),
+            (f"CONTRACT_AUDIT_FAILED:{contract_audit.classification}" if not (contract_audit.entailment_locked and contract_audit.classification == "CONSTRAINING" and not contract_audit.redundant_conjuncts) else None),
         ]
         derived_failure_reason = next((r for r in gate_reasons if r), "UNSPECIFIED_GATE_FAILURE")
     certificate = MeaningfulnessCertificate(run_id=run_id, epistemic_verdict=verdict, ihcg_anchor=anchor, contract_audit=contract_audit,
