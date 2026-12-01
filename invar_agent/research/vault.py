@@ -53,18 +53,14 @@ class VaultIntegrityError(ValueError):
 
 
 def _jcs_bytes(obj: Any) -> bytes:
-    """RFC 8785-compatible canonical UTF-8 JSON encoding."""
-    try:
-        from ..ir.jcs import canonicalize_jcs
-        return canonicalize_jcs(obj)
-    except Exception:
-        return json.dumps(
-            obj,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        ).encode("utf-8")
+    """Canonical UTF-8 JSON encoding preserving historical Vault manifest digests."""
+    return json.dumps(
+        obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def _artifact_digest(name: str, data: bytes) -> str:

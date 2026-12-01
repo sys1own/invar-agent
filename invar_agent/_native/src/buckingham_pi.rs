@@ -114,7 +114,7 @@ impl Rational {
     }
 }
 
-/// Rows are SI M,L,T,Theta,I,N,J; columns follow an invariant symbol order.
+/// Rows are SI M,L,T,I,Theta,N,J; columns follow an invariant symbol order.
 fn rref(mut a: Vec<Vec<Rational>>, n: usize) -> Result<(Vec<Vec<Rational>>, Vec<usize>)> {
     let mut pivots = Vec::new();
     let mut row = 0;

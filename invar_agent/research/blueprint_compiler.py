@@ -31,22 +31,7 @@ from .formal_evidence import classify_evidence_provenance, reconcile_boundary_ob
 from .claim_ledger import reconcile_question_kind
 from .ihcg_normalization import normalize_ihcg_evidence
 
-# Unambiguous CODATA 2018 SI physical constants: symbol -> (value, si_unit, si_dim)
-# SI vector order: [kg, m, s, A, K, mol, cd]
-STANDARD_SI_CONSTANTS: Dict[str, Tuple[float, str, List[int]]] = {
-    "R_gas": (8.314462618, "J/(mol*K)", [1, 2, -2, 0, -1, -1, 0]),
-    "F_far": (96485.33212, "C/mol", [0, 0, 1, 1, 0, -1, 0]),
-    "k_B": (1.380649e-23, "J/K", [1, 2, -2, 0, -1, 0, 0]),
-    "c": (299792458.0, "m/s", [0, 1, -1, 0, 0, 0, 0]),
-    "c_light": (299792458.0, "m/s", [0, 1, -1, 0, 0, 0, 0]),
-    "N_A": (6.02214076e23, "1/mol", [0, 0, 0, 0, 0, -1, 0]),
-    "g0": (9.80665, "m/s^2", [0, 1, -2, 0, 0, 0, 0]),
-    "g_0": (9.80665, "m/s^2", [0, 1, -2, 0, 0, 0, 0]),
-    "h": (6.62607015e-34, "J*s", [1, 2, -1, 0, 0, 0, 0]),
-    "h_planck": (6.62607015e-34, "J*s", [1, 2, -1, 0, 0, 0, 0]),
-    "hbar": (1.054571817e-34, "J*s", [1, 2, -1, 0, 0, 0, 0]),
-    "sigma_SB": (5.670374419e-8, "W/(m^2*K^4)", [1, 0, -3, 0, -4, 0, 0]),
-}
+from invar_agent.ir.constants import STANDARD_SI_CONSTANTS
 
 BUILTIN_MATH_AND_RUNTIME: Set[str] = {
     "math", "exp", "log", "log10", "sqrt", "abs", "min", "max",

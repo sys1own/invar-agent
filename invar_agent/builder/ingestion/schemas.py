@@ -439,12 +439,12 @@ class CanonicalResearchIR(StrictModel):
             state_variables=states,
             equations=eqs,
             constants=consts,
-            user_approved=True,
+            user_approved=False,
             ir_blake3_digest=sealed.sciir_commitment_blake3,
             sciir_commitment_blake3=sealed.sciir_commitment_blake3,
             blake3_receipt=sealed.ihcg_v1_commitment_blake3,
-            epistemic_verdict="VERIFIED_DISCOVERY",
-            research_import_role="POSITIVE_EVIDENCE",
+            epistemic_verdict=None,
+            research_import_role="LEGACY_UNVERIFIED",
         )
 
 

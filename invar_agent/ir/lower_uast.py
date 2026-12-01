@@ -8,8 +8,7 @@ from typing import Any, Optional, TYPE_CHECKING
 from invar_agent.ir.function_registry import FUNCTION_REGISTRY, lower_nary_binary_tree
 from invar_agent.ir.ihcg_bridge import SealedSciIR, seal_sciir_ihcg
 from invar_agent.ir.schema import SciIR, SlotRole, trajectory_reduction_diagnostics
-from invar_agent.healing.deterministic_ast import MATH_FUNCS
-from invar_agent.research.forcing import aligned_steps
+from invar_agent.ir.forcing import aligned_steps
 
 if TYPE_CHECKING:
     from invar_agent.research.meaningfulness import ForcingSchedule
@@ -541,6 +540,7 @@ def emit_python_kernel_from_sciir(
             elif s.name in (forcing_rhs or {}):
                 class _MathCalls(ast.NodeTransformer):
                     def visit_Call(self, node):
+                        from invar_agent.healing.deterministic_ast import MATH_FUNCS
                         self.generic_visit(node)
                         if isinstance(node.func, ast.Name) and node.func.id in MATH_FUNCS:
                             node.func = ast.Attribute(value=ast.Name(id="math", ctx=ast.Load()),
@@ -951,10 +951,28 @@ def sciir_to_research_blueprint(
         steps = max(20, min(4000, int(getattr(ir.config, "sample_points", 200) or 200)))
         dt = span / steps
 
-    # Reconcile SI horizon from user prompt ledger (BUG-006 / ARCH-002)
+    # Reconcile horizon from user prompt ledger in the model's declared time unit (NL-F04)
+    from invar_agent.ir.units import parse_unit as _parse_unit
+
+    _time_scale_frac = Fraction(1)
+    _clocks_for_unit = [s for s in symbols_sorted if s.role == SlotRole.INDEPENDENT_VAR]
+    if len(_clocks_for_unit) == 1 and _clocks_for_unit[0].dimension.unit_label:
+        try:
+            _up = _parse_unit(_clocks_for_unit[0].dimension.unit_label)
+            if _up.dim[2] == 1 and all(_up.dim[i] == 0 for i in (0, 1, 3, 4, 5, 6)):
+                _time_scale_frac = (
+                    _up.scale
+                    if isinstance(_up.scale, Fraction)
+                    else Fraction(str(_up.scale))
+                )
+        except Exception:
+            _time_scale_frac = Fraction(1)
+
     ledger = extract_claim_ledger(user_prompt)
     if ledger.duration_si_s is not None and ir.archetype.value == "ODE_PDE":
-        dt, steps = reconcile_si_horizon(ledger, dt, steps)
+        dt, steps = reconcile_si_horizon(
+            ledger, dt, steps, time_unit_scale_s=float(_time_scale_frac)
+        )
 
     forcing_schedule = None
     forcing_rhs: dict[str, str] = {}
@@ -969,7 +987,11 @@ def sciir_to_research_blueprint(
                 raise ValueError("PIECEWISE_TIME_CLOCK_UNBOUND: time forcing requires one independent variable")
             clock = clocks[0]
             start = Fraction(str(initial_state[slot_map[clock.name]]))
-            horizon = Fraction(str(ledger.duration_si_s if ledger.duration_si_s is not None else span))
+            horizon = (
+                Fraction(str(ledger.duration_si_s)) / _time_scale_frac
+                if ledger.duration_si_s is not None
+                else Fraction(str(span))
+            )
             raw = "(" + ", ".join(f"({eq['expression']})" for _, eq in discontinuous) + ",)"
             prefix = "u__forcing_"
             while any(name.startswith(prefix) for name in (*sym_names, *let_map)):

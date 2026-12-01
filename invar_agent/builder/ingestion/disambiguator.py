@@ -49,7 +49,7 @@ def disambiguate_ir(ir: CanonicalResearchIR, llm_client, *, failure_capture_dir:
             json.dump(payload,stream,ensure_ascii=True,indent=2)
         for flag in result.disambiguation_flags:
             if not flag.resolved:
-                flag.resolution_note = (flag.resolution_note or 'DISAMBIGUATION_UNRESOLVED')+f'; response_capture={path}'
+                flag.resolution_note = (flag.resolution_note or 'DISAMBIGUATION_UNRESOLVED')+f'; response_capture={path.name}'
     try:
         content = response.content.strip()
         fenced = re.fullmatch(r'```(?:json)?\s*\n(.*?)\n```', content, re.DOTALL)

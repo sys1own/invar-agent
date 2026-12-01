@@ -470,15 +470,17 @@ def reconcile_si_horizon(
     rate_constants_si: Sequence[float] = (),
     min_timescales: float = 10.0,
     max_steps: int = 20000,
+    time_unit_scale_s: float = 1.0,
 ) -> Tuple[float, int]:
-    """Ensure SI simulation horizon covers explicit user duration or >= 10x slowest rate timescale (BUG-006)."""
+    """Ensure simulation horizon (in model time units) covers explicit user duration or >= 10x slowest rate timescale."""
     cur_dt = max(1e-12, float(dt))
     cur_steps = max(1, int(steps))
     cur_horizon = cur_dt * cur_steps
+    scale_s = float(time_unit_scale_s) if float(time_unit_scale_s) > 0 else 1.0
 
     target_horizon = cur_horizon
     if ledger.duration_si_s is not None and ledger.duration_si_s > 0:
-        target_horizon = ledger.duration_si_s
+        target_horizon = ledger.duration_si_s / scale_s
     else:
         positive_rates = [abs(float(r)) for r in rate_constants_si if abs(float(r)) > 0]
         if positive_rates:

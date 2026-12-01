@@ -374,12 +374,18 @@ def sources(context):
                 return 'invar_div(' + self._print(numerator) + ',' + self._print(denominator) + ')'
             return super()._print_Mul(expression)
 
+        def _print_Pi(self, expression):
+            return "std::numbers::pi"
+
         def _print_Pow(self, expression):
             return 'invar_pow(' + self._print(expression.base) + ',' + self._print(expression.exp) + ')'
     printer = Printer()
     def cpp(expression):
         return printer.doprint(expression.xreplace(replacement))
     class RustPrinter(CXX17CodePrinter):
+        def _print_Pi(self, expression):
+            return "std::f64::consts::PI"
+
         def _print_Integer(self, expression):
             return f"({float(expression)!r}_f64)"
         def _print_Float(self, expression):
@@ -469,7 +475,7 @@ def sources(context):
         kernel += f"def invariant_{index}(environment):\n" + "\n".join(f"    {symbol}=environment[{symbol!r}]" for symbol in names + parameters + ["t"]) + f"\n    return {predicate}\nINVARIANTS[{name!r}]=invariant_{index}\n"
     n, width = len(names), len(symbols)
     binding_cpp = "\n".join(f"double v{i}={'x' if i<n else 'p'}[{i if i<n else i-n}];" for i in range(width))
-    native = '#include <cmath>\n#include "kernel.h"\nstatic double invar_exp(double x){return std::exp(x>700.?700.:x<-700.?-700.:x);}\nstatic double invar_log(double x){return std::log(x<1e-300?1e-300:x);}\nstatic double invar_div(double a,double b){double v=b==0.?0.:a/b;return std::isfinite(v)?v:0.;}\nstatic double invar_pow(double a,double b){double v=std::pow(a,b);return std::isfinite(v)?v:0.;}\n'
+    native = '#include <cmath>\n#include <numbers>\n#include "kernel.h"\nstatic double invar_exp(double x){return std::exp(x>700.?700.:x<-700.?-700.:x);}\nstatic double invar_log(double x){return std::log(x<1e-300?1e-300:x);}\nstatic double invar_div(double a,double b){double v=b==0.?0.:a/b;return std::isfinite(v)?v:0.;}\nstatic double invar_pow(double a,double b){double v=std::pow(a,b);return std::isfinite(v)?v:0.;}\n'
     native += f"static void rhs(const double*x,const double*p,double t,double*out){{{binding_cpp}" + "".join(f"out[{i}]={cpp(e)};" for i,e in enumerate(expressions)) + "}\n"
     native += f'extern "C" void invar_step(const double*x,const double*p,double dt,double t,double*out){{double a[{n}],b[{n}],c[{n}],d[{n}],q[{n}];rhs(x,p,t,a);'
     if is_algebraic:

@@ -303,6 +303,72 @@ class StagedSciIRSynthesizer:
                 result.reason_code = InconclusiveReasonCode.MICRO_REPAIR_BUDGET_EXHAUSTED
             return result
 
+        # ---- UNIT SCALE RECONCILIATION (NL-F02 / S0.5) ----
+        try:
+            from .unit_algebra import rewrite_model_body_units
+
+            sym_units = {
+                s.name: (s.dimension.unit_label or "1")
+                for s in frozen_table.symbols
+            }
+            indep = next(
+                (s.name for s in frozen_table.symbols if s.role == SlotRole.INDEPENDENT_VAR),
+                None,
+            )
+            rew_lets, rew_dyn, rew_obs, conv_ledger = rewrite_model_body_units(
+                sym_units,
+                independent_var=indep,
+                lets=[(lb.name, lb.expr_text) for lb in body.let_bindings],
+                dynamics=[
+                    (eq.target, str(eq.semantics or "DERIVATIVE"), eq.expr_text)
+                    for eq in body.dynamics_or_residuals
+                ],
+                observables=[(obs.target, obs.expr_text) for obs in body.observables],
+                render_dialect="sci_text",
+            )
+            if conv_ledger:
+                updated_lets = [
+                    lb.model_copy(update={"expr_text": rew_lets.get(lb.name, lb.expr_text)})
+                    for lb in body.let_bindings
+                ]
+                updated_dyn = [
+                    eq.model_copy(update={"expr_text": rew_dyn.get(eq.target, eq.expr_text)})
+                    for eq in body.dynamics_or_residuals
+                ]
+                updated_obs = [
+                    obs.model_copy(update={"expr_text": rew_obs.get(obs.target, obs.expr_text)})
+                    for obs in body.observables
+                ]
+                body = body.model_copy(
+                    update={
+                        "let_bindings": updated_lets,
+                        "dynamics_or_residuals": updated_dyn,
+                        "observables": updated_obs,
+                    }
+                )
+                extra_assumptions = list(frozen_table.assumptions_ledger) + [
+                    AssumptionEntry(
+                        id="UNIT_SCALE_CONVERSION",
+                        statement=json.dumps(conv_ledger, sort_keys=True),
+                        source="COMPILER_UNIT_ALGEBRA",
+                        falsifiable_impact="Exact rational unit scale conversion factors inserted",
+                    )
+                ]
+                frozen_table = frozen_table.model_copy(
+                    update={"assumptions_ledger": extra_assumptions}
+                )
+                re_outcome = scope_check_and_lower(
+                    frozen_table,
+                    body,
+                    user_prompt=user_prompt,
+                    check_dimensions=self._check_dimensions,
+                    builder_studio=builder_studio,
+                )
+                if re_outcome.ok and re_outcome.sci_ir is not None:
+                    outcome = re_outcome
+        except Exception:
+            pass
+
         # ---- SEALING: Single-Authority Rust RFC 8785 JCS + BLAKE3 ----
         from .lower_uast import sciir_temporal_scope_diagnostics
         temporal = sciir_temporal_scope_diagnostics(outcome.sci_ir, user_prompt, question_kind)

@@ -90,7 +90,52 @@ pub const HEALING_ONLY_RULES: &[(&str,&str)] = &[
     ("ppf-cdf", "approximate CDF and quantile with saturated tails are not exact inverses"),
 ];
 
+const MAX_CSEL_INPUT_BYTES: usize = 32_768;
+const MAX_CSEL_NESTING_DEPTH: usize = 256;
+
+fn check_csel_input_limits(text: &str) -> Result<(), String> {
+    if text.len() > MAX_CSEL_INPUT_BYTES {
+        return Err(format!(
+            "CSEL verification expression exceeds {} byte limit",
+            MAX_CSEL_INPUT_BYTES
+        ));
+    }
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' | '[' | '{' => {
+                depth += 1;
+                if depth > MAX_CSEL_NESTING_DEPTH {
+                    return Err(format!(
+                        "CSEL verification expression exceeds maximum nesting depth ({})",
+                        MAX_CSEL_NESTING_DEPTH
+                    ));
+                }
+            }
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn parse_verification_expr(text: &str) -> Result<RecExpr<CselLanguage>, String> {
+    check_csel_input_limits(text)?;
     fn supported(node: &CselLanguage) -> bool {
         !matches!(node,CselLanguage::Div(_) | CselLanguage::Pow(_) | CselLanguage::ImexSplit(_))
     }

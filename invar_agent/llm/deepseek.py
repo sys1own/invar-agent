@@ -244,18 +244,44 @@ class DeepSeekChatClient:
                     raise mapped from exc
                 raise
 
+        wire_attempt = 0
+        last_rec = None
+        last_tok_meta = {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "cache_hit_tokens": 0}
+
         def _call_and_capture(budget_val, req_extra):
+            nonlocal wire_attempt, last_rec, last_tok_meta
+            wire_attempt += 1
+            req_start = time.perf_counter()
             response = call_with_retries(lambda: _call_once(budget_val, req_extra))
+            req_latency_s = time.perf_counter() - req_start
+            usage_i = getattr(response, "usage", None)
+            tok_i = extract_usage_tokens(usage_i)
             if response.choices:
                 choice = response.choices[0]
+                if tok_i["reasoning_tokens"] == 0:
+                    r_text = getattr(choice.message, "reasoning_content", "") or ""
+                    if r_text:
+                        tok_i["reasoning_tokens"] = max(1, len(r_text) // 4)
                 capture_response(
                     dict(model=self.model, messages=messages, max_tokens=budget_val, **req_extra),
                     getattr(choice.message, "content", "") or "",
                     phase=ctx.get("phase") or "deepseek_generate",
-                    attempt=ctx.get("attempt"),
+                    attempt=(ctx.get("attempt") or 1) + wire_attempt - 1,
                     finish_reason=getattr(choice, "finish_reason", None),
                     api_key=self.api_key,
                 )
+            last_tok_meta = tok_i
+            last_rec = record_llm_call(
+                model=self.model,
+                tier=ctx.get("tier") or tier_val,
+                phase=ctx.get("phase") or "deepseek_generate",
+                prompt_tokens=tok_i["prompt_tokens"],
+                completion_tokens=tok_i["completion_tokens"],
+                reasoning_tokens=tok_i["reasoning_tokens"],
+                cache_hit_tokens=tok_i["cache_hit_tokens"],
+                latency_s=req_latency_s,
+                attempt=(ctx.get("attempt") or 1) + wire_attempt - 1,
+            )
             return response
 
         response = _call_and_capture(max_tokens, extra)
@@ -290,23 +316,8 @@ class DeepSeekChatClient:
         latency = (time.perf_counter() - start) * 1000.0
         choice_msg = response.choices[0].message
         choice = getattr(choice_msg, "content", "") or ""
-        usage = getattr(response, "usage", None)
-        tok_meta = extract_usage_tokens(usage)
-        if tok_meta["reasoning_tokens"] == 0:
-            r_text = getattr(choice_msg, "reasoning_content", "") or ""
-            if r_text:
-                tok_meta["reasoning_tokens"] = max(1, len(r_text) // 4)
-        rec = record_llm_call(
-            model=self.model,
-            tier=ctx.get("tier") or tier_val,
-            phase=ctx.get("phase") or "deepseek_generate",
-            prompt_tokens=tok_meta["prompt_tokens"],
-            completion_tokens=tok_meta["completion_tokens"],
-            reasoning_tokens=tok_meta["reasoning_tokens"],
-            cache_hit_tokens=tok_meta["cache_hit_tokens"],
-            latency_s=latency / 1000.0,
-            attempt=ctx.get("attempt") or 1,
-        )
+        tok_meta = last_tok_meta
+        rec = last_rec
         self._last_response = _llm_response(
             content=choice,
             input_tokens=tok_meta["prompt_tokens"],

@@ -397,7 +397,10 @@ def create_builder_router(state):
         previous = HISCache(state.workspace_root,build_id,old_root/'workspace').load()
         schedule = WavefrontScheduler(old_root/'workspace').plan(uast,previous)
         value['wavefront_schedule'] = schedule.model_dump(mode='json')
-        prior_ir = json.loads((old_root/'canonical_research_ir.json').read_text(encoding="utf-8"))
+        prior_ir_path = old_root/'canonical_research_ir.json'
+        if not prior_ir_path.exists():
+            raise HTTPException(409, 'Build has no persisted canonical_research_ir.json; ingest and plan before rebuilding')
+        prior_ir = json.loads(prior_ir_path.read_text(encoding="utf-8"))
         if service.ir(value['ir_id']).ir_blake3_digest != prior_ir['ir_blake3_digest']:
             value['inherited_fallbacks'] = service.status(build_id).get('fallbacks',[])
             next_id = uuid4().hex

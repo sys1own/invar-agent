@@ -1,145 +1,100 @@
-"""Invar-Agent vNext Scientific IR (`invar.sciir.v2`) package."""
+"""Invar-Agent vNext Scientific IR (`invar.sciir.v2`) package.
 
-from invar_agent.ir.evidence import (
-    AbsorbingVerdictState,
-    EvidenceRecord,
-    InconclusiveReasonCode,
-    VerdictReceipt,
-)
-from invar_agent.ir.ihcg_bridge import (
-    DOMAIN_EVIDENCE_RECORD,
-    DOMAIN_IHCG_V1,
-    DOMAIN_KERNEL_SOURCE,
-    DOMAIN_SCIIR,
-    DOMAIN_VERDICT_RECEIPT,
-    SealedSciIR,
-    domain_commit_json,
-    domain_commit_raw,
-    jcs_canonicalize,
-    project_to_ihcg_v1,
-    seal_sciir_ihcg,
-)
-from invar_agent.ir.json_recovery import (
-    EmptyWhitespaceResponseError,
-    JsonRecoveryResult,
-    is_whitespace_only_response,
-    recover_json_object,
-)
-from invar_agent.ir.lower_uast import lower_sciir_to_builder_uast
-from invar_agent.ir.schema import (
-    AlgebraicClosureConfig,
-    Archetype,
-    ArchetypeConfig,
-    AssumptionEntry,
-    BuilderStudioSpec,
-    CanonicalResearchIR,
-    ConservationPoolSpec,
-    EquationSpec,
-    ExprBinary,
-    ExprConst,
-    ExprIfThenElse,
-    ExprNode,
-    ExprRand,
-    ExprSym,
-    ExprUnary,
-    FixedPointConfig,
-    FrozenSymbolTable,
-    IntervalBound,
-    LetBinding,
-    ModelBodyDraft,
-    MonteCarloConfig,
-    ObligationSpec,
-    OdePdeConfig,
-    ParamSweepConfig,
-    RawEquationDraft,
-    RawLetDraft,
-    RawObligationDraft,
-    SciIR,
-    ScientificDomain,
-    SiDimension,
-    SingleSymbolRepairPayload,
-    SlotRole,
-    SymbolDecl,
-    from_macro_domain,
-    to_macro_domain,
-)
-from invar_agent.ir.staged_synthesizer import (
-    StagedSciIRSynthesizer,
-    StagedSynthesisResult,
-)
-from invar_agent.ir.total_fsm import (
-    LyapunovBudget,
-    TotalBoundaryAdapter,
-    classify_exception_to_reason,
-)
-from invar_agent.ir.typechecker import (
-    ScopeCheckOutcome,
-    parse_sci_expr,
-    scope_check_and_lower,
-)
+Uses PEP 562 lazy attribute loading so importing leaf `ir` modules (e.g. `ir.units`,
+`ir.schema`, `ir.provenance`) never pulls in `research`, `healing`, or `builder`.
+"""
+from __future__ import annotations
 
-__all__ = [
-    "AbsorbingVerdictState",
-    "AlgebraicClosureConfig",
-    "Archetype",
-    "ArchetypeConfig",
-    "AssumptionEntry",
-    "BuilderStudioSpec",
-    "CanonicalResearchIR",
-    "ConservationPoolSpec",
-    "DOMAIN_EVIDENCE_RECORD",
-    "DOMAIN_IHCG_V1",
-    "DOMAIN_KERNEL_SOURCE",
-    "DOMAIN_SCIIR",
-    "DOMAIN_VERDICT_RECEIPT",
-    "EmptyWhitespaceResponseError",
-    "EquationSpec",
-    "EvidenceRecord",
-    "ExprBinary",
-    "ExprConst",
-    "ExprIfThenElse",
-    "ExprNode",
-    "ExprRand",
-    "ExprSym",
-    "ExprUnary",
-    "FixedPointConfig",
-    "FrozenSymbolTable",
-    "InconclusiveReasonCode",
-    "IntervalBound",
-    "JsonRecoveryResult",
-    "LetBinding",
-    "LyapunovBudget",
-    "ModelBodyDraft",
-    "MonteCarloConfig",
-    "ObligationSpec",
-    "OdePdeConfig",
-    "ParamSweepConfig",
-    "RawEquationDraft",
-    "RawLetDraft",
-    "RawObligationDraft",
-    "SciIR",
-    "ScientificDomain",
-    "ScopeCheckOutcome",
-    "SealedSciIR",
-    "SiDimension",
-    "SingleSymbolRepairPayload",
-    "SlotRole",
-    "StagedSciIRSynthesizer",
-    "StagedSynthesisResult",
-    "SymbolDecl",
-    "TotalBoundaryAdapter",
-    "VerdictReceipt",
-    "classify_exception_to_reason",
-    "domain_commit_json",
-    "domain_commit_raw",
-    "from_macro_domain",
-    "is_whitespace_only_response",
-    "jcs_canonicalize",
-    "lower_sciir_to_builder_uast",
-    "parse_sci_expr",
-    "project_to_ihcg_v1",
-    "recover_json_object",
-    "scope_check_and_lower",
-    "seal_sciir_ihcg",
-    "to_macro_domain",
-]
+import importlib
+from typing import Any
+
+_EXPORTS: dict[str, tuple[str, str]] = {
+    # evidence
+    "AbsorbingVerdictState": ("invar_agent.ir.evidence", "AbsorbingVerdictState"),
+    "EvidenceRecord": ("invar_agent.ir.evidence", "EvidenceRecord"),
+    "InconclusiveReasonCode": ("invar_agent.ir.evidence", "InconclusiveReasonCode"),
+    "VerdictReceipt": ("invar_agent.ir.evidence", "VerdictReceipt"),
+    # ihcg_bridge
+    "DOMAIN_EVIDENCE_RECORD": ("invar_agent.ir.ihcg_bridge", "DOMAIN_EVIDENCE_RECORD"),
+    "DOMAIN_IHCG_V1": ("invar_agent.ir.ihcg_bridge", "DOMAIN_IHCG_V1"),
+    "DOMAIN_KERNEL_SOURCE": ("invar_agent.ir.ihcg_bridge", "DOMAIN_KERNEL_SOURCE"),
+    "DOMAIN_SCIIR": ("invar_agent.ir.ihcg_bridge", "DOMAIN_SCIIR"),
+    "DOMAIN_VERDICT_RECEIPT": ("invar_agent.ir.ihcg_bridge", "DOMAIN_VERDICT_RECEIPT"),
+    "SealedSciIR": ("invar_agent.ir.ihcg_bridge", "SealedSciIR"),
+    "domain_commit_json": ("invar_agent.ir.ihcg_bridge", "domain_commit_json"),
+    "domain_commit_raw": ("invar_agent.ir.ihcg_bridge", "domain_commit_raw"),
+    "jcs_canonicalize": ("invar_agent.ir.ihcg_bridge", "jcs_canonicalize"),
+    "project_to_ihcg_v1": ("invar_agent.ir.ihcg_bridge", "project_to_ihcg_v1"),
+    "seal_sciir_ihcg": ("invar_agent.ir.ihcg_bridge", "seal_sciir_ihcg"),
+    # json_recovery
+    "EmptyWhitespaceResponseError": ("invar_agent.ir.json_recovery", "EmptyWhitespaceResponseError"),
+    "JsonRecoveryResult": ("invar_agent.ir.json_recovery", "JsonRecoveryResult"),
+    "is_whitespace_only_response": ("invar_agent.ir.json_recovery", "is_whitespace_only_response"),
+    "recover_json_object": ("invar_agent.ir.json_recovery", "recover_json_object"),
+    # lower_uast
+    "lower_sciir_to_builder_uast": ("invar_agent.ir.lower_uast", "lower_sciir_to_builder_uast"),
+    # schema
+    "AlgebraicClosureConfig": ("invar_agent.ir.schema", "AlgebraicClosureConfig"),
+    "Archetype": ("invar_agent.ir.schema", "Archetype"),
+    "ArchetypeConfig": ("invar_agent.ir.schema", "ArchetypeConfig"),
+    "AssumptionEntry": ("invar_agent.ir.schema", "AssumptionEntry"),
+    "BuilderStudioSpec": ("invar_agent.ir.schema", "BuilderStudioSpec"),
+    "CanonicalResearchIR": ("invar_agent.ir.schema", "CanonicalResearchIR"),
+    "ConservationPoolSpec": ("invar_agent.ir.schema", "ConservationPoolSpec"),
+    "EquationSpec": ("invar_agent.ir.schema", "EquationSpec"),
+    "ExprBinary": ("invar_agent.ir.schema", "ExprBinary"),
+    "ExprConst": ("invar_agent.ir.schema", "ExprConst"),
+    "ExprIfThenElse": ("invar_agent.ir.schema", "ExprIfThenElse"),
+    "ExprNode": ("invar_agent.ir.schema", "ExprNode"),
+    "ExprRand": ("invar_agent.ir.schema", "ExprRand"),
+    "ExprSym": ("invar_agent.ir.schema", "ExprSym"),
+    "ExprUnary": ("invar_agent.ir.schema", "ExprUnary"),
+    "FixedPointConfig": ("invar_agent.ir.schema", "FixedPointConfig"),
+    "FrozenSymbolTable": ("invar_agent.ir.schema", "FrozenSymbolTable"),
+    "IntervalBound": ("invar_agent.ir.schema", "IntervalBound"),
+    "LetBinding": ("invar_agent.ir.schema", "LetBinding"),
+    "ModelBodyDraft": ("invar_agent.ir.schema", "ModelBodyDraft"),
+    "MonteCarloConfig": ("invar_agent.ir.schema", "MonteCarloConfig"),
+    "ObligationSpec": ("invar_agent.ir.schema", "ObligationSpec"),
+    "OdePdeConfig": ("invar_agent.ir.schema", "OdePdeConfig"),
+    "ParamSweepConfig": ("invar_agent.ir.schema", "ParamSweepConfig"),
+    "RawEquationDraft": ("invar_agent.ir.schema", "RawEquationDraft"),
+    "RawLetDraft": ("invar_agent.ir.schema", "RawLetDraft"),
+    "RawObligationDraft": ("invar_agent.ir.schema", "RawObligationDraft"),
+    "SciIR": ("invar_agent.ir.schema", "SciIR"),
+    "ScientificDomain": ("invar_agent.ir.schema", "ScientificDomain"),
+    "SiDimension": ("invar_agent.ir.schema", "SiDimension"),
+    "SingleSymbolRepairPayload": ("invar_agent.ir.schema", "SingleSymbolRepairPayload"),
+    "SlotRole": ("invar_agent.ir.schema", "SlotRole"),
+    "SymbolDecl": ("invar_agent.ir.schema", "SymbolDecl"),
+    "from_macro_domain": ("invar_agent.ir.schema", "from_macro_domain"),
+    "to_macro_domain": ("invar_agent.ir.schema", "to_macro_domain"),
+    # staged_synthesizer
+    "StagedSciIRSynthesizer": ("invar_agent.ir.staged_synthesizer", "StagedSciIRSynthesizer"),
+    "StagedSynthesisResult": ("invar_agent.ir.staged_synthesizer", "StagedSynthesisResult"),
+    # total_fsm
+    "LyapunovBudget": ("invar_agent.ir.total_fsm", "LyapunovBudget"),
+    "TotalBoundaryAdapter": ("invar_agent.ir.total_fsm", "TotalBoundaryAdapter"),
+    "classify_exception_to_reason": ("invar_agent.ir.total_fsm", "classify_exception_to_reason"),
+    # typechecker
+    "ScopeCheckOutcome": ("invar_agent.ir.typechecker", "ScopeCheckOutcome"),
+    "parse_sci_expr": ("invar_agent.ir.typechecker", "parse_sci_expr"),
+    "scope_check_and_lower": ("invar_agent.ir.typechecker", "scope_check_and_lower"),
+}
+
+__all__ = sorted(_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    target = _EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    mod = importlib.import_module(mod_name)
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

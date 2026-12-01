@@ -35,8 +35,11 @@ def capture_response(request, response, *, phase, attempt, finish_reason, api_ke
     try:
         with _lock:
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd = os.open(directory / f"{run.run_uid}.jsonl",
-                         os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            target = directory / f"{run.run_uid}.jsonl"
+            if target.is_symlink():
+                raise OSError(f"Refusing to write response capture to symlink: {target}")
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(target, flags, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(payload, ensure_ascii=True) + "\n")
     except OSError:

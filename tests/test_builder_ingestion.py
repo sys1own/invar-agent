@@ -317,7 +317,8 @@ def test_disambiguation_failure_capture_is_private_and_redacted(tmp_path,content
     assert payload['input_tokens']==2 and payload['output_tokens']==3
     assert payload['raw_response']==content.replace('<KEY>','sk-****').replace('sk-synthetic123456','sk-****')
     assert path.stat().st_mode & 0o777 in ({0o600, 0o666} if os.name == 'nt' else {0o600})
-    assert str(path) in result.disambiguation_flags[0].resolution_note
+    assert path.name in result.disambiguation_flags[0].resolution_note
+    assert str(tmp_path) not in result.disambiguation_flags[0].resolution_note
 
 
 def test_successful_disambiguation_does_not_capture_failure(tmp_path):
@@ -341,7 +342,8 @@ def test_ingestion_pipeline_captures_failed_provider_response_in_workspace(tmp_p
     result=ingest(tmp_path,path,client=Client())
     saved=next((tmp_path/'.invar/builder/diagnostics/disambiguation').glob('*.json'))
     assert json.loads(saved.read_text(encoding="utf-8"))['raw_response']=='malformed response sk-****'
-    assert any(str(saved) in (flag.resolution_note or '') for flag in result.disambiguation_flags)
+    assert any(saved.name in (flag.resolution_note or '') for flag in result.disambiguation_flags)
+    assert all(str(tmp_path) not in (flag.resolution_note or '') for flag in result.disambiguation_flags)
 
 
 def test_si_case_sensitive_and_unknown_units():

@@ -631,14 +631,34 @@ fn lex(input: &str) -> Result<Vec<Tok>, String> {
     Ok(out)
 }
 
+pub const MAX_EXPR_BYTES: usize = 32_768;
+pub const MAX_EXPR_DEPTH: usize = 64;
+
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
     fn new(toks: Vec<Tok>) -> Self {
-        Self { toks, pos: 0 }
+        Self {
+            toks,
+            pos: 0,
+            depth: 0,
+        }
+    }
+    fn enter_depth(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_EXPR_DEPTH {
+            return Err(format!(
+                "expression exceeds maximum nesting depth ({MAX_EXPR_DEPTH})"
+            ));
+        }
+        Ok(())
+    }
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
     fn peek(&self) -> &Tok {
         self.toks.get(self.pos).unwrap_or(&Tok::Eof)
@@ -661,19 +681,24 @@ impl Parser {
 
     // expr := add_sub ["if" pred "else" expr]
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        let body = self.parse_add_sub()?;
-        if self.peek() == &Tok::If {
-            self.next();
-            let pred = self.parse_pred()?;
-            self.expect(&Tok::Else)?;
-            let orelse = self.parse_expr()?;
-            return Ok(Expr::Cond {
-                pred: Box::new(pred),
-                then_expr: Box::new(body),
-                else_expr: Box::new(orelse),
-            });
-        }
-        Ok(body)
+        self.enter_depth()?;
+        let res = (|| {
+            let body = self.parse_add_sub()?;
+            if self.peek() == &Tok::If {
+                self.next();
+                let pred = self.parse_pred()?;
+                self.expect(&Tok::Else)?;
+                let orelse = self.parse_expr()?;
+                return Ok(Expr::Cond {
+                    pred: Box::new(pred),
+                    then_expr: Box::new(body),
+                    else_expr: Box::new(orelse),
+                });
+            }
+            Ok(body)
+        })();
+        self.leave_depth();
+        res
     }
 
     fn parse_pred(&mut self) -> Result<Pred, String> {
@@ -713,33 +738,38 @@ impl Parser {
     }
 
     fn parse_not(&mut self) -> Result<Pred, String> {
-        if self.peek() == &Tok::Not {
-            self.next();
-            let inner = self.parse_not()?;
-            return Ok(Pred::Bool {
-                op: BoolOpKind::Not,
-                args: vec![inner],
-            });
-        }
-        // Parenthesized predicate vs parenthesized arithmetic expression
-        if self.peek() == &Tok::LParen {
-            let save = self.pos;
-            self.next();
-            if let Ok(p) = self.parse_pred() {
-                if self.peek() == &Tok::RParen {
-                    self.next();
-                    // Make sure it wasn't followed by a comparison operator on an arith expr
-                    if !matches!(
-                        self.peek(),
-                        Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge | Tok::EqEq | Tok::Ne
-                    ) {
-                        return Ok(p);
+        self.enter_depth()?;
+        let res = (|| {
+            if self.peek() == &Tok::Not {
+                self.next();
+                let inner = self.parse_not()?;
+                return Ok(Pred::Bool {
+                    op: BoolOpKind::Not,
+                    args: vec![inner],
+                });
+            }
+            // Parenthesized predicate vs parenthesized arithmetic expression
+            if self.peek() == &Tok::LParen {
+                let save = self.pos;
+                self.next();
+                if let Ok(p) = self.parse_pred() {
+                    if self.peek() == &Tok::RParen {
+                        self.next();
+                        // Make sure it wasn't followed by a comparison operator on an arith expr
+                        if !matches!(
+                            self.peek(),
+                            Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge | Tok::EqEq | Tok::Ne
+                        ) {
+                            return Ok(p);
+                        }
                     }
                 }
+                self.pos = save;
             }
-            self.pos = save;
-        }
-        self.parse_cmp()
+            self.parse_cmp()
+        })();
+        self.leave_depth();
+        res
     }
 
     fn parse_cmp(&mut self) -> Result<Pred, String> {
@@ -856,7 +886,8 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
-        match self.peek() {
+        self.enter_depth()?;
+        let res = match self.peek() {
             Tok::Plus => {
                 self.next();
                 self.parse_unary()
@@ -870,21 +901,28 @@ impl Parser {
                 })
             }
             _ => self.parse_power(),
-        }
+        };
+        self.leave_depth();
+        res
     }
 
     fn parse_power(&mut self) -> Result<Expr, String> {
-        let base = self.parse_primary()?;
-        if self.peek() == &Tok::Caret {
-            self.next();
-            let exp = self.parse_unary()?;
-            return Ok(Expr::Binary {
-                op: ArithOp::Pow,
-                lhs: Box::new(base),
-                rhs: Box::new(exp),
-            });
-        }
-        Ok(base)
+        self.enter_depth()?;
+        let res = (|| {
+            let base = self.parse_primary()?;
+            if self.peek() == &Tok::Caret {
+                self.next();
+                let exp = self.parse_unary()?;
+                return Ok(Expr::Binary {
+                    op: ArithOp::Pow,
+                    lhs: Box::new(base),
+                    rhs: Box::new(exp),
+                });
+            }
+            Ok(base)
+        })();
+        self.leave_depth();
+        res
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
@@ -953,17 +991,122 @@ impl Parser {
                 }
             }
             Tok::LParen => {
-                self.next();
-                let e = self.parse_expr()?;
-                self.expect(&Tok::RParen)?;
-                Ok(e)
+                self.enter_depth()?;
+                let res = (|| {
+                    self.next();
+                    let e = self.parse_expr()?;
+                    self.expect(&Tok::RParen)?;
+                    Ok(e)
+                })();
+                self.leave_depth();
+                res
             }
             other => Err(format!("unexpected token {other:?}")),
         }
     }
 }
 
+fn check_json_limits(json_str: &str) -> Result<(), String> {
+    if json_str.len() > MAX_EXPR_BYTES {
+        return Err(format!(
+            "expression JSON exceeds {MAX_EXPR_BYTES} byte limit"
+        ));
+    }
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    // Allow generous JSON container depth (each AST node uses 1-2 JSON nesting levels).
+    let max_json_depth = MAX_EXPR_DEPTH * 4;
+    for ch in json_str.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' | '[' => {
+                depth += 1;
+                if depth > max_json_depth {
+                    return Err(format!(
+                        "expression JSON exceeds maximum nesting depth ({MAX_EXPR_DEPTH})"
+                    ));
+                }
+            }
+            '}' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_pred_depth(p: &Pred, depth: usize) -> Result<(), String> {
+    if depth > MAX_EXPR_DEPTH {
+        return Err(format!(
+            "expression exceeds maximum nesting depth ({MAX_EXPR_DEPTH})"
+        ));
+    }
+    match p {
+        Pred::Cmp { lhs, rhs, .. } => {
+            check_expr_depth(lhs, depth + 1)?;
+            check_expr_depth(rhs, depth + 1)
+        }
+        Pred::Bool { args, .. } => {
+            for a in args {
+                check_pred_depth(a, depth + 1)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_expr_depth(e: &Expr, depth: usize) -> Result<(), String> {
+    if depth > MAX_EXPR_DEPTH {
+        return Err(format!(
+            "expression exceeds maximum nesting depth ({MAX_EXPR_DEPTH})"
+        ));
+    }
+    match e {
+        Expr::Const { .. } | Expr::Sym { .. } | Expr::Rand { .. } => Ok(()),
+        Expr::Unary { arg, .. } => check_expr_depth(arg, depth + 1),
+        Expr::Binary { lhs, rhs, .. } => {
+            check_expr_depth(lhs, depth + 1)?;
+            check_expr_depth(rhs, depth + 1)
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                check_expr_depth(a, depth + 1)?;
+            }
+            Ok(())
+        }
+        Expr::Cond {
+            pred,
+            then_expr,
+            else_expr,
+        } => {
+            check_pred_depth(pred, depth + 1)?;
+            check_expr_depth(then_expr, depth + 1)?;
+            check_expr_depth(else_expr, depth + 1)
+        }
+    }
+}
+
+pub fn parse_expr_json_checked(expr_json: &str) -> Result<Expr, String> {
+    check_json_limits(expr_json)?;
+    let e: Expr = serde_json::from_str(expr_json).map_err(|e| e.to_string())?;
+    check_expr_depth(&e, 1)?;
+    Ok(e)
+}
+
 pub fn parse_expr_v1(text: &str, _dialect: &str) -> Result<Expr, String> {
+    if text.len() > MAX_EXPR_BYTES {
+        return Err(format!("expression exceeds {MAX_EXPR_BYTES} byte limit"));
+    }
     let toks = lex(text)?;
     let mut p = Parser::new(toks);
     let e = p.parse_expr()?;

@@ -9,58 +9,15 @@ import unicodedata
 
 from pydantic import ValidationError
 
+from ..ir.provenance import (
+    _CLAIM,
+    _NUMBER,
+    bind_obligation_provenance,
+)
 from ..ir.schema import ObligationProvenance
 
 from . import meaningfulness as m
 from .expr_frontend import normalize_expression as _fe_normalize
-
-_NUMBER = re.compile(r"(?<![\w.])[+\-−]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-−]?\d+)?(?!\d|\.\d|[eE][+\-−]?\d)")
-_CLAIM = re.compile(
-    r"[<>≤≥≠=]|\b(?:claim|hypothesis|whether|prove|disprove|falsify|verify|at least|at most|"
-    r"more than|less than|greater than|no (?:more|less) than|exceed\w*|below|above|"
-    r"equal\w*|reach\w*|between|within|remain\w*|always|never)\b",
-    re.I,
-)
-
-
-def bind_obligation_provenance(prompt: str, obligation: dict, *, question_kind: str) -> dict:
-    """Bind a verbatim model quote to its first valid occurrence in the prompt."""
-    try:
-        provenance = ObligationProvenance.model_validate(obligation.get("provenance"))
-    except ValidationError:
-        provenance = ObligationProvenance(origin="MODEL_DEFAULT", span=None)
-    prompt = unicodedata.normalize("NFC", prompt)
-    quote = unicodedata.normalize("NFC", provenance.quote)
-    quote_matches = tuple(_NUMBER.finditer(quote))
-    quote_numbers = {match[0] for match in quote_matches}
-    expression = str(obligation.get("expression") or "")
-    expression_numbers = {
-        Decimal(value.replace("−", "-")) for value in _NUMBER.findall(expression)
-    }
-    span = None
-    if (
-        question_kind != "COMPUTE"
-        and provenance.origin == "USER_PROMPT"
-        and _CLAIM.search(quote) is not None
-        and set(provenance.thresholds) <= quote_numbers
-        and expression_numbers <= {Decimal(value.replace("−", "-")) for value in quote_numbers}
-    ):
-        prompt_number_spans = {match.span() for match in _NUMBER.finditer(prompt)}
-        start = prompt.find(quote)
-        while start >= 0:
-            if all((start + m.start(), start + m.end()) in prompt_number_spans for m in quote_matches):
-                span = (start, start + len(quote))
-                break
-            start = prompt.find(quote, start + 1)
-    grounded = span is not None
-    provenance = provenance.model_copy(update={"quote": quote, "span": span})
-    return {
-        **obligation,
-        "provenance": provenance.model_dump(mode="json"),
-        "obligation_class": "HYPOTHESIS_TARGET" if grounded else "AUXILIARY",
-        "prompt_quote": quote if grounded else "",
-        "prompt_span": list(span) if grounded else None,
-    }
 
 
 def classify_evidence_provenance(prompt: str, pack: dict, *, question_kind: str) -> dict:
