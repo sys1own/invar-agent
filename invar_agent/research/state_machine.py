@@ -2531,7 +2531,8 @@ class ResearchStateMachine:
                 llm_telemetry=llm_summary,
                 sci_ir=(self.planner_result or {}).get("sci_ir") if isinstance(getattr(self, "planner_result", None), dict) else None,
                 intent_blueprint_jcs=(self.planner_result or {}).get("intent_blueprint_jcs") if isinstance(getattr(self, "planner_result", None), dict) else None,
-                nl_compile_report=(self.planner_result or {}).get("nl_report") if isinstance(getattr(self, "planner_result", None), dict) else None)
+                nl_compile_report=(self.planner_result or {}).get("nl_report") if isinstance(getattr(self, "planner_result", None), dict) else None,
+                source=(self.planner_result or {}).get("source") if isinstance(getattr(self, "planner_result", None), dict) else "")
             report_path = vault.run_dir(state.blueprint.blueprint_id) / "report.md"
             await self._emit("accelerator_log", "vault_archived", {
                 "run_id": meta.get("run_id"), "status": state.status})

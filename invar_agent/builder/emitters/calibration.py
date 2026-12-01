@@ -130,15 +130,18 @@ def _prediction(rows,theta,names,observables,mode,initial):
             derivatives.append(np.divide(gradient,sigma))
     return np.asarray(predictions),np.asarray(derivatives)
 
-def fit(data,initial_guess=None,parameters=None,observables=None,mode='auto',loss='linear',initial_state=None):
+def fit(data,initial_guess=None,parameters=None,observables=None,mode=None,loss='linear',initial_state=None):
     rows=load_data(data) if isinstance(data,(str,Path)) else list(data)
     if not rows:
         raise ValueError('Empty calibration dataset')
     if not all(math.isfinite(float(value)) for row in rows for value in row.values()):
         raise ValueError('Nonfinite observation')
-    mode=('trajectory' if 't' in rows[0] else 'rate') if mode=='auto' else mode
+    if mode is None or mode == 'auto':
+        raise ValueError('Calibration mode must be explicit: trajectory or rate')
     if mode not in ('trajectory','rate') or loss not in ('linear','soft_l1','huber','cauchy'):
         raise ValueError('Unsupported calibration mode/loss')
+    if mode=='trajectory' and any('t' not in row for row in rows):
+        raise ValueError('Calibration dataset is missing declared time column t')
     names=list(parameters or [key for key in PARAMETER_NAMES if MODEL['parameter_definitions'][key]['is_tunable_parameter'] and key not in rows[0]])
     if not names or set(names)-set(PARAMETER_NAMES):
         raise ValueError('No valid calibration parameters')
@@ -168,8 +171,9 @@ def fit(data,initial_guess=None,parameters=None,observables=None,mode='auto',los
     covariance=(vh.T*np.square(inverse))@vh*variance
     stderr=np.sqrt(np.maximum(0,np.diag(covariance)))
     condition=float(singular[0]/singular[-1]) if rank==len(names) and len(singular) else math.inf
+    negative_rate=any(('rate' in name.lower() or name.lower().startswith('k_') or name.lower() in ('k','r')) and value < 0 for name,value in zip(names,result.x.tolist()))
     return {'parameters':dict(zip(names,result.x.tolist())),'stderr':dict(zip(names,stderr.tolist())),'three_sigma':dict(zip(names,(3*stderr).tolist())),
-        'covariance':covariance.tolist(),'condition_number':condition,'rank':rank,'rank_deficient':rank<len(names),'cost':float(result.cost),'success':bool(result.success),'jacobian':result.jac.tolist(),'residuals':result.fun.tolist(),'nfev':result.nfev}
+        'covariance':covariance.tolist(),'condition_number':condition,'rank':rank,'rank_deficient':rank<len(names),'cost':float(result.cost),'success':bool(result.success) and not negative_rate,'domain_violation':negative_rate,'jacobian':result.jac.tolist(),'residuals':result.fun.tolist(),'nfev':result.nfev}
 
 def residuals_and_jacobian(data,parameters,observables=None,mode='trajectory',initial_state=None):
     rows=load_data(data) if isinstance(data,str) else list(data)

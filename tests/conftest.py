@@ -23,6 +23,15 @@ _Z3_INTENTIONAL_RACE_DEFERRED = 0
 _TRACE_FILE = None
 
 
+def pytest_addoption(parser):
+    parser.addoption("--k", action="store", type=int, default=1, help="live_eval repetitions per task")
+
+
+@pytest.fixture(scope="session")
+def live_k(request) -> int:
+    return max(1, int(request.config.getoption("--k")))
+
+
 def _write_progress_event(event: str, nodeid: str, **detail) -> None:
     base = os.environ.get("INVAR_TEST_PROGRESS", "").strip()
     if not base:

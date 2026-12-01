@@ -7,7 +7,9 @@ from typing import get_args
 from hypothesis import given, settings, strategies as st
 
 from invar_agent.nl import compile_blueprint
-from invar_agent.nl.contracts import ErrorCode
+from invar_agent.nl.contracts import ErrorCode, blueprint_from_wire
+from invar_agent.nl.fidelity import compute_claim_lock
+from invar_agent.nl.normalize import normalize_blueprint
 from tests.fixtures.nl.golden_blueprints import (
     ALL,
     TRACE1,
@@ -180,3 +182,22 @@ def test_every_error_code_reachable_through_compile_blueprint() -> None:
 def test_compile_blueprint_never_raises_uncaught_exceptions(payload) -> None:
     res = compile_blueprint(payload, mode="research", user_prompt="Test arbitrary payload")
     assert isinstance(res.ok, bool)
+
+
+def test_r6_hygiene_normalization_deterministic_and_claim_preserving() -> None:
+    bp_wire = copy.deepcopy(TRACE2)
+    for s in bp_wire["symbols"]:
+        if s["name"] == "A":
+            s["domain_low"] = "0"
+            s["domain_high"] = ""
+    bp_wire["assumptions_ledger"].append(
+        dict(id="asm_prefixed", symbol_or_eq_ref="equations eq_u1", assumption_text="prefixed", justification="test")
+    )
+    bp = blueprint_from_wire(bp_wire, mode="research")
+    n1 = normalize_blueprint(bp, user_prompt=TRACE2_PROMPT)
+    n2 = normalize_blueprint(n1.blueprint, user_prompt=TRACE2_PROMPT)
+    assert n1.blueprint.model_dump(mode="json") == n2.blueprint.model_dump(mode="json")
+    assert compute_claim_lock(n1.blueprint) == compute_claim_lock(bp)
+    sym_a = next(s for s in n1.blueprint.symbols if s.name == "A")
+    assert sym_a.domain_low == "" and sym_a.domain_high == "" and sym_a.positivity == "nonnegative"
+    assert any(a.symbol_or_eq_ref == "eq_u1" for a in n1.blueprint.assumptions_ledger if a.id == "asm_prefixed")
