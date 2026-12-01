@@ -88,3 +88,31 @@ def test_monte_carlo_adapter_emits_mc_sample_and_stream_roles():
     assert roles["mc_channel"] == "CHANNEL"
     assert "invar_rand_normal" in out["code_template"]
     assert "_mc_next_r" in out["code_template"]
+
+
+def test_constant_definition_redundancy_does_not_overdetermine():
+    def s(name, role, unit, value):
+        return IntentSymbol(
+            name=name, role=role, unit=unit, value_expr=value,
+            domain_low="", domain_high="", positivity="unspecified",
+            discrete_values=[], provenance="user_explicit", description=name,
+        )
+    bp = IntentBlueprint(
+        schema_version="invar.intent.v1", feasibility_verdict="OPTIMAL_DIRECT",
+        question_kind="COMPUTE", scientific_domain="BIOCHEM_SYSTEMS",
+        problem_summary="Decay with a Celsius/Kevin constant identity.",
+        independent_var="t", horizon_low="0", horizon_high="1",
+        symbols=[
+            s("t", "independent", "s", "0"), s("A", "state", "mM", "8"),
+            s("T_C", "constant", "degC", "37"), s("T_K", "constant", "K", "310.15"),
+            s("k", "constant", "1/s", "0.1"),
+        ],
+        equations=[
+            IntentEquation(id="eq_tk", form="algebraic_explicit", lhs="T_K", rhs="T_C + 273.15", solve_for="", regime_condition="", provenance="user_explicit"),
+            IntentEquation(id="eq_a", form="ode", lhs="d(A)/dt", rhs="-k * A", solve_for="", regime_condition="", provenance="user_explicit"),
+        ],
+        families=[], conservation_pools=[], functionals=[], intent_items=[], analyses=[],
+        assumptions_ledger=[], builder_overlay=disabled_overlay(), clarification_needed=[],
+    )
+    result = compile_blueprint(bp, user_prompt="compute A", mode="research")
+    assert result.ok, [d.model_dump() for d in result.diagnostics]

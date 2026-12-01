@@ -719,6 +719,57 @@ def analyze_structure(
             parsed_guards=parsed_guards_map,
         )
 
+    # Algebraic relations among input constants are constraints on already-bound
+    # deterministic values, not extra unknown/equation degrees of freedom.  Stage 2
+    # faithfully emits relations such as `T_K = T_C + 273.15` even when it also
+    # binds the resulting constant value; counting that relation in bipartite
+    # matching would spuriously over-determine the constant.  Prune it only when
+    # exact constant substitution proves numerical consistency.
+    try:
+        import sympy as sp
+
+        def _numeric_value_text(text: str):
+            try:
+                return sp.Rational(str(Fraction(text.strip())))
+            except Exception:
+                return None
+
+        const_env: dict[str, Any] = {}
+        sym_by_name = {x.name: x for x in blueprint.symbols}
+        for x in blueprint.symbols:
+            if x.role in ("constant", "parameter") and x.value_expr.strip():
+                xv = _numeric_value_text(x.value_expr)
+                if xv is not None:
+                    const_env[x.name] = xv
+        constant_def_targets: list[str] = []
+        for target, entries in list(grouped_raw.items()):
+            xs = sym_by_name.get(target)
+            if xs is None or xs.role not in ("constant", "parameter") or not xs.value_expr.strip():
+                continue
+            if len(entries) != 1:
+                continue
+            eq, val, guard = entries[0]
+            if eq.form != "algebraic_explicit" or guard is not None:
+                continue
+            target_value = const_env.get(target)
+            if target_value is None:
+                continue
+            rhs = ast_to_sympy(val.ast, {name: sp.Symbol(name) for name in val.free_symbols})
+            for _ in range(8):
+                changed = False
+                for name, value in const_env.items():
+                    if rhs.has(sp.Symbol(name)):
+                        rhs = sp.expand(rhs.subs(sp.Symbol(name), value))
+                        changed = True
+                if not changed:
+                    break
+            if not rhs.free_symbols and sp.expand(rhs - target_value) == 0:
+                constant_def_targets.append(target)
+        for target in constant_def_targets:
+            grouped_raw.pop(target, None)
+    except Exception:
+        pass
+
     # Prune algebraically redundant rearrangements before cycle/overdetermination
     # analysis.  Two explicit equations `x = a` and `y = b` can be the same rational
     # relation rearranged (e.g. Poiseuille flow solved alternately for Q or dpdx);
