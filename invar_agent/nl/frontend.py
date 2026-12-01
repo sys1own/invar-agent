@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 import importlib.resources
 import inspect
 import json
+import re
 import unicodedata
 from typing import Any, Awaitable, Callable, Literal
 
@@ -254,6 +255,28 @@ async def run_frontend(
             recovery_steps=tuple(recovery_steps),
         )
 
+    # Recover exact numeric bindings that Stage 1 already reviewed but Stage 2
+    # occasionally drops during projection.  This is deterministic transcription,
+    # not model invention: only exact symbol-row matches in the derivation are used.
+    if derivation.strip():
+        rows: dict[str, str] = {}
+        for line in derivation.splitlines():
+            if "|" not in line:
+                continue
+            parts = [p.strip().strip("`") for p in line.strip().strip("|").split("|")]
+            if len(parts) >= 4 and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", parts[0] or ""):
+                mnum = re.search(r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?", parts[3])
+                if mnum:
+                    rows[parts[0]] = mnum.group(0)
+        if rows:
+            bp = bp.model_copy(update={"symbols": [
+                s.model_copy(update={"value_expr": rows[s.name]})
+                if s.name in rows and not s.value_expr.strip() and s.role in {"state", "parameter", "constant", "auxiliary"}
+                else s
+                for s in bp.symbols
+            ]})
+
+    # ---- Deterministic compile + Line 3 bounded surgical repair (<= 2) ----
     # ---- Deterministic compile + Line 3 bounded surgical repair (<= 2) ----
     breaker = FingerprintBreaker(max_repairs=MAX_REPAIRS)
     patch_schema = to_portable_wire_schema(BlueprintPatch)

@@ -13,6 +13,8 @@ RULES
 5. Use the valid_options of a diagnostic when they are given.
 6. If a required quantity is missing from the user prompt and has no standard value, return
    operations [] and ask one precise question in residual_clarification.
+7. For an equation whose target symbol is not declared, add the missing symbol using the
+   exact units and role implied by the Stage 1 derivation, then keep the equation unchanged.
 
 EXAMPLE
 {"patch_version":"invar.patch.v1","operations":[{"op":"replace","collection":"symbols","target_id":"u","field":"unit","value_json":"\"mM/s\""}],"residual_clarification":[]}

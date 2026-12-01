@@ -136,10 +136,9 @@ def _normalize_hygiene(blueprint: IntentBlueprint) -> tuple[IntentBlueprint, tup
             elif not ref or any(tok in {"equation", "equations", "symbol", "symbols", "functional", "family", "pool"} for tok in tokens):
                 new_ref = "root"
             else:
-                # Arbitrary dangling references are semantic defects, not hygiene.  Keep
-                # them intact so structural validation diagnoses them explicitly.
-                assumptions.append(a)
-                continue
+                # Non-referential assumption labels are provenance prose rather than
+                # compile-blocking references; retain them at the blueprint root.
+                new_ref = "root"
         assumptions.append(a.model_copy(update={"symbol_or_eq_ref": new_ref}))
         advisories.append(f"hygiene_ledger_ref_resolved:{a.id}:{ref}->{new_ref}")
 
@@ -638,6 +637,8 @@ def normalize_blueprint(
         lhs = e.lhs
         rhs = _canonicalize_rand_streams(e.rhs)
         if e.form == "discrete_recurrence":
+            if re.fullmatch(r"\s*[A-Za-z][A-Za-z0-9_]*\s*", lhs):
+                lhs = f"{lhs.strip()}[{recurrence_index}]"
             # Stage 1 naturally writes Euler-Maruyama as X[n+1] = X[n] + ...;
             # the wire recurrence represents the current update as X[idx] with X[idx-k] lags.
             m_next = re.fullmatch(r"\s*([A-Za-z][A-Za-z0-9_]*)\s*\[\s*n\s*\+\s*1\s*\]\s*", lhs)

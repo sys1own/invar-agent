@@ -201,3 +201,22 @@ def test_kernel_immutability_lock_and_leaf_runtime_contract_wrapper(tmp_path: Pa
     assert out_oob["degraded_fallback"] is True and out_oob["y"] == 0.0
     out_bad = ns["score"](x=42.0)
     assert out_bad["degraded_fallback"] is True and out_bad["y"] == 0.0
+
+
+def test_bare_recurrence_lhs_and_nonreferential_assumptions_are_normalized():
+    import copy
+    from invar_agent.nl import compile_blueprint
+    from tests.fixtures.nl.golden_blueprints import TRACE3B, TRACE3B_PROMPT
+
+    bp = copy.deepcopy(TRACE3B)
+    for e in bp["equations"]:
+        if e["form"] == "discrete_recurrence" and "[" in e["lhs"]:
+            e["lhs"] = e["lhs"].split("[", 1)[0]
+    bp["assumptions_ledger"].append(
+        {"id": "asm_topology", "symbol_or_eq_ref": "direct_form_ii_t", "assumption_text": "topology note", "justification": "standard digital filter realization"}
+    )
+    res = compile_blueprint(bp, user_prompt=TRACE3B_PROMPT, mode="builder")
+    assert res.ok, [d.model_dump() for d in res.diagnostics]
+    assert any(
+        row.symbol_or_eq_ref == "root" for row in res.blueprint.assumptions_ledger if row.id == "asm_topology"
+    )

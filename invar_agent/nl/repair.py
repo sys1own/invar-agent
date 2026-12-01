@@ -110,6 +110,11 @@ def build_diagnostic_slice(
                 for item in blueprint.intent_items:
                     if oid in _IDENT_RE.findall(f"{item.predicate_expr} {item.source_quote}"):
                         ctx_claims.add(item.id)
+            if d.error_code == "E_UNDEFINED_SYMBOL" and d.offending_collection == "equations":
+                m_target = re.search(r"target symbol '([^']+)' is not declared", d.math_explanation)
+                if m_target:
+                    missing_target = m_target.group(1)
+                    allowed.add(f"symbols:+{missing_target}")
             # 1-hop: equations referencing this symbol
             for e in blueprint.equations:
                 if oid in _IDENT_RE.findall(f"{e.lhs} {e.rhs} {e.regime_condition}"):
