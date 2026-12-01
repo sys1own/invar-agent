@@ -12,17 +12,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = REPO_ROOT / "invar_agent"
 
 # Current completed sprint milestone; updated as each sprint closes.
-CURRENT_SPRINT = 2
+CURRENT_SPRINT = 3
 
 # Public symbols temporarily allowed to await wiring in a later sprint:
 # { "relative/module.py:SymbolName": target_sprint }
 # Must be empty after Sprint 3.
-PENDING: dict[str, int] = {
-    # Sprint 3: Builder adapter
-    "nl/builder_payload.py:BuilderSymbolPayload": 3,
-    "nl/builder_payload.py:BuilderEquationPayload": 3,
-    "nl/builder_payload.py:BuilderRootBracket": 3,
-}
+PENDING: dict[str, int] = {}
 
 # Modules created by this plan whose public symbols must be wired in production.
 TRACKED_MODULES: tuple[str, ...] = (
@@ -47,6 +42,10 @@ TRACKED_MODULES: tuple[str, ...] = (
     "research/sealed_plan.py",
     "research/nl_plan.py",
     "research/nl_shadow.py",
+    "builder/ingestion/nl_adapter.py",
+    "builder/solvers_ext.py",
+    "builder/leaf_contracts.py",
+    "builder/dataset_schema.py",
 )
 
 # Internal helper symbols returned by public functions or used only by tests

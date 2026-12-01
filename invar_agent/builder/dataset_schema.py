@@ -100,6 +100,7 @@ def verify_fresh_unzip_pytest(
 
         env = dict(os.environ)
         env.pop("PYTHONPATH", None)
+        env.pop("PYTEST_ADDOPTS", None)
         env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
 

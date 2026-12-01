@@ -271,7 +271,12 @@ def create_builder_router(state):
             ids = [item.removeprefix('@research:') for item in ids]
             for item in ids:
                 identifier(item)
-            if spec_text and spec_text.strip():
+            from invar_agent.nl.engine import resolve_engine
+            from invar_agent.server import _nl_llm_callable
+
+            nl_caller = _nl_llm_callable(state) if resolve_engine() == "v2" else None
+            use_nl_spec = bool(spec_text and spec_text.strip() and nl_caller is not None)
+            if spec_text and spec_text.strip() and not use_nl_spec:
                 spec_path = stage / 'inline_spec.md'
                 spec_path.write_text(spec_text, encoding='utf-8')
                 paths.append(str(spec_path))
@@ -285,12 +290,21 @@ def create_builder_router(state):
                             raise HTTPException(413, 'Upload exceeds 50 MB')
                         output.write(chunk)
                 paths.append(str(path))
-            if not paths and not ids:
+            if not paths and not ids and not use_nl_spec:
                 raise HTTPException(422, 'Supply uploads, spec_text, or vault_ids')
-            pipeline = CanonicalResearchIngestionPipeline(state.workspace_root,
-                llm_client=service.client() if allow_llm_disambiguation else None)
+            pipeline = CanonicalResearchIngestionPipeline(
+                state.workspace_root,
+                llm_client=service.client() if allow_llm_disambiguation else None,
+                nl_caller=nl_caller,
+            )
             def extract():
-                return pipeline.ingest(IngestionRequest(upload_paths=paths,vault_run_ids=ids))
+                return pipeline.ingest(
+                    IngestionRequest(
+                        upload_paths=paths,
+                        vault_run_ids=ids,
+                        spec_text=spec_text if use_nl_spec else None,
+                    )
+                )
             ir = await run_in_threadpool(extract)
             service.save('ir',ir.ir_id,ir.model_dump(mode='json'))
             service.emit('log','builder.ingest_complete',{'build_id':None,'ir_id':ir.ir_id,'source_mode':ir.source_mode,

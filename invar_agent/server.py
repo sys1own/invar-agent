@@ -960,7 +960,7 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                 if entry.is_dir():
                     node["children"].append(build(entry, depth + 1))
                 elif entry.is_file():
-                    if name in file_skip_names or name.startswith("kernel_") \
+                    if name in file_skip_names or (name.startswith("kernel_") and name != "kernel_py.py") \
                             or name.endswith(file_skip_suffixes):
                         continue
                     node["children"].append({"name": name, "type": "file", "size": entry.stat().st_size})

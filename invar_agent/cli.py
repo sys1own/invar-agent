@@ -41,10 +41,11 @@ def main(argv: list[str] | None = None) -> int:
     p_builder = sub.add_parser("builder", help="Builder Studio: ingest, plan, execute, and export scientific instruments")
     b_sub = p_builder.add_subparsers(dest="builder_command", required=True)
 
-    pb_ingest = b_sub.add_parser("ingest", help="Ingest uploaded specs and/or verified vault run IDs into a CanonicalResearchIR")
+    pb_ingest = b_sub.add_parser("ingest", help="Ingest uploaded specs, prose prompts, and/or verified vault run IDs into a CanonicalResearchIR")
     pb_ingest.add_argument("workspace", help="Workspace root directory")
     pb_ingest.add_argument("--upload", dest="uploads", action="append", default=[], help="Spec/data file to ingest (repeatable)")
     pb_ingest.add_argument("--vault-id", dest="vault_ids", action="append", default=[], help="Verified Research Vault run_id (repeatable)")
+    pb_ingest.add_argument("--prompt", dest="prompt", default=None, help="Natural-language specification prompt for Builder Studio")
     pb_ingest.add_argument("--title", default="Scientific instrument")
     pb_ingest.add_argument("--out", default=None, help="Optional path to write CanonicalResearchIR JSON")
 
@@ -142,11 +143,29 @@ def main(argv: list[str] | None = None) -> int:
 
         ws = Path(args.workspace).resolve()
         if args.builder_command == "ingest":
-            pipeline = CanonicalResearchIngestionPipeline(ws)
+            nl_caller = None
+            if args.prompt:
+                from invar_agent.config import detect_llm_from_env
+                from invar_agent.llm.structured import call_structured_llm
+
+                prov, api_key = detect_llm_from_env()
+                if prov and api_key:
+                    async def _cli_nl_caller(stage, messages, schema):
+                        return await asyncio.to_thread(
+                            call_structured_llm,
+                            stage=stage,
+                            messages=messages,
+                            schema=schema,
+                            provider=prov,
+                            api_key=api_key,
+                        )
+                    nl_caller = _cli_nl_caller
+            pipeline = CanonicalResearchIngestionPipeline(ws, nl_caller=nl_caller)
             ir = pipeline.ingest(
                 IngestionRequest(
                     upload_paths=[str(Path(p).resolve()) for p in args.uploads],
                     vault_run_ids=list(args.vault_ids),
+                    spec_text=args.prompt,
                     title=args.title,
                 )
             )

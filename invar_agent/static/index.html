@@ -2118,8 +2118,11 @@ function builderRenderIR() {
   document.getElementById('builder-ir-status').textContent=ir.source_mode+' · '+ir.equations.length+' equations · '+ir.constants.length+' constants · '+ir.llm_disambiguation_tokens_used+' LLM tokens'+(flags.length?' · Review: '+flags.map(flag=>flag.trigger+' ('+flag.target_symbol_or_eq+')').join(', '):'');
   for(const equation of ir.equations) {const row=document.createElement('tr'),math=document.createElement('td'),checks=document.createElement('td'),edit=document.createElement('td'),input=document.createElement('input');
     math.innerHTML=_renderKatexExpr(equation.canonical_latex,false);math.title=equation.provenance.file+' · '+equation.provenance.location+'\n'+equation.provenance.quote;
-    checks.textContent=equation.role+' · HIN '+(equation.hin_homogeneous?'✓':'!')+' · Z3 '+(equation.z3_satisfiable?'✓':'!');checks.className=equation.hin_homogeneous&&equation.z3_satisfiable?'builder-ok':'builder-warn';
-    input.value=equation.canonical_latex;input.dataset.equationId=equation.equation_id;input.setAttribute('aria-label','Override '+equation.equation_id);edit.append(input);row.append(math,checks,edit);body.append(row);
+    const propFlag=flags.find(f=>f.trigger==='EQUATION_PROPOSAL_REVIEW'&&f.target_symbol_or_eq===equation.equation_id);
+    checks.textContent=equation.role+' · HIN '+(equation.hin_homogeneous?'✓':'!')+' · Z3 '+(equation.z3_satisfiable?'✓':'!')+(propFlag?' · PROPOSAL REVIEW':'');checks.className=equation.hin_homogeneous&&equation.z3_satisfiable&&!propFlag?'builder-ok':'builder-warn';
+    input.value=equation.canonical_latex;input.dataset.equationId=equation.equation_id;input.setAttribute('aria-label','Override '+equation.equation_id);edit.append(input);
+    if(propFlag){const lbl=document.createElement('label');lbl.style.marginLeft='6px';const cb=document.createElement('input');cb.type='checkbox';cb.checked=true;cb.dataset.proposalFlagId=propFlag.flag_id;cb.dataset.proposalEqId=equation.equation_id;lbl.append(cb,' Accept');edit.append(lbl);}
+    row.append(math,checks,edit);body.append(row);
   }
   for(const constant of ir.constants) {const row=document.createElement('tr'),name=document.createElement('td'),checks=document.createElement('td'),edit=document.createElement('td'),input=document.createElement('input');
     name.textContent=constant.symbol+' = '+constant.si_value+' '+constant.dimension.canonical_unit;name.title=constant.provenance.quote;checks.textContent=constant.verification_status;checks.className=['VERIFIED','USER_OVERRIDDEN'].includes(constant.verification_status)?'builder-ok':'builder-warn';
@@ -2129,7 +2132,8 @@ function builderRenderIR() {
   document.getElementById('builder-plan').disabled=false;
 }
 async function builderPlan() {
-  try {const original=builderState.ir,patch={approve:true,equation_patches:[],constant_patches:[]};
+  try {const original=builderState.ir,patch={approve:true,equation_patches:[],constant_patches:[],proposal_decisions:[]};
+    for(const cb of document.querySelectorAll('#builder-verification input[data-proposal-flag-id]')) {patch.proposal_decisions.push({flag_id:cb.dataset.proposalFlagId,accept:cb.checked});}
     for(const input of document.querySelectorAll('#builder-verification input[data-equation-id]')) {const old=original.equations.find(item=>item.equation_id===input.dataset.equationId);if(input.value!==old.canonical_latex)patch.equation_patches.push({equation_id:old.equation_id,canonical_latex:input.value});}
     for(const input of document.querySelectorAll('#builder-verification input[data-constant-id]')) {const old=original.constants.find(item=>item.constant_id===input.dataset.constantId);if(Number(input.value)!==old.si_value)patch.constant_patches.push({constant_id:old.constant_id,si_value:Number(input.value)});}
     const order=document.getElementById('builder-state-order').value.split(',').map(value=>value.trim()).filter(Boolean);if(order.length)patch.state_symbol_order=order;

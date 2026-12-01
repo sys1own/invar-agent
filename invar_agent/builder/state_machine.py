@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from typing import Any
 import asyncio
 import inspect
 import json
@@ -176,6 +177,81 @@ def _atomic_json(path, payload):
                 time.sleep(0.02 * (2 ** _attempt))
     finally:
         temporary.unlink(missing_ok=True)
+
+
+_KERNEL_IMMUTABLE_SUFFIXES = (
+    "kernel_py.py",
+    "native/kernel.cpp",
+    "native/kernel.h",
+    "native/lib.rs",
+    "sdk.py",
+    "cabi_runtime.py",
+)
+
+
+def _snapshot_kernel_digests(workspace: Path) -> dict[str, str]:
+    """Capture BLAKE3 digests of all immutable kernel artifacts under `workspace`."""
+    digests: dict[str, str] = {}
+    if not workspace.exists():
+        return digests
+    for path in sorted(workspace.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(workspace).as_posix()
+        if any(rel.endswith(suf) for suf in _KERNEL_IMMUTABLE_SUFFIXES):
+            digests[rel] = blake3.blake3(path.read_bytes()).hexdigest()
+    return digests
+
+
+def _assert_kernel_immutable(workspace: Path, before: dict[str, str]) -> None:
+    """Verify no kernel artifact was mutated during leaf authoring (R5-BUG-013)."""
+    if not before:
+        return
+    after = _snapshot_kernel_digests(workspace)
+    changed = [rel for rel, h in before.items() if after.get(rel) != h]
+    if changed:
+        raise BuildFault(
+            "KERNEL_IMMUTABILITY_VIOLATION",
+            f"Immutable kernel artifact(s) modified during leaf execution: {', '.join(changed)}",
+            changed=changed,
+        )
+
+
+def wrap_leaf_with_runtime_contract(
+    source: str,
+    *,
+    port_name: str,
+    input_bounds: dict[str, tuple[float | None, float | None]],
+    required_outputs: list[str],
+    fallback_output: dict[str, Any] | None = None,
+) -> str:
+    """Wrap an exported leaf entry point with runtime precondition/postcondition checks (C24).
+
+    On any precondition violation, postcondition failure, or runtime error, returns the
+    deterministic fallback payload with `degraded_fallback: True`.
+    """
+    fb = dict(fallback_output or {k: 0.0 for k in required_outputs})
+    fb["degraded_fallback"] = True
+    guard_footer = (
+        f"\n_INVAR_ORIG_{port_name} = {port_name}\n"
+        f"_INVAR_INPUT_BOUNDS = {input_bounds!r}\n"
+        f"_INVAR_REQUIRED_OUTPUTS = {required_outputs!r}\n"
+        f"_INVAR_FALLBACK_OUTPUT = {fb!r}\n"
+        f"def {port_name}(*args, **kwargs):\n"
+        f"    try:\n"
+        f"        for _k, (_lo, _hi) in _INVAR_INPUT_BOUNDS.items():\n"
+        f"            if _k in kwargs and isinstance(kwargs[_k], (int, float)):\n"
+        f"                _v = float(kwargs[_k])\n"
+        f"                if (_lo is not None and _v < _lo) or (_hi is not None and _v > _hi):\n"
+        f"                    return dict(_INVAR_FALLBACK_OUTPUT)\n"
+        f"        _res = _INVAR_ORIG_{port_name}(*args, **kwargs)\n"
+        f"        if not isinstance(_res, dict) or any(_k not in _res for _k in _INVAR_REQUIRED_OUTPUTS):\n"
+        f"            return dict(_INVAR_FALLBACK_OUTPUT)\n"
+        f"        return _res\n"
+        f"    except Exception:\n"
+        f"        return dict(_INVAR_FALLBACK_OUTPUT)\n"
+    )
+    return source.rstrip() + "\n" + guard_footer
 
 
 class BuilderStateMachine:
@@ -436,6 +512,7 @@ class BuilderStateMachine:
                         )
                 if emission.python_fallback_active:
                     self.state.python_fallback_active = True
+                kernel_before = _snapshot_kernel_digests(self.workspace) if slot else {}
                 for relpath, content in emission.files.items():
                     path = artifact_path(overlay, relpath)
                     path.parent.mkdir(parents=True, exist_ok=True)
@@ -443,6 +520,8 @@ class BuilderStateMachine:
                 stage = BuilderStage.PREWRITE_GUARD
                 await self._event(stage, module_id=node.node_id)
                 await self._run_bounded(self._guard, node, overlay, emission, label=f"guard:{node.node_id}")
+                if slot:
+                    _assert_kernel_immutable(self.workspace, kernel_before)
                 stage = BuilderStage.SMT_CONCOLIC_VERIFY
                 await self._event(stage, module_id=node.node_id)
                 await self._run_bounded(self._formal, node, label=f"formal:{node.node_id}")
@@ -548,11 +627,41 @@ class BuilderStateMachine:
             validate_source_capabilities(tree, leaf=node.kind == "llm_extension_slot", relpath=relpath)
             path.write_text(source, encoding="utf-8")
         if node.kind == "llm_extension_slot" and node.target_relpath.endswith(".py"):
-            tree = ast.parse((overlay / node.target_relpath).read_text(encoding="utf-8"))
+            leaf_path = overlay / node.target_relpath
+            leaf_src = leaf_path.read_text(encoding="utf-8")
+            tree = ast.parse(leaf_src)
             port = self._port(node)
             function = next((item for item in tree.body if isinstance(item, ast.FunctionDef) and item.name == port.port_name), None)
             if function is None or [arg.arg for arg in function.args.args] != [field.name for field in port.inputs] or function.args.vararg or function.args.kwarg or function.args.kwonlyargs or function.args.posonlyargs:
                 raise BuildFault("HIS_CONTRACT_DRIFT", "Frozen function signature drift")
+            # Wire leaf_contracts validation when slot contract is declared on IR hints
+            slot_hints = (getattr(self.ir, "nl_architecture_hints", None) or {}).get("leaf_slot_requests") or []
+            matched_hint = next((h for h in slot_hints if isinstance(h, dict) and h.get("slot_id") == node.node_id), None)
+            if matched_hint is not None and (matched_hint.get("postconditions") or matched_hint.get("examples")):
+                from .leaf_contracts import emit_slot_pytest_source, verify_leaf_outputs_against_contract
+                from .uast_models import LLMExtensionSlotRequest
+
+                slot_req = LLMExtensionSlotRequest.model_validate(
+                    {
+                        "slot_id": node.node_id,
+                        "slot_kind": node.slot_kind,
+                        "intent_summary": matched_hint.get("intent_summary") or node.intent_summary,
+                        "fallback_emitter_id": node.fallback_emitter_id,
+                        "input_symbols": list(matched_hint.get("input_symbols") or []),
+                        "output_symbols": list(matched_hint.get("output_symbols") or []),
+                        "postconditions": list(matched_hint.get("postconditions") or []),
+                    }
+                )
+                _test_src = emit_slot_pytest_source(slot_req, f"{self.uast.project_id}.extensions.{node.node_id}", port.port_name)
+                if _test_src:
+                    ns: dict[str, Any] = {}
+                    exec(compile(tree, node.target_relpath, "exec"), ns)
+                    entry_fn = ns.get(port.port_name)
+                    if callable(entry_fn):
+                        verify_leaf_outputs_against_contract(
+                            lambda inp: entry_fn(**inp) if isinstance(inp, dict) else {},
+                            slot_req,
+                        )
 
     def _formal(self, node):
         from ..runtime.isolation import run_on_z3_thread
@@ -790,3 +899,9 @@ class BuilderStateMachine:
         if self.state.status == "ABORTED_CRITICAL":
             _atomic_json(self.root / "diagnostic_report.json", dict(error_code=self.state.error_code, error=self.state.error,
                 committed_waves=self.state.committed_waves, events=self.state.events))
+
+    def verify_export_zip(self, zip_path: Path, *, timeout_s: float = 120.0) -> dict[str, Any]:
+        """Run fresh-unzip pytest verification with scrubbed PYTHONPATH/PYTEST_ADDOPTS (R5-BUG-018)."""
+        from .dataset_schema import verify_fresh_unzip_pytest
+
+        return verify_fresh_unzip_pytest(Path(zip_path), timeout_s=timeout_s)

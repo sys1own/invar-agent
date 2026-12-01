@@ -219,15 +219,49 @@ def compile_builder_uast(ir: CanonicalResearchIR, spec: BuilderArchitectureSpec)
             intent_summary="Render bounded simulation trajectories as an SVG visualization using the frozen SDK interface.",
             fallback_emitter_id="fb_svg_trajectory_viz")]
     symbols = {field.name for field in [*inputs, *outputs]}
+    field_by_name = {field.name: field for field in [*inputs, *outputs]}
+    from .leaf_contracts import validate_leaf_slot_contract
+
     for request in requests:
         if (set(request.input_symbols) | set(request.output_symbols)) - symbols:
             raise ValueError("Extension symbols must come from the verified IR")
+        if request.postconditions or request.examples:
+            validate_leaf_slot_contract(request)
+        # Per-slot dedicated InterfacePortNodeModel (R5-BUG-013) whenever a slot declares custom
+        # input/output symbols or contracts, or when multiple slots coexist; preserve port_core
+        # for the default single untyped workbench visualization slot for fixture compatibility.
+        needs_dedicated_port = (
+            len(requests) > 1
+            or bool(request.output_spec)
+            or bool(request.postconditions)
+            or bool(request.examples)
+        )
+        if needs_dedicated_port:
+            slot_inputs = [field_by_name[s] for s in request.input_symbols if s in field_by_name] or list(inputs)
+            slot_outputs = [field_by_name[s] for s in request.output_symbols if s in field_by_name] or list(outputs)
+            slot_port_id = f"port_{request.slot_id}"
+            slot_port = InterfacePortNodeModel(
+                node_id=slot_port_id,
+                port_name=port.port_name,
+                inputs=slot_inputs,
+                outputs=slot_outputs,
+                z3_preconditions=list(port.z3_preconditions),
+                z3_postconditions=list(port.z3_postconditions),
+                his_digest=port.his_digest,
+            )
+            nodes.append(slot_port)
+            edge("kernel_core", slot_port_id, "abi_link")
+            bound_port_id = slot_port_id
+            bound_his = slot_port.his_digest
+        else:
+            bound_port_id = port.node_id
+            bound_his = port.his_digest
         selections = "" if not request.input_symbols and not request.output_symbols else "\nSymbol selections: " + canonical_json(
             {"inputs": request.input_symbols, "outputs": request.output_symbols})
         extension = ".md" if request.slot_kind == "narrative_documentation" else ".py"
         nodes.append(LLMExtensionSlotNodeModel(node_id=request.slot_id, slot_kind=request.slot_kind,
             target_relpath=f"{prefix}/extensions/{request.slot_id}{extension}", intent_summary=request.intent_summary + selections,
-            frozen_port_id=port.node_id, frozen_his_digest=port.his_digest, fallback_emitter_id=request.fallback_emitter_id))
+            frozen_port_id=bound_port_id, frozen_his_digest=bound_his, fallback_emitter_id=request.fallback_emitter_id))
         edge("mod_sdk", request.slot_id)
         if request.slot_kind == "bespoke_data_adapter":
             edge(request.slot_id, "mod_data")

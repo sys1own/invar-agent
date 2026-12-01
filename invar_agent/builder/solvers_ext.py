@@ -13,7 +13,31 @@ from invar_agent.builder.ingestion.schemas import (
     EquationProposal,
     RootCertificate,
 )
-from invar_agent.ir.expr_ast import expr_free_symbols, parse_expr
+from invar_agent.ir.expr_ast import expr_free_symbols, parse_expr, render_expr
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_ident(name: str, label: str = "identifier") -> str:
+    if not _IDENT_RE.fullmatch(name or ""):
+        raise ValueError(f"INVALID_IDENTIFIER: invalid {label} {name!r}")
+    return name
+
+
+def _render_validated_expr(expr_text: str, dialect: str, allowed_syms: set[str]) -> str:
+    """Parse `expr_text` through the unified `invar.expr.v1` AST and render for `dialect` (NL-F12).
+
+    Prevents code injection into generated Python, C++20, and Rust emitters.
+    """
+    ast_node = parse_expr(expr_text, "formal")
+    free = expr_free_symbols(ast_node) - {"pi", "e"}
+    unknown = sorted(free - allowed_syms)
+    if unknown:
+        raise ValueError(f"UNDECLARED_SYMBOL_IN_EMITTER: {unknown} not in {sorted(allowed_syms)}")
+    rendered = render_expr(ast_node, dialect)  # type: ignore[arg-type]
+    if dialect == "rust":
+        rendered = re.sub(r"(?<![A-Za-z0-9_])(\d+\.\d+(?:[eE][+-]?\d+)?)(?!_f64\b)", r"\1_f64", rendered)
+    return rendered
 
 _NUM_RE = re.compile(r"(?<![A-Za-z_])(\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)")
 _STRUCTURAL_NUMS = {"0", "1", "2", "0.0", "1.0", "2.0"}
@@ -143,14 +167,20 @@ def solve_safeguarded_newton(
 
 
 def emit_root_find_python(fn_name: str, residual_expr: str, deriv_expr: str, sym: str, params: Sequence[str]) -> str:
-    p_sig = ", ".join([*params, "lo: float", "hi: float", "max_iter: int = 100"])
+    fn_name = _validate_ident(fn_name, "fn_name")
+    sym = _validate_ident(sym, "sym")
+    valid_params = [_validate_ident(p, "param") for p in params]
+    allowed = {sym, *valid_params}
+    res_py = _render_validated_expr(residual_expr, "exec_py", allowed)
+    der_py = _render_validated_expr(deriv_expr, "exec_py", allowed)
+    p_sig = ", ".join([*(f"{p}: float" for p in valid_params), "lo: float", "hi: float", "max_iter: int = 100"])
     return (
         "import math\n\n"
         f"def {fn_name}({p_sig}) -> float:\n"
         f"    def _f({sym}: float) -> float:\n"
-        f"        return {residual_expr}\n"
+        f"        return {res_py}\n"
         f"    def _df({sym}: float) -> float:\n"
-        f"        return {deriv_expr}\n"
+        f"        return {der_py}\n"
         "    a, b = float(lo), float(hi)\n"
         "    fa, fb = _f(a), _f(b)\n"
         "    if fa * fb > 0.0:\n"
@@ -172,12 +202,18 @@ def emit_root_find_python(fn_name: str, residual_expr: str, deriv_expr: str, sym
 
 
 def emit_root_find_cpp(fn_name: str, residual_expr: str, deriv_expr: str, sym: str, params: Sequence[str]) -> str:
-    p_sig = ", ".join([*(f"double {p}" for p in params), "double lo", "double hi", "int max_iter = 100"])
+    fn_name = _validate_ident(fn_name, "fn_name")
+    sym = _validate_ident(sym, "sym")
+    valid_params = [_validate_ident(p, "param") for p in params]
+    allowed = {sym, *valid_params}
+    res_cpp = _render_validated_expr(residual_expr, "cpp", allowed)
+    der_cpp = _render_validated_expr(deriv_expr, "cpp", allowed)
+    p_sig = ", ".join([*(f"double {p}" for p in valid_params), "double lo", "double hi", "int max_iter = 100"])
     return (
-        "#include <cmath>\n#include <limits>\n\n"
+        "#include <cmath>\n#include <limits>\n#include <numbers>\n\n"
         f"double {fn_name}({p_sig}) {{\n"
-        f"    auto f = [&](double {sym}) -> double {{ return {residual_expr}; }};\n"
-        f"    auto df = [&](double {sym}) -> double {{ return {deriv_expr}; }};\n"
+        f"    auto f = [&](double {sym}) -> double {{ return {res_cpp}; }};\n"
+        f"    auto df = [&](double {sym}) -> double {{ return {der_cpp}; }};\n"
         "    double a = lo, b = hi, fa = f(a), fb = f(b);\n"
         "    if (fa * fb > 0.0) return std::numeric_limits<double>::quiet_NaN();\n"
         "    double u = 0.5 * (a + b);\n"
@@ -196,11 +232,17 @@ def emit_root_find_cpp(fn_name: str, residual_expr: str, deriv_expr: str, sym: s
 
 
 def emit_root_find_rust(fn_name: str, residual_expr: str, deriv_expr: str, sym: str, params: Sequence[str]) -> str:
-    p_sig = ", ".join([*(f"{p}: f64" for p in params), "lo: f64", "hi: f64", "max_iter: usize"])
+    fn_name = _validate_ident(fn_name, "fn_name")
+    sym = _validate_ident(sym, "sym")
+    valid_params = [_validate_ident(p, "param") for p in params]
+    allowed = {sym, *valid_params}
+    res_rs = _render_validated_expr(residual_expr, "rust", allowed)
+    der_rs = _render_validated_expr(deriv_expr, "rust", allowed)
+    p_sig = ", ".join([*(f"{p}: f64" for p in valid_params), "lo: f64", "hi: f64", "max_iter: usize"])
     return (
         f"pub fn {fn_name}({p_sig}) -> f64 {{\n"
-        f"    let f = |{sym}: f64| -> f64 {{ {residual_expr} }};\n"
-        f"    let df = |{sym}: f64| -> f64 {{ {deriv_expr} }};\n"
+        f"    let f = |{sym}: f64| -> f64 {{ {res_rs} }};\n"
+        f"    let df = |{sym}: f64| -> f64 {{ {der_rs} }};\n"
         "    let (mut a, mut b) = (lo, hi);\n"
         "    let (mut fa, fb) = (f(a), f(b));\n"
         "    if fa * fb > 0.0 { return f64::NAN; }\n"

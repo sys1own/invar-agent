@@ -235,14 +235,26 @@ def seal_ir(ir: CanonicalResearchIR) -> CanonicalResearchIR:
 
 
 def reverify_ir(ir: CanonicalResearchIR) -> CanonicalResearchIR:
+    # NL-lowered DIFFERENCE_LAW and IMPLICIT_CLOSURE equations were already compiled & unit-checked
+    # via the validated `invar.expr.v1` AST in `nl/builder_payload.py` (which uses lags like `y[n-1]`
+    # or implicit residuals outside the legacy LaTeX equation lowerer). Preserve them intact and
+    # only re-lower legacy LaTeX equations through `lower_and_verify_equations`.
+    nl_bypass_ids: set[str] = {
+        e.equation_id
+        for e in ir.equations
+        if e.provenance.file == "inline_spec.md"
+        and e.sympy_expr
+        and e.verification_status != VerificationStatus.USER_OVERRIDDEN
+    }
+    legacy_eqs = [e for e in ir.equations if e.equation_id not in nl_bypass_ids]
     equations, constants, flags = lower_and_verify_equations(
-        [RawEquation(text=e.canonical_latex, provenance=e.provenance) for e in ir.equations],
+        [RawEquation(text=e.canonical_latex, provenance=e.provenance) for e in legacy_eqs],
         [RawConstant(symbol=c.symbol, value=str(c.si_value), unit=c.dimension.canonical_unit,
                      provenance=c.provenance) for c in ir.constants],
         {"state_symbols": [s.symbol for s in ir.state_variables],
          "boundary_conditions": {s.symbol: s.bounds.model_dump() for s in ir.state_variables if s.bounds is not None},
          "symbol_dimensions": {s.symbol: s.dimension.model_dump() for s in [*ir.constants, *ir.state_variables]}})
-    if len(equations) != len(ir.equations) or len(constants) != len(ir.constants):
+    if len(equations) != len(legacy_eqs) or len(constants) != len(ir.constants):
         raise FormalGateError("IR_OVERRIDE_INVALID", "Review changed an equation into a parameter; use a constant patch")
     for old, checked in zip(ir.constants, constants):
         checked.constant_id = old.constant_id
@@ -253,19 +265,31 @@ def reverify_ir(ir: CanonicalResearchIR) -> CanonicalResearchIR:
         checked.disambiguated_by_llm = old.disambiguated_by_llm
         checked.verification_status = old.verification_status
         checked.dimension = old.dimension.model_copy(deep=True)
-    for old, checked in zip(ir.equations, equations):
+    checked_by_id: dict[str, object] = {}
+    for old, checked in zip(legacy_eqs, equations):
         checked.equation_id = old.equation_id
         checked.raw_latex = old.raw_latex
         checked.role = old.role
         checked.supporting_provenance = old.supporting_provenance
         checked.disambiguated_by_llm = old.disambiguated_by_llm
-    ir.equations, ir.constants = equations, constants
-    unresolved = {(flag.trigger, flag.target_symbol_or_eq) for flag in flags}
+        checked_by_id[old.equation_id] = checked
+    ir.equations = [
+        checked_by_id[e.equation_id] if e.equation_id in checked_by_id else e
+        for e in ir.equations
+    ]
+    ir.constants = constants
+    unresolved = {(flag.trigger, flag.target_symbol_or_eq, flag.source_span.location) for flag in flags}
+    unresolved_sym = {(flag.trigger, flag.target_symbol_or_eq) for flag in flags}
     for flag in ir.disambiguation_flags:
         if flag.trigger.value in {"UNRESOLVED_SYMBOL", "IMPLICIT_BOUNDARY_CONDITION"}:
-            flag.resolved = (flag.trigger, flag.target_symbol_or_eq) not in unresolved
+            flag.resolved = (flag.trigger, flag.target_symbol_or_eq) not in unresolved_sym
     for flag in flags:
-        if not any(f.trigger == flag.trigger and f.target_symbol_or_eq == flag.target_symbol_or_eq for f in ir.disambiguation_flags):
+        if not any(
+            f.trigger == flag.trigger
+            and f.target_symbol_or_eq == flag.target_symbol_or_eq
+            and f.source_span.location == flag.source_span.location
+            for f in ir.disambiguation_flags
+        ):
             flag.flag_id = f"flag:{len(ir.disambiguation_flags)}"
             ir.disambiguation_flags.append(flag)
     check_z3(ir)
@@ -304,11 +328,47 @@ def apply_ir_override(ir: CanonicalResearchIR, override: IRReviewOverride) -> Ca
         if patch.is_tunable_parameter is not None:
             target.is_tunable_parameter = patch.is_tunable_parameter
         target.verification_status = VerificationStatus.USER_OVERRIDDEN
-    resolved_derived_symbols: set[str] = set()
+    resolved_derived_keys: set[tuple[str, str | None]] = set()
+    for decision in override.proposal_decisions:
+        flag = next((f for f in candidate.disambiguation_flags if f.flag_id == decision.flag_id), None)
+        if flag is None:
+            raise FormalGateError("IR_OVERRIDE_INVALID", f"Unknown proposal flag_id {decision.flag_id!r}")
+        target_eq = next((e for e in candidate.equations if e.equation_id == flag.target_symbol_or_eq), None)
+        if decision.accept:
+            if decision.canonical_latex is not None and target_eq is not None:
+                from ..solvers_ext import validate_equation_proposal
+                from .schemas import EquationProposal
+
+                decl_syms = {
+                    **{s.symbol: s.dimension.canonical_unit for s in candidate.state_variables},
+                    **{c.symbol: c.dimension.canonical_unit for c in candidate.constants},
+                }
+                src_text = flag.context_excerpt or decision.canonical_latex
+                ok_prop, err_prop = validate_equation_proposal(
+                    EquationProposal(latex=decision.canonical_latex, quote_span=src_text),
+                    [src_text],
+                    declared_symbols=decl_syms,
+                )
+                if not ok_prop:
+                    raise FormalGateError(
+                        "IR_OVERRIDE_INVALID",
+                        f"Edited equation proposal failed validation: {err_prop or 'invalid'}",
+                    )
+                target_eq.canonical_latex = decision.canonical_latex
+                target_eq.verification_status = VerificationStatus.USER_OVERRIDDEN
+            elif target_eq is not None:
+                target_eq.verification_status = VerificationStatus.VERIFIED
+            flag.resolved = True
+            flag.resolution_note = "Researcher accepted model-proposed equation"
+        else:
+            if target_eq is not None:
+                candidate.equations.remove(target_eq)
+            flag.resolved = True
+            flag.resolution_note = "Researcher rejected model-proposed equation"
     for resolution in override.symbol_resolutions:
         sym = resolution.symbol.strip()
         if resolution.role == "DERIVED_BY_EQUATION":
-            resolved_derived_symbols.add(sym)
+            resolved_derived_keys.add((sym, resolution.equation_id))
             target_eq = None
             if resolution.equation_id:
                 target_eq = next((e for e in candidate.equations if e.equation_id == resolution.equation_id), None)
@@ -323,8 +383,9 @@ def apply_ir_override(ir: CanonicalResearchIR, override: IRReviewOverride) -> Ca
                 target_eq.lhs_symbol = sym
             for flag in candidate.disambiguation_flags:
                 if flag.trigger.value == "UNRESOLVED_SYMBOL" and flag.target_symbol_or_eq == sym:
-                    flag.resolved = True
-                    flag.resolution_note = f"Researcher confirmed {sym} is derived by equation"
+                    if resolution.equation_id is None or flag.source_span.location == resolution.equation_id:
+                        flag.resolved = True
+                        flag.resolution_note = f"Researcher confirmed {sym} is derived by equation"
         elif resolution.role == "FREE_PARAMETER":
             existing_const = next((c for c in candidate.constants if c.symbol == sym), None)
             if existing_const is not None:
@@ -387,11 +448,20 @@ def apply_ir_override(ir: CanonicalResearchIR, override: IRReviewOverride) -> Ca
             setattr(candidate, name, value)
     candidate.user_approved = override.approve
     reverify_ir(candidate)
-    if resolved_derived_symbols:
+    if resolved_derived_keys:
         for flag in candidate.disambiguation_flags:
-            if flag.trigger.value == "UNRESOLVED_SYMBOL" and flag.target_symbol_or_eq in resolved_derived_symbols:
-                flag.resolved = True
-                flag.resolution_note = f"Researcher confirmed {flag.target_symbol_or_eq} is derived by equation"
+            if flag.trigger.value == "UNRESOLVED_SYMBOL":
+                for r_sym, r_eq_id in resolved_derived_keys:
+                    if flag.target_symbol_or_eq == r_sym and (r_eq_id is None or flag.source_span.location == r_eq_id):
+                        flag.resolved = True
+                        flag.resolution_note = f"Researcher confirmed {flag.target_symbol_or_eq} is derived by equation"
+    if override.approve and not candidate.equations and (
+        candidate.source_mode in ("prose", "hybrid")
+        or bool(override.proposal_decisions)
+        or bool(ir.equations)
+        or not candidate.constants
+    ):
+        raise FormalGateError("NO_EQUATIONS_FOUND", "Cannot approve an IR with zero equations")
     if override.approve and (any(not flag.resolved for flag in candidate.disambiguation_flags)
                             or any(not e.hin_homogeneous or e.z3_satisfiable is not True for e in candidate.equations)):
         raise FormalGateError("IR_UNVERIFIED_FLAGGED", "Unresolved flags require review")
@@ -413,16 +483,87 @@ def apply_ir_override(ir: CanonicalResearchIR, override: IRReviewOverride) -> Ca
 
 
 class CanonicalResearchIngestionPipeline:
-    def __init__(self, workspace_root: Path, *, llm_client=None):
+    def __init__(self, workspace_root: Path, *, llm_client=None, nl_caller=None):
         self.workspace_root = Path(workspace_root)
         self.llm_client = llm_client
+        self.nl_caller = nl_caller
+
+    def _run_nl_prose(self, spec_text: str, *, title: str, has_other_sources: bool) -> CanonicalResearchIR:
+        import asyncio
+        import concurrent.futures
+        from invar_agent.nl.frontend import run_frontend
+        from .nl_adapter import builder_payload_to_canonical_ir
+
+        if self.nl_caller is None:
+            raise IngestionError(
+                "NL_PROVIDER_UNCONFIGURED",
+                "Natural-language prose ingestion requires an LLM provider (nl_caller).",
+            )
+
+        async def _go():
+            return await run_frontend(spec_text, mode="builder", llm_caller=self.nl_caller)
+
+        try:
+            asyncio.get_running_loop()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                fe = pool.submit(lambda: asyncio.run(_go())).result()
+        except RuntimeError:
+            fe = asyncio.run(_go())
+
+        if fe.early_verdict is not None:
+            raise IngestionError(
+                fe.early_verdict,
+                fe.refusal_reason or f"NL frontend returned {fe.early_verdict}",
+                details={"clarification_questions": list(fe.clarification_questions)},
+            )
+        if not fe.ok or fe.compile_result is None or fe.compile_result.builder_payload is None:
+            raise IngestionError(
+                fe.reason_code.value,
+                f"{fe.reason_code.value}: NL compiler could not lower prose specification",
+                details={"diagnostics": [d.model_dump(mode="json") for d in fe.diagnostics]},
+            )
+        return builder_payload_to_canonical_ir(
+            fe.compile_result.builder_payload,
+            title=title,
+            source_mode="hybrid" if has_other_sources else "prose",
+        )
 
     def ingest(self, request: IngestionRequest) -> CanonicalResearchIR:
-        if not request.upload_paths and not request.vault_run_ids:
-            raise IngestionError("INGESTION_EMPTY", "Provide uploads or vault IDs")
-        ir = CanonicalResearchIR(ir_id=uuid4().hex,
-            source_mode="hybrid" if request.upload_paths and request.vault_run_ids else "vault" if request.vault_run_ids else "upload",
-            title=request.title)
+        has_spec = bool(request.spec_text and request.spec_text.strip())
+        if not request.upload_paths and not request.vault_run_ids and not has_spec:
+            raise IngestionError("INGESTION_EMPTY", "Provide uploads, vault IDs, or a prose specification")
+        if has_spec and not request.upload_paths and not request.vault_run_ids:
+            nl_ir = self._run_nl_prose(request.spec_text or "", title=request.title, has_other_sources=False)
+            if not nl_ir.equations:
+                raise IngestionError("NO_EQUATIONS_FOUND", "No equations were extracted from prose specification")
+            return seal_ir(nl_ir)
+        ir = CanonicalResearchIR(
+            ir_id=uuid4().hex,
+            source_mode=(
+                "hybrid"
+                if (bool(request.upload_paths) + bool(request.vault_run_ids) + int(has_spec)) > 1
+                else "vault"
+                if request.vault_run_ids
+                else "upload"
+            ),
+            title=request.title,
+        )
+        if has_spec:
+            nl_ir = self._run_nl_prose(request.spec_text or "", title=request.title, has_other_sources=True)
+            ir.equations.extend(nl_ir.equations)
+            ir.constants.extend(nl_ir.constants)
+            ir.state_variables.extend(nl_ir.state_variables)
+            ir.disambiguation_flags.extend(nl_ir.disambiguation_flags)
+            ir.runtime_predicates.extend(nl_ir.runtime_predicates)
+            ir.dataset_schemas.extend(nl_ir.dataset_schemas)
+            ir.root_brackets.extend(nl_ir.root_brackets)
+            ir.nl_architecture_hints.update(nl_ir.nl_architecture_hints)
+            if ir.time_horizon_si_s is None:
+                ir.time_horizon_si_s = nl_ir.time_horizon_si_s
+            if ir.default_dt_si_s is None:
+                ir.default_dt_si_s = nl_ir.default_dt_si_s
+            if ir.default_steps is None:
+                ir.default_steps = nl_ir.default_steps
         positive_bundles = 0
         for run_id in request.vault_run_ids:
             bundle = load_vault_bundle(self.workspace_root, run_id)
