@@ -43,7 +43,11 @@ For claims about all times, peaks, minima or time windows, name the trajectory q
 (minimum, maximum or final value of which state).
 
 ## 5. Assumptions Ledger
-Every value or mechanism the user did not supply, with its scientific basis.
+Every value or mechanism the user did not supply, with its scientific basis. When a standard
+physical constant or widely used physiological/engineering reference value is needed, supply a
+representative literature_standard or assumed_default value and record it here instead of asking
+for clarification; clarification is reserved for genuinely user-specific missing choices that
+change the mathematical object being requested.
 
 ## 6. Feasibility
 One of OPTIMAL_DIRECT, REFORMULATED_SURROGATE, REFUSED_IMPOSSIBLE, REFUSED_UNSUITABLE,

@@ -12,7 +12,10 @@ RULES
    lhs is d(X)/dt, y[n], a symbol name, or 0.
 4. Claims about all times, minima, maxima or final values: add a functionals entry (for example
    id A_min, op min, target A) and write predicate_expr against that id. Set time_scope.
-5. Piecewise: one algebraic_explicit equation per regime with the same lhs and its own
+5. A quantity defined by an equation is auxiliary or output_metric with empty value_expr; do
+   not also bind the same quantity as a constant numeric input. Constants with user-stated values
+   stay constants, while derived unit conversions/intermediate quantities stay equation-defined.
+   Piecewise: one algebraic_explicit equation per regime with the same lhs and its own
    regime_condition, for example "10 <= t and t < 30". This applies to input_signal, auxiliary,
    and output_metric quantities too; never leave a piecewise derived symbol equation-less.
    Unconditional equations use "". Eigenvalues, sensitivities and stability derivatives belong in

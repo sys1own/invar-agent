@@ -25,7 +25,11 @@ Each equation you introduced yourself is a proposal that a researcher must appro
 
 ## 3. Symbols, Units and Operating Domains
 ASCII name | role | unit | default value | valid domain | provenance (user_explicit,
-literature_standard, assumed_default, derived).
+literature_standard, assumed_default, derived). When a standard model needs a parameter value the
+user did not state, choose a representative default plus a wide physically meaningful operating
+domain, mark it assumed_default or literature_standard, and record it in the assumptions ledger so
+it becomes a reviewable proposal; never omit the governing model merely because a numeric default
+was not quoted.
 
 ## 4. Requirements and Verification Points
 Accuracy targets, edge cases, and reference points as BUILDER_SOFTWARE_REQUIREMENT or
