@@ -12,20 +12,35 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = REPO_ROOT / "invar_agent"
 
 # Current completed sprint milestone; updated as each sprint closes.
-CURRENT_SPRINT = 0
+CURRENT_SPRINT = 1
 
 # Public symbols temporarily allowed to await wiring in a later sprint:
 # { "relative/module.py:SymbolName": target_sprint }
 # Must be empty after Sprint 3.
 PENDING: dict[str, int] = {
-    "ir/constants.py:NL_AUTOBIND_CONSTANTS": 1,
-    "ir/unit_algebra.py:UnitAlgebraError": 1,
-    "ir/unit_algebra.py:NodeUnit": 1,
-    "ir/unit_algebra.py:ScaleConversion": 1,
-    "ir/unit_algebra.py:UnitRewriteResult": 1,
-    "ir/unit_algebra.py:parse_unit_checked": 1,
-    "ir/unit_algebra.py:build_symbol_unit_map": 1,
-    "ir/unit_algebra.py:rewrite_expression_units": 1,
+    # Sprint 2: Research orchestrator & frontend
+    "nl/__init__.py:CompileResult": 2,
+    "nl/__init__.py:compile_blueprint": 2,
+    "nl/contracts.py:CompilerDiagnosticSlice": 2,
+    "nl/contracts.py:BlueprintPatch": 2,
+    "nl/contracts.py:PatchOp": 2,
+    "nl/contracts.py:to_portable_wire_schema": 2,
+    "nl/contracts.py:IntentAxis": 2,
+    "nl/contracts.py:IntentFamily": 2,
+    "nl/contracts.py:IntentPool": 2,
+    "nl/contracts.py:IntentAnalysis": 2,
+    "nl/contracts.py:BuilderIntentOverlay": 2,
+    "nl/contracts.py:disabled_overlay": 2,
+    "nl/engine.py:resolve_engine": 2,
+    "nl/repair.py:FingerprintBreaker": 2,
+    "nl/repair.py:PatchApplyResult": 2,
+    "nl/repair.py:apply_blueprint_patch": 2,
+    "nl/repair.py:build_diagnostic_slice": 2,
+    "nl/repair.py:compute_diagnostic_fingerprint": 2,
+    # Sprint 3: Builder adapter
+    "nl/builder_payload.py:BuilderSymbolPayload": 3,
+    "nl/builder_payload.py:BuilderEquationPayload": 3,
+    "nl/builder_payload.py:BuilderRootBracket": 3,
 }
 
 # Modules created by this plan whose public symbols must be wired in production.
@@ -34,6 +49,16 @@ TRACKED_MODULES: tuple[str, ...] = (
     "ir/constants.py",
     "ir/provenance.py",
     "ir/unit_algebra.py",
+    "nl/__init__.py",
+    "nl/contracts.py",
+    "nl/engine.py",
+    "nl/expressions.py",
+    "nl/normalize.py",
+    "nl/structure.py",
+    "nl/fidelity.py",
+    "nl/lower_sciir.py",
+    "nl/builder_payload.py",
+    "nl/repair.py",
 )
 
 
@@ -47,11 +72,10 @@ def _public_symbols(py_path: Path) -> list[str]:
     return names
 
 
-def _all_production_identifiers(exclude_path: Path) -> set[str]:
-    ids: set[str] = set()
+def _index_production_identifiers() -> dict[Path, set[str]]:
+    per_file: dict[Path, set[str]] = {}
     for path in PKG_ROOT.rglob("*.py"):
-        if path.resolve() == exclude_path.resolve():
-            continue
+        ids: set[str] = set()
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         except SyntaxError:
@@ -64,7 +88,8 @@ def _all_production_identifiers(exclude_path: Path) -> set[str]:
             elif isinstance(node, ast.ImportFrom):
                 for alias in node.names:
                     ids.add(alias.name)
-    return ids
+        per_file[path.resolve()] = ids
+    return per_file
 
 
 def test_pending_entries_not_overdue() -> None:
@@ -73,12 +98,16 @@ def test_pending_entries_not_overdue() -> None:
 
 
 def test_all_tracked_public_symbols_have_production_callers() -> None:
+    index = _index_production_identifiers()
     unwired: list[str] = []
     for rel in TRACKED_MODULES:
-        path = PKG_ROOT / rel
+        path = (PKG_ROOT / rel).resolve()
         if not path.exists():
             continue
-        prod_ids = _all_production_identifiers(path)
+        prod_ids: set[str] = set()
+        for p, ids in index.items():
+            if p != path:
+                prod_ids.update(ids)
         for sym in _public_symbols(path):
             key = f"{rel}:{sym}"
             if key in PENDING:
@@ -86,3 +115,15 @@ def test_all_tracked_public_symbols_have_production_callers() -> None:
             if sym not in prod_ids:
                 unwired.append(key)
     assert not unwired, f"Public symbols with no production caller in invar_agent/: {unwired}"
+
+
+def test_nl_has_no_eval_or_raw_sympify() -> None:
+    nl_dir = PKG_ROOT / "nl"
+    for path in sorted(nl_dir.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    assert node.func.id != "eval", f"{path.name} must not call eval()"
+                elif isinstance(node.func, ast.Attribute):
+                    assert node.func.attr != "sympify", f"{path.name} must not call sympify()"

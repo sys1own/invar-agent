@@ -1,0 +1,382 @@
+"""Line 2: Prompt-to-model fidelity checks and cryptographic Claim Lock (Sections 7.2–7.3)."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
+import json
+import re
+import unicodedata
+
+from invar_agent.ir.ihcg_bridge import domain_commit_raw, jcs_canonicalize
+from invar_agent.ir.provenance import (
+    _CLAIM,
+    _NUMBER,
+    bind_obligation_provenance,
+    scan_quantitative_clauses,
+)
+from invar_agent.nl.contracts import DiagnosticItem, IntentBlueprint, IntentClaim
+
+DOMAIN_CLAIM_LOCK = 0x07
+
+_EXPLICIT_PROMPT_RE = re.compile(
+    r"(?:<=|>=|<|>|==|≤|≥|=|"
+    r"\b\d+(?:\.\d+)?(?:[eE][+\-]?\d+)?\s*(?:mM|mol|mV|V|kJ|J|Hz|kHz|MHz|Pa|kPa|MPa|degC|°C|K|s|ms|min|hr|h|m|cm|mm|kg|g|W|A|C|L|uF)\b|"
+    r"\bfor\s+\d|\bover\s+[A-Za-z]\s+in\s*\[)",
+    re.IGNORECASE,
+)
+
+# Attached numbers in prompt: number next to comparator, '=', unit, interval bracket, or time word
+_ATTACHED_NUM_RE = re.compile(
+    r"(?:(?:<=|>=|<|>|==|≤|≥|=|\[|\bfor\b|\bover\b|\bto\b|\bat\b|\bof\b)\s*([+\-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?))"
+    r"|(?:([+\-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?)\s*(?:mM/s|mM|mol|mV|V|kJ/mol|kJ|J/mol|J|Hz|kHz|Pa|degC|°C|K|s\b|ms\b|min\b|steps\b|bits\b|m\^-2|m/s|kg/m\^3))"
+)
+
+# Interval phrases like `10 <= t < 30`, `for t < 10`, `for t >= 30`
+_CHAINED_INTERVAL_RE = re.compile(
+    r"([+\-]?(?:\d+(?:\.\d+)?))\s*(<=|<)\s*([A-Za-z][A-Za-z0-9_]*)\s*(<=|<)\s*([+\-]?(?:\d+(?:\.\d+)?))"
+)
+_ONE_SIDED_INTERVAL_RE = re.compile(
+    r"\bfor\s+([A-Za-z][A-Za-z0-9_]*)\s*(<=|<|>=|>)\s*([+\-]?(?:\d+(?:\.\d+)?))"
+)
+
+_IDENT_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*)\b")
+_CMP_IN_PRED_RE = re.compile(r"(<=|>=|==|!=|<|>)")
+
+_GE_PHRASES = re.compile(r">=|≥|\b(?:at\s+least|no\s+less\s+than|remains?\s+>=|stays?\s+>=)\b", re.I)
+_LE_PHRASES = re.compile(r"<=|≤|\b(?:at\s+most|no\s+more\s+than|never\s+exceeds?|does\s+not\s+exceed)\b", re.I)
+_GT_PHRASES = re.compile(r"(?<![<>!=])>(?!=)|\b(?:strictly\s+greater\s+than|exceeds?|above|more\s+than)\b", re.I)
+_LT_PHRASES = re.compile(r"(?<![<>!=])<(?!=)|\b(?:strictly\s+less\s+than|below|under|less\s+than)\b", re.I)
+
+
+@dataclass(frozen=True)
+class FidelityResult:
+    ok: bool
+    blueprint: IntentBlueprint
+    diagnostics: tuple[DiagnosticItem, ...]
+    advisories: tuple[str, ...]
+    claim_lock: str
+
+
+def _to_fraction(s: str) -> Fraction | None:
+    try:
+        d = Decimal(s.strip().replace("−", "-"))
+        return Fraction(d)
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _collect_blueprint_numbers(bp: IntentBlueprint) -> set[Fraction]:
+    nums: set[Fraction] = set()
+
+    def _scan(text: str) -> None:
+        for m in _NUMBER.finditer(text or ""):
+            f = _to_fraction(m.group(0))
+            if f is not None:
+                nums.add(f)
+                nums.add(abs(f))
+
+    _scan(bp.horizon_low)
+    _scan(bp.horizon_high)
+    for s in bp.symbols:
+        _scan(s.value_expr)
+        _scan(s.domain_low)
+        _scan(s.domain_high)
+        for dv in s.discrete_values:
+            _scan(dv)
+    for eq in bp.equations:
+        _scan(eq.rhs)
+        _scan(eq.regime_condition)
+    for fam in bp.families:
+        _scan(fam.rhs_expr)
+        for ax in fam.axes:
+            nums.add(Fraction(ax.grid_points))
+            _scan(ax.bc_low_value)
+            _scan(ax.bc_high_value)
+    for p in bp.conservation_pools:
+        _scan(p.total_expr)
+        for c in p.coefficients:
+            _scan(c)
+    for fn in bp.functionals:
+        _scan(fn.window_low)
+        _scan(fn.window_high)
+    for it in bp.intent_items:
+        _scan(it.predicate_expr)
+    return nums
+
+
+def _check_comparator_polarity(item: IntentClaim) -> bool:
+    """Check that the comparator in predicate_expr does not contradict source_quote."""
+    m = _CMP_IN_PRED_RE.search(item.predicate_expr)
+    if not m:
+        return True
+    op = m.group(1)
+    q = item.source_quote or ""
+    # Explicit symbol in quote takes precedence
+    if ">=" in q or "≥" in q:
+        return op in (">=", ">")
+    if "<=" in q or "≤" in q:
+        return op in ("<=", "<")
+    if _GE_PHRASES.search(q):
+        return op in (">=", ">")
+    if _LE_PHRASES.search(q):
+        return op in ("<=", "<")
+    if _GT_PHRASES.search(q) and not _LT_PHRASES.search(q):
+        return op in (">", ">=")
+    if _LT_PHRASES.search(q) and not _GT_PHRASES.search(q):
+        return op in ("<", "<=")
+    return True
+
+
+def _covered_spans(prompt: str, bp: IntentBlueprint) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    # Spans of non-hypothesis item quotes
+    for it in bp.intent_items:
+        if it.role in (
+            "SIMULATION_CONFIG",
+            "OPERATING_DOMAIN",
+            "DEFINITIONAL_IDENTITY",
+            "BUILDER_SOFTWARE_REQUIREMENT",
+        ) and it.source_quote:
+            q = unicodedata.normalize("NFC", it.source_quote)
+            idx = prompt.find(q)
+            if idx >= 0:
+                spans.append((idx, idx + len(q)))
+    # Spans of explicit regime interval phrases and time-horizon phrases in prompt
+    for pat in (_CHAINED_INTERVAL_RE, _ONE_SIDED_INTERVAL_RE):
+        for m in pat.finditer(prompt):
+            spans.append((m.start(), m.end()))
+    for m in re.finditer(r"\bover\s+[A-Za-z]\s+in\s*\[[^\]]+\]", prompt):
+        spans.append((m.start(), m.end()))
+    # Spans of definitional equation assignments like `u(t) = 0.5 mM/s`, `T_C = 37`, `A(0) = 8.0`
+    for m in re.finditer(r"[A-Za-z][A-Za-z0-9_]*(?:\([^)]*\))?\s*=\s*[^,.;\n]+", prompt):
+        spans.append((m.start(), m.end()))
+    return spans
+
+
+def _span_overlaps_any(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
+    return any(not (end <= s or start >= e) for s, e in spans)
+
+
+def compute_claim_lock(blueprint: IntentBlueprint) -> str:
+    """Compute domain-separated BLAKE3 claim lock `0x07 || JCS([...])` (Section 7.3)."""
+    sym_units = {s.name: s.unit for s in blueprint.symbols}
+    func_targets = {f.id: f.target for f in blueprint.functionals}
+    records = []
+    for it in sorted(
+        (c for c in blueprint.intent_items if c.role == "HYPOTHESIS_CLAIM"),
+        key=lambda c: c.id,
+    ):
+        referenced_units = {}
+        for name in sorted(set(_IDENT_RE.findall(it.predicate_expr))):
+            if name in sym_units:
+                referenced_units[name] = sym_units[name]
+            elif name in func_targets and func_targets[name] in sym_units:
+                referenced_units[name] = sym_units[func_targets[name]]
+        records.append({
+            "id": it.id,
+            "predicate_expr": it.predicate_expr,
+            "quantifier": it.quantifier,
+            "time_scope": it.time_scope,
+            "unit": it.unit,
+            "source_quote": it.source_quote,
+            "symbol_units": referenced_units,
+        })
+    canon = jcs_canonicalize(json.dumps(records, ensure_ascii=False))
+    return domain_commit_raw(DOMAIN_CLAIM_LOCK, canon.encode("utf-8"))
+
+
+def check_fidelity(
+    blueprint: IntentBlueprint,
+    *,
+    user_prompt: str,
+    mode: str = "research",
+) -> FidelityResult:
+    """Run Line 2 prompt-to-model fidelity checks (1–5) and compute Claim Lock."""
+    prompt = unicodedata.normalize("NFC", user_prompt or "")
+    diags: list[DiagnosticItem] = []
+    advisories: list[str] = []
+
+    is_explicit = bool(_EXPLICIT_PROMPT_RE.search(prompt))
+    excluded_spans = _covered_spans(prompt, blueprint)
+    raw_clauses = scan_quantitative_clauses(prompt)
+
+    # Identify testable clauses not owned by config, domain, identity, or regime guards
+    testable_clauses = [
+        cl for cl in raw_clauses
+        if not _span_overlaps_any(cl.start, cl.end, excluded_spans)
+        and _CLAIM.search(cl.quote) is not None
+    ]
+
+    updated_items: list[IntentClaim] = []
+    bound_hypothesis_spans: list[tuple[int, int]] = []
+
+    # Check 1 & Check 4 on every intent item
+    for item in blueprint.intent_items:
+        quote = unicodedata.normalize("NFC", item.source_quote or "")
+        quote_in_prompt = bool(quote) and (quote in prompt)
+
+        if item.role == "HYPOTHESIS_CLAIM":
+            if not quote_in_prompt:
+                diags.append(
+                    DiagnosticItem(
+                        error_code="E_PREDICATE_DRIFT",
+                        offending_collection="intent_items",
+                        offending_id=item.id,
+                        math_explanation=f"Hypothesis claim {item.id!r} source_quote is not a verbatim substring of the user prompt.",
+                        valid_options=[],
+                    )
+                )
+                updated_items.append(item)
+                continue
+
+            bound = bind_obligation_provenance(
+                prompt,
+                {
+                    "id": item.id,
+                    "expression": item.predicate_expr,
+                    "provenance": {
+                        "origin": "USER_PROMPT",
+                        "quote": quote,
+                        "thresholds": [],
+                    },
+                },
+                question_kind=blueprint.question_kind,
+            )
+            if bound["obligation_class"] != "HYPOTHESIS_TARGET":
+                # Section 7.2.1: if an uncovered testable clause exists, emit E_UNGROUNDED_CLAIM;
+                # otherwise demote to REQUESTED_QUANTITY with advisory.
+                if testable_clauses:
+                    diags.append(
+                        DiagnosticItem(
+                            error_code="E_UNGROUNDED_CLAIM",
+                            offending_collection="intent_items",
+                            offending_id=item.id,
+                            math_explanation=f"Hypothesis claim {item.id!r} cannot be bound to its quote (missing claim wording or threshold number in quote).",
+                            valid_options=[],
+                        )
+                    )
+                    updated_items.append(item)
+                else:
+                    advisories.append(
+                        f"Claim {item.id!r} demoted to REQUESTED_QUANTITY: interpreted question, not a user claim."
+                    )
+                    updated_items.append(item.model_copy(update={"role": "REQUESTED_QUANTITY"}))
+                continue
+
+            # Check 4: Comparator & sign polarity
+            if not _check_comparator_polarity(item):
+                diags.append(
+                    DiagnosticItem(
+                        error_code="E_PREDICATE_DRIFT",
+                        offending_collection="intent_items",
+                        offending_id=item.id,
+                        math_explanation=f"Predicate comparator in {item.predicate_expr!r} contradicts source quote {quote!r}.",
+                        valid_options=[],
+                    )
+                )
+            else:
+                sp = bound.get("prompt_span")
+                if sp:
+                    bound_hypothesis_spans.append((int(sp[0]), int(sp[1])))
+            updated_items.append(item)
+        else:
+            if quote and not quote_in_prompt:
+                diags.append(
+                    DiagnosticItem(
+                        error_code="E_PREDICATE_DRIFT",
+                        offending_collection="intent_items",
+                        offending_id=item.id,
+                        math_explanation=f"Item {item.id!r} source_quote is not a verbatim substring of the user prompt.",
+                        valid_options=[],
+                    )
+                )
+            updated_items.append(item)
+
+    # Check 2 (explicit prompts only): numeric literal preservation
+    if is_explicit and mode == "research":
+        bp_nums = _collect_blueprint_numbers(blueprint)
+        # Skip approximate order-of-magnitude prose like `~10^122` or `~ 6e-10`
+        approx_spans = [
+            (m.start(), m.end())
+            for m in re.finditer(r"~\s*[+\-]?(?:\d+(?:\.\d+)?(?:[eE][+\-]?\d+|\^\d+)?)", prompt)
+        ]
+        for m in _ATTACHED_NUM_RE.finditer(prompt):
+            if _span_overlaps_any(m.start(), m.end(), approx_spans):
+                continue
+            raw_num = m.group(1) or m.group(2)
+            if not raw_num:
+                continue
+            frac = _to_fraction(raw_num)
+            if frac is None or frac in bp_nums:
+                continue
+            # Also ignore standalone index `0` in `A(0)` or `2-pool`
+            if raw_num in ("0", "1", "2") and "(" in prompt[max(0, m.start() - 3):m.end() + 2]:
+                continue
+            diags.append(
+                DiagnosticItem(
+                    error_code="E_NUMERIC_LITERAL_LOST",
+                    offending_collection="root",
+                    offending_id=raw_num,
+                    math_explanation=f"Numeric literal {raw_num!r} from the user prompt does not appear in the blueprint.",
+                    valid_options=[],
+                )
+            )
+
+    # Check 3 (explicit prompts only): interval phrases match regime breakpoints
+    if is_explicit and blueprint.equations:
+        per_eq_guard_nums = [
+            {_to_fraction(m.group(0)) for m in _NUMBER.finditer(e.regime_condition)}
+            for e in blueprint.equations
+            if e.regime_condition
+        ]
+        all_guard_nums = set().union(*per_eq_guard_nums) if per_eq_guard_nums else set()
+        for m in _CHAINED_INTERVAL_RE.finditer(prompt):
+            lo_f = _to_fraction(m.group(1))
+            hi_f = _to_fraction(m.group(5))
+            if not any(lo_f in gn and hi_f in gn for gn in per_eq_guard_nums):
+                diags.append(
+                    DiagnosticItem(
+                        error_code="E_DROPPED_REGIME_BRANCH",
+                        offending_collection="equations",
+                        offending_id=blueprint.equations[0].id,
+                        math_explanation=f"Prompt regime interval {m.group(0)!r} is missing from equation regime_condition guards.",
+                        valid_options=[],
+                    )
+                )
+        for m in _ONE_SIDED_INTERVAL_RE.finditer(prompt):
+            val_f = _to_fraction(m.group(3))
+            if val_f not in all_guard_nums:
+                diags.append(
+                    DiagnosticItem(
+                        error_code="E_DROPPED_REGIME_BRANCH",
+                        offending_collection="equations",
+                        offending_id=blueprint.equations[0].id,
+                        math_explanation=f"Prompt regime branch {m.group(0)!r} is missing from equation regime_condition guards.",
+                        valid_options=[],
+                    )
+                )
+
+    # Check 5: Anti-gaming — uncovered testable clauses in Research mode
+    if mode == "research":
+        for cl in testable_clauses:
+            if not _span_overlaps_any(cl.start, cl.end, bound_hypothesis_spans):
+                diags.append(
+                    DiagnosticItem(
+                        error_code="E_GAMED_CLAIM_DEMOTION",
+                        offending_collection="intent_items",
+                        offending_id="root",
+                        math_explanation=f"Testable quantitative clause {cl.quote!r} in user prompt is not covered by any bound HYPOTHESIS_CLAIM.",
+                        valid_options=[],
+                    )
+                )
+
+    updated_bp = blueprint.model_copy(update={"intent_items": updated_items})
+    lock = compute_claim_lock(updated_bp)
+    return FidelityResult(
+        ok=(len(diags) == 0),
+        blueprint=updated_bp,
+        diagnostics=tuple(diags),
+        advisories=tuple(advisories),
+        claim_lock=lock,
+    )

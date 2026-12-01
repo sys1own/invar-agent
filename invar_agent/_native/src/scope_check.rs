@@ -952,7 +952,12 @@ pub fn check_scope_and_lower(req: &ScopeCheckRequest) -> ScopeCheckResponse {
                             exponents: concrete_dim,
                             unit_label: "1".into(),
                         });
-                    let_map.insert(name.clone(), (node.clone(), dim));
+                    let effective_dim = match (&draft.dimension, dim) {
+                        (Some(d), None) => Some(d.exponents),
+                        (Some(d), Some(inferred)) if dim_is_zero(&inferred) => Some(d.exponents),
+                        (_, other) => other,
+                    };
+                    let_map.insert(name.clone(), (node.clone(), effective_dim));
                     resolved_lets.push(ResolvedLet {
                         name,
                         dimension: si_dim,
