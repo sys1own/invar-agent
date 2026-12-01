@@ -160,6 +160,22 @@ def _fallback_variable_map(bp: ResearchBlueprint) -> Dict[str, int]:
 def render_meaningfulness_certificate(certificate, preserved=None) -> str:
     from .epistemic import TRUST_BOUNDARY, parse_run_certificate
     certificate = parse_run_certificate(certificate)
+    if getattr(certificate, "schema_version", "") == "computation_certificate.v1":
+        lines = [
+            "## Computation Certificate (Compute-Only)",
+            "",
+            f"**Verdict:** `{certificate.verdict.value}`",
+            f"**BLAKE3 receipt:** `{certificate.blake3_receipt}`",
+            "",
+        ]
+        if getattr(certificate, "quantities", ()):
+            lines += ["| Quantity | Value | Interval [lo, hi] | Epsilon | Unit | Method |", "|---|---:|---|---:|---|---|"]
+            for q in certificate.quantities:
+                lines.append(
+                    f"| `{q.name}` | {q.value:.6g} | [{q.lo:.6g}, {q.hi:.6g}] | {q.epsilon_total:.3g} | `{q.unit}` | `{q.method}` |"
+                )
+        lines += ["", "**Trust Boundary (TCB):** " + "; ".join(TRUST_BOUNDARY) + "."]
+        return "\n".join(lines)
     lines = ["## Epistemic Meaningfulness Certificate", "", f"**Epistemic verdict:** `{certificate.epistemic_verdict.value}`",
              f"**BLAKE3 receipt:** `{certificate.blake3_receipt}`", ""]
     if hasattr(certificate, "ihcg_anchor"):

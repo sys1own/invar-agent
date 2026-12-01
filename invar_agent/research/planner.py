@@ -2849,6 +2849,9 @@ async def generate_plan_with_feasibility(question: str,
                                          llm_formalizer: Optional[Callable[[str], Any]] = None,
                                          llm_fast: Optional[Callable[[str], Any]] = None,
                                          staged_llm_call: Optional[Callable[[List[Dict[str, str]], int, str], Any]] = None,
+                                         nl_caller: Optional[Any] = None,
+                                         shadow_workspace: Optional[Any] = None,
+                                         shadow_run_uid: Optional[str] = None,
                                          ) -> Dict[str, Any]:
     """Feasibility and blueprint synthesis, then bounded evidence-only formalization.
 
@@ -2889,6 +2892,22 @@ async def generate_plan_with_feasibility(question: str,
         raw_sources=len(literature or []),
         compacted_chars=len(compacted_lit),
     )
+
+    from ..nl.engine import resolve_engine
+    from .nl_plan import plan_with_nl_frontend
+
+    nl_engine = resolve_engine()
+    if nl_engine == "v2" and nl_caller is not None:
+        return await plan_with_nl_frontend(
+            question,
+            nl_caller=nl_caller,
+            literature=compacted_lit,
+            extra_context=extra_context,
+            progress_cb=progress_cb,
+            assume_feasible=assume_feasible,
+            parse_blueprint_fn=_parse_planned_blueprint,
+        )
+
     prompt = _fill(COMBINED_PLAN_PROMPT, tools=_blueprint_tools_context(fallback),
                    literature=compacted_lit,
                    question=question)
@@ -3049,80 +3068,31 @@ async def generate_plan_with_feasibility(question: str,
                 user_prompt=question,
                 question_kind=question_kind,
             )
-            ledger = extract_claim_ledger(question)
-            ihcg_ev = sciir_bp_dict.get("ihcg_evidence", {}).get("evidence", {})
-            fidelity_diags = [] if ihcg_ev.get("claimless") else await asyncio.to_thread(
-                verify_claim_fidelity,
-                ledger,
-                ihcg_ev.get("obligations") or [],
-                ihcg_ev.get("environmental_assumptions") or [],
-                ihcg_ev["claim_bounds"] if "claim_bounds" in ihcg_ev else sciir_bp_dict["ihcg_evidence"]["domain"],
-                equations=ihcg_ev.get("equations") or {},
-                locked_constants={
-                    symbol.name: ihcg_ev["control_values"][symbol.name]
-                    for symbol in sealed_for_bp.ir.symbols if symbol.role == SlotRole.CONSTANT
-                },
-            )
-            if any(getattr(d, "code", "") == "TAUTOLOGICAL_TARGET" for d in fidelity_diags):
-                raise FormalizationError([{
-                    "attempt": 1,
-                    "ok": False,
-                    "error_type": "TautologicalTargetError",
-                    "code": "TAUTOLOGICAL_TARGET",
-                    "error": "TAUTOLOGICAL_TARGET: TRIVIAL_DEDUCIBLE_WITHOUT_MODEL — claim is entailed without model dynamics",
-                    "diagnostics": [{"code": d.code, "message": d.message, "detail": d.detail} for d in fidelity_diags],
-                }])
-            if any(getattr(d, "code", "") == "CLAIM_UNCOVERED" for d in fidelity_diags):
-                raise FormalizationError([{
-                    "attempt": 1,
-                    "ok": False,
-                    "error_type": "ClaimUncoveredError",
-                    "code": "CLAIM_UNCOVERED",
-                    "error": "CLAIM_UNCOVERED: prompt claim thresholds are missing from HYPOTHESIS_TARGET obligations",
-                    "diagnostics": [{"code": d.code, "message": d.message, "detail": d.detail} for d in fidelity_diags],
-                }])
-            if any(d.code == "NONTRIVIALITY_UNDECIDED" for d in fidelity_diags):
-                raise FormalizationError([{
-                    "attempt": 1, "ok": False, "error_type": "NontrivialityUndecidedError",
-                    "code": "NONTRIVIALITY_UNDECIDED",
-                    "error": "NONTRIVIALITY_UNDECIDED: could not establish claim nontriviality",
-                    "diagnostics": [{"code": d.code, "message": d.message, "detail": d.detail} for d in fidelity_diags],
-                }])
-            preflight = await asyncio.to_thread(
-                compile_and_preflight_blueprint,
-                sciir_bp_dict,
-                sciir_bp_dict["ihcg_evidence"],
+            from .sealed_plan import finalize_sealed_blueprint
+
+            finalized_staged = await finalize_sealed_blueprint(
+                sealed=sealed_for_bp,
+                sciir_bp_dict=sciir_bp_dict,
                 question=question,
-                run_z3_preflight=True,
+                feasibility=feasibility,
+                source="llm_staged_sciir",
+                parse_blueprint_fn=_parse_planned_blueprint,
             )
-            if any(d.code == "PREFLIGHT_TAUTOLOGICAL" for d in preflight.diagnostics):
-                raise FormalizationError([{
-                    "attempt": 1,
-                    "ok": False,
-                    "error_type": "TautologicalTargetError",
-                    "code": "TAUTOLOGICAL_TARGET",
-                    "error": "TAUTOLOGICAL_TARGET: TRIVIAL_DEDUCIBLE_WITHOUT_MODEL — claim holds tautologically without model dynamics",
-                    "diagnostics": [d.to_dict() for d in preflight.diagnostics],
-                }])
-            if preflight.ok and not (
-                boundary_target_span(question)
-                and (ihcg_ev.get("claimless") or ihcg_ev.get("quantifier_mode") != "BOUNDARY")
-            ):
-                validated_bp = _parse_planned_blueprint(
-                    {**preflight.compiled_blueprint, "ihcg_evidence": preflight.compiled_ihcg_pack},
-                    question,
-                    require_evidence=True,
-                )
-                return {
-                    "feasibility": feasibility,
-                    "blueprint": validated_bp,
-                    "source": "llm_staged_sciir",
-                    "claim_fidelity_warnings": [str(d) for d in fidelity_diags],
-                }
+            if finalized_staged is not None:
+                if nl_engine == "shadow" and nl_caller is not None and shadow_workspace is not None:
+                    from .nl_shadow import run_nl_shadow
+                    await run_nl_shadow(
+                        question=question,
+                        nl_caller=nl_caller,
+                        legacy_result=finalized_staged,
+                        workspace_root=shadow_workspace,
+                        run_uid=shadow_run_uid or "shadow",
+                    )
+                return finalized_staged
             await _emit_plan_progress(
                 progress_cb,
                 "sciir_staged_fallback",
-                f"StagedSciIR preflight diagnostics ({len(preflight.diagnostics)}): {preflight.error_summary()[:300]}",
+                "StagedSciIR preflight did not pass; falling back to combined planner.",
             )
         else:
             await _emit_plan_progress(

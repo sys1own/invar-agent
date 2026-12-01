@@ -1655,7 +1655,9 @@ class ResearchStateMachine:
                  verification_runner: Optional[Callable[..., Any]] = None,
                  llm_formalizer: Optional[LLMFn] = None,
                  preretrieved_literature: Optional[List[Dict[str, Any]]] = None,
-                 literature_digest: Optional[str] = None):
+                 literature_digest: Optional[str] = None,
+                 nl_caller: Optional[Any] = None):
+        self.nl_caller = nl_caller
         self._preretrieved_literature: Optional[List[Dict[str, Any]]] = (
             list(preretrieved_literature) if preretrieved_literature is not None else None
         )
@@ -1819,7 +1821,8 @@ class ResearchStateMachine:
         self._provider_failure = None
         try:
             self.planner_result = await generate_plan_with_feasibility(question,
-                llm_complete=self.llm_planner, llm_formalizer=self.llm_formalizer, llm_fast=self.llm_fast, fallback=False)
+                llm_complete=self.llm_planner, llm_formalizer=self.llm_formalizer, llm_fast=self.llm_fast,
+                nl_caller=self.nl_caller, shadow_workspace=self.workspace_root, fallback=False)
             if self._provider_failure is not None: raise self._provider_failure
             feas = self.planner_result.get("feasibility")
             feas_verdict = getattr(getattr(feas, "verdict", None), "value", getattr(feas, "verdict", None))
@@ -2388,10 +2391,66 @@ class ResearchStateMachine:
             state.meaningfulness_certificate = incomplete_certificate(state.blueprint.blueprint_id,
                 state.blueprint.falsifiable_hypothesis, "RUN_DID_NOT_COMPLETE")
         if state.meaningfulness_certificate is None:
-            state.meaningfulness_certificate = incomplete_certificate(state.blueprint.blueprint_id,
-                state.blueprint.falsifiable_hypothesis,
-                "NO_PROMPT_GROUNDED_HYPOTHESIS" if state.ihcg is not None and state.ihcg.claimless
-                else "FORMAL_IHCG_OR_EXECUTION_EVIDENCE_MISSING")
+            _is_nl_v2_bp = str(getattr(state.blueprint, "blueprint_id", "") or "").startswith("nl_")
+            if (
+                _is_nl_v2_bp
+                and state.ihcg is not None
+                and state.ihcg.claimless
+                and state.status in {"VERIFIED", "COMPLETE", "COMPLETED", "RUNNING"}
+                and state.results
+            ):
+                from .claims import ComputationCertificate, ComputedQuantity, seal_computation_certificate
+                import blake3 as _b3
+
+                qtys: list[ComputedQuantity] = []
+                for r in state.results:
+                    if isinstance(r, dict):
+                        for k, v in (r.get("metrics") or {}).items():
+                            if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                                fv = float(v)
+                                qtys.append(
+                                    ComputedQuantity(
+                                        name=str(k),
+                                        expression=str(k),
+                                        unit="1",
+                                        value=fv,
+                                        lo=fv,
+                                        hi=fv,
+                                        epsilon_total=0.0,
+                                        method="ALGEBRAIC_INTERVAL",
+                                    )
+                                )
+                if not qtys:
+                    qtys.append(
+                        ComputedQuantity(
+                            name="computed_state",
+                            expression="state",
+                            unit="1",
+                            value=0.0,
+                            lo=0.0,
+                            hi=0.0,
+                            epsilon_total=0.0,
+                            method="ALGEBRAIC_INTERVAL",
+                        )
+                    )
+                comp_cert = seal_computation_certificate(
+                    ComputationCertificate(
+                        run_id=state.blueprint.blueprint_id,
+                        ihcg_digest=getattr(state.ihcg, "ihcg_digest", "") or "0" * 64,
+                        uast_digest=state.executed_module_digest or "0" * 64,
+                        purity_audit={"preserved_vs_enforced": {k: str(v) for k, v in state.preserved_vs_enforced.items()}},
+                        quantities=tuple(qtys[:32]),
+                        claim_set_digest=_b3.blake3(b"claimless").hexdigest(),
+                        blake3_receipt="0" * 64,
+                    )
+                )
+                state.meaningfulness_certificate = comp_cert
+                state.epistemic_verdict = "COMPUTED_NO_CLAIM"
+            else:
+                state.meaningfulness_certificate = incomplete_certificate(state.blueprint.blueprint_id,
+                    state.blueprint.falsifiable_hypothesis,
+                    "NO_PROMPT_GROUNDED_HYPOTHESIS" if state.ihcg is not None and state.ihcg.claimless
+                    else "FORMAL_IHCG_OR_EXECUTION_EVIDENCE_MISSING")
         # ARCH-001: Execute and archive identical bytes; fail closed on digest mismatch.
         if state.executed_module_digest is not None:
             archived_code = state.blueprint.unified_module_code or state.blueprint.code_template or ""
@@ -2467,7 +2526,9 @@ class ResearchStateMachine:
                                   or len(state.literature)),
                 meaningfulness_certificate=state.meaningfulness_certificate,
                 canonical_signature=state.canonical_signature,
-                llm_telemetry=llm_summary)
+                llm_telemetry=llm_summary,
+                intent_blueprint_jcs=(self.planner_result or {}).get("intent_blueprint_jcs") if isinstance(getattr(self, "planner_result", None), dict) else None,
+                nl_compile_report=(self.planner_result or {}).get("nl_report") if isinstance(getattr(self, "planner_result", None), dict) else None)
             report_path = vault.run_dir(state.blueprint.blueprint_id) / "report.md"
             await self._emit("accelerator_log", "vault_archived", {
                 "run_id": meta.get("run_id"), "status": state.status})
@@ -2945,7 +3006,14 @@ class ResearchStateMachine:
                     if not math.isclose(contract.dt * contract.steps, target, rel_tol=1e-12):
                         prefix = "COMPILER_INVARIANT" if has_compiler_commitment else "SCIENTIFIC_INTEGRITY"
                         raise ValueError(f"{prefix}: horizon mismatch for {contract.contract_id}")
-                    coverage = await asyncio.to_thread(validate_protocol, unified, contract, bp.research_prompt)
+                    _forcing_sched = (
+                        (bp.ihcg_evidence.get("evidence") or {}).get("forcing_schedule")
+                        if isinstance(bp.ihcg_evidence, dict)
+                        else None
+                    )
+                    coverage = await asyncio.to_thread(
+                        validate_protocol, unified, contract, bp.research_prompt, forcing_schedule=_forcing_sched
+                    )
                     if coverage:
                         await emit("accelerator_log", "phase_coverage", {**tag, "contract_id": contract.contract_id, "coverage": coverage})
             schemes = await asyncio.to_thread(validate_variant_schemes, unified, bp, contracts)

@@ -103,8 +103,9 @@ def write_vault_manifest(
     """Compute and atomically persist RFC 8785 canonical Vault Manifest v2."""
     artifacts: Dict[str, str] = {}
     tracked = list(REQUIRED_VAULT_ARTIFACTS)
-    if (directory / "sci_ir.json").is_file():
-        tracked.append("sci_ir.json")
+    for opt_name in ("sci_ir.json", "intent_blueprint.json", "nl_compile_report.json"):
+        if (directory / opt_name).is_file():
+            tracked.append(opt_name)
     for name in sorted(tracked):
         art_path = directory / name
         if art_path.is_file():
@@ -370,7 +371,9 @@ class ResearchVaultManager:
                      literature_count: Optional[int] = None,
                      meaningfulness_certificate=None, canonical_signature=None,
                      llm_telemetry: Optional[Dict[str, Any]] = None,
-                     sci_ir: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                     sci_ir: Optional[Dict[str, Any]] = None,
+                     intent_blueprint_jcs: Optional[str] = None,
+                     nl_compile_report: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Archive one completed research run into the vault atomically with Manifest v2."""
         telemetry = dict(telemetry or {})
         llm_tel = dict(llm_telemetry or telemetry.get("llm_telemetry") or {})
@@ -395,6 +398,13 @@ class ResearchVaultManager:
             _atomic_write_text(directory / "blueprint.json", blueprint.model_dump_json(indent=2))
             if sci_ir is not None:
                 _atomic_write_text(directory / "sci_ir.json", json.dumps(sci_ir, indent=2, default=str))
+            if intent_blueprint_jcs is not None:
+                _atomic_write_text(directory / "intent_blueprint.json", intent_blueprint_jcs)
+            if nl_compile_report is not None:
+                _atomic_write_text(
+                    directory / "nl_compile_report.json",
+                    json.dumps(nl_compile_report, indent=2, sort_keys=True, default=str),
+                )
             feasibility = blueprint.feasibility
             verdict = getattr(getattr(feasibility, "verdict", None), "value",
                               getattr(feasibility, "verdict", "")) if feasibility else ""

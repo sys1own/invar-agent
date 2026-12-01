@@ -1827,10 +1827,17 @@ def compile_and_preflight_blueprint(
                 if not math.isfinite(enclosure.lo) or not math.isfinite(enclosure.hi):
                     raise ValueError("unbounded interval")
                 lo_d, hi_d = float(enclosure.lo), float(enclosure.hi)
-                scale = max(1e-30, abs(lo_d), abs(hi_d))
+                scale = max(abs(lo_d), abs(hi_d))
+                if scale == 0.0:
+                    scale = 1e-30
                 if hi_d - lo_d <= 1e-6 * scale:
                     pad = 1e-4 * scale
-                    lo_d, hi_d = lo_d - pad, hi_d + pad
+                    lo_d_new, hi_d_new = lo_d - pad, hi_d + pad
+                    if lo_d > 0.0 and lo_d_new <= 0.0:
+                        lo_d_new = lo_d * (1.0 - 1e-4)
+                    if hi_d < 0.0 and hi_d_new >= 0.0:
+                        hi_d_new = hi_d * (1.0 - 1e-4)
+                    lo_d, hi_d = lo_d_new, hi_d_new
                 domain[name] = [lo_d, hi_d]
                 pending.pop(name)
                 resolved.add(name)

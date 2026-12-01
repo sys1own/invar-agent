@@ -190,11 +190,24 @@ def compile_blueprint(
         )
 
 
+from invar_agent.nl.frontend import (
+    FrontendResult,
+    NLCaller,
+    load_prompt_text,
+    run_frontend,
+    sap_recover_for_structured,
+)
+
 __all__ = [
     "BuilderPayload",
     "CompileResult",
     "DEFAULT_NL_ENGINE",
     "EngineMode",
+    "FrontendResult",
+    "NLCaller",
     "compile_blueprint",
+    "load_prompt_text",
     "resolve_engine",
+    "run_frontend",
+    "sap_recover_for_structured",
 ]

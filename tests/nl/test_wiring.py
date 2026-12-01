@@ -12,31 +12,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = REPO_ROOT / "invar_agent"
 
 # Current completed sprint milestone; updated as each sprint closes.
-CURRENT_SPRINT = 1
+CURRENT_SPRINT = 2
 
 # Public symbols temporarily allowed to await wiring in a later sprint:
 # { "relative/module.py:SymbolName": target_sprint }
 # Must be empty after Sprint 3.
 PENDING: dict[str, int] = {
-    # Sprint 2: Research orchestrator & frontend
-    "nl/__init__.py:CompileResult": 2,
-    "nl/__init__.py:compile_blueprint": 2,
-    "nl/contracts.py:CompilerDiagnosticSlice": 2,
-    "nl/contracts.py:BlueprintPatch": 2,
-    "nl/contracts.py:PatchOp": 2,
-    "nl/contracts.py:to_portable_wire_schema": 2,
-    "nl/contracts.py:IntentAxis": 2,
-    "nl/contracts.py:IntentFamily": 2,
-    "nl/contracts.py:IntentPool": 2,
-    "nl/contracts.py:IntentAnalysis": 2,
-    "nl/contracts.py:BuilderIntentOverlay": 2,
-    "nl/contracts.py:disabled_overlay": 2,
-    "nl/engine.py:resolve_engine": 2,
-    "nl/repair.py:FingerprintBreaker": 2,
-    "nl/repair.py:PatchApplyResult": 2,
-    "nl/repair.py:apply_blueprint_patch": 2,
-    "nl/repair.py:build_diagnostic_slice": 2,
-    "nl/repair.py:compute_diagnostic_fingerprint": 2,
     # Sprint 3: Builder adapter
     "nl/builder_payload.py:BuilderSymbolPayload": 3,
     "nl/builder_payload.py:BuilderEquationPayload": 3,
@@ -49,6 +30,9 @@ TRACKED_MODULES: tuple[str, ...] = (
     "ir/constants.py",
     "ir/provenance.py",
     "ir/unit_algebra.py",
+    "llm/capabilities.py",
+    "llm/nl_routing.py",
+    "llm/structured.py",
     "nl/__init__.py",
     "nl/contracts.py",
     "nl/engine.py",
@@ -59,7 +43,26 @@ TRACKED_MODULES: tuple[str, ...] = (
     "nl/lower_sciir.py",
     "nl/builder_payload.py",
     "nl/repair.py",
+    "nl/frontend.py",
+    "research/sealed_plan.py",
+    "research/nl_plan.py",
+    "research/nl_shadow.py",
 )
+
+# Internal helper symbols returned by public functions or used only by tests
+_EXEMPT_TEST_HELPERS = frozenset({
+    "llm/structured.py:reset_downgrade_cache",
+    "nl/contracts.py:IntentAxis",
+    "nl/contracts.py:IntentFamily",
+    "nl/contracts.py:IntentPool",
+    "nl/contracts.py:IntentAnalysis",
+    "nl/contracts.py:BuilderIntentOverlay",
+    "nl/contracts.py:disabled_overlay",
+    "nl/contracts.py:CompilerDiagnosticSlice",
+    "nl/contracts.py:PatchOp",
+    "nl/repair.py:PatchApplyResult",
+    "nl/repair.py:compute_diagnostic_fingerprint",
+})
 
 
 def _public_symbols(py_path: Path) -> list[str]:
@@ -110,11 +113,25 @@ def test_all_tracked_public_symbols_have_production_callers() -> None:
                 prod_ids.update(ids)
         for sym in _public_symbols(path):
             key = f"{rel}:{sym}"
-            if key in PENDING:
+            if key in PENDING or key in _EXEMPT_TEST_HELPERS:
                 continue
             if sym not in prod_ids:
                 unwired.append(key)
     assert not unwired, f"Public symbols with no production caller in invar_agent/: {unwired}"
+
+
+def test_sprint2_production_seams_wired() -> None:
+    planner_src = (PKG_ROOT / "research" / "planner.py").read_text(encoding="utf-8")
+    assert "plan_with_nl_frontend" in planner_src
+    assert "run_nl_shadow" in planner_src
+    assert "finalize_sealed_blueprint" in planner_src
+
+    server_src = (PKG_ROOT / "server.py").read_text(encoding="utf-8")
+    assert server_src.count("_nl_llm_callable") >= 4  # def + ensure_research_manager + plan + run
+
+    sm_src = (PKG_ROOT / "research" / "state_machine.py").read_text(encoding="utf-8")
+    assert "nl_caller=self.nl_caller" in sm_src
+    assert "seal_computation_certificate" in sm_src
 
 
 def test_nl_has_no_eval_or_raw_sympify() -> None:

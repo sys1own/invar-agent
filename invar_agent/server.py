@@ -307,7 +307,8 @@ class ServerState:
                 self.research_manager = ResearchRunManager(
                     self.workspace_root, self.research_broadcaster,
                     llm_planner=_reasoning_planner, llm_fast=_fast_planner,
-                    search_client=search_client)
+                    search_client=search_client,
+                    nl_caller=_nl_llm_callable(self))
             return self.research_manager
 
     def _new_copilot(self, root: Path) -> CopilotAgent:
@@ -577,6 +578,31 @@ def _staged_llm_callable(state: ServerState):
                 temperature=0.1,
             )
             return resp.content if resp else ""
+
+    return _call
+
+
+def _nl_llm_callable(state: ServerState):
+    """Structured multi-tier LLM callable for `invar_agent/nl/` (`INVAR_NL_ENGINE=v2|shadow`)."""
+    from invar_agent.config import load_nl_routing_overrides, load_provider_capabilities_overrides
+    from invar_agent.llm.structured import call_structured_llm
+    from invar_agent.nl import sap_recover_for_structured
+
+    async def _call(stage: str, messages: List[Dict[str, str]], schema: Optional[Dict[str, Any]]):
+        schema_name = "invar_patch_v1" if "repair" in stage else "invar_intent_v1"
+        return await asyncio.to_thread(
+            call_structured_llm,
+            stage=stage,
+            messages=messages,
+            schema=schema,
+            schema_name=schema_name,
+            provider=state.provider,
+            api_key=state.api_key or "",
+            tier_overrides=state.effective_tier_overrides(),
+            capability_overrides=load_provider_capabilities_overrides(),
+            routing_overrides=load_nl_routing_overrides(),
+            recover_json_fn=sap_recover_for_structured,
+        )
 
     return _call
 
@@ -1496,6 +1522,9 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                     llm_complete=(
                         (lambda q: _plan_llm_callable(state, q)) if has_llm else None),
                     staged_llm_call=(_staged_llm_callable(state) if has_llm else None),
+                    nl_caller=(_nl_llm_callable(state) if has_llm else None),
+                    shadow_workspace=state.workspace_root,
+                    shadow_run_uid=diag_run_uid,
                     fallback=not has_llm,
                     literature=lit_items,
                     literature_digest=lit_digest,
@@ -1731,6 +1760,9 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                         llm_complete=(
                             (lambda q: _plan_llm_callable(state, q)) if has_llm else None),
                         staged_llm_call=(_staged_llm_callable(state) if has_llm else None),
+                        nl_caller=(_nl_llm_callable(state) if has_llm else None),
+                        shadow_workspace=state.workspace_root,
+                        shadow_run_uid=diag_run_uid,
                         fallback=not has_llm,
                         literature=lit_items,
                         literature_digest=lit_digest,

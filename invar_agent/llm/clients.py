@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 import httpx
@@ -32,6 +32,9 @@ class LLMResponse:
     phase: str = ""
     attempt: int = 1
     latency_s: float = 0.0
+    finish_reason: Optional[str] = None
+    refusal: Optional[str] = None
+    tool_calls: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def prompt_tokens(self) -> int:
@@ -78,11 +81,19 @@ _STRIPPED_OPTIONAL_PARAMS: set = set()
 
 
 def chat_url(provider: str) -> str:
-    return f"{PROVIDER_API_BASES.get(provider, PROVIDER_API_BASES['openrouter'])}/chat/completions"
+    if provider not in PROVIDER_API_BASES:
+        raise ValueError(
+            f"Unknown LLM provider {provider!r} with no explicit base_url (NL-F11: refusing silent fallback)"
+        )
+    return f"{PROVIDER_API_BASES[provider]}/chat/completions"
 
 
 def models_url(provider: str) -> str:
-    return f"{PROVIDER_API_BASES.get(provider, PROVIDER_API_BASES['openrouter'])}/models"
+    if provider not in PROVIDER_API_BASES:
+        raise ValueError(
+            f"Unknown LLM provider {provider!r} with no explicit base_url (NL-F11: refusing silent fallback)"
+        )
+    return f"{PROVIDER_API_BASES[provider]}/models"
 
 
 class ChatLLMClient:
@@ -112,7 +123,8 @@ class ChatLLMClient:
         return _PROVIDER_CAPABILITIES.get(self.provider, _DEFAULT_CAPABILITIES)
 
     def _build_payload(self, messages: List[Dict[str, str]], temperature: float,
-                       max_tokens: int, strip_optional: bool = False) -> Dict[str, Any]:
+                       max_tokens: int, strip_optional: bool = False,
+                       extra_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Build the request payload from the provider capability table."""
         caps = self._capabilities()
         payload: Dict[str, Any] = {"model": self.model, "messages": messages}
@@ -122,6 +134,8 @@ class ChatLLMClient:
                 payload["temperature"] = temperature
             if caps.get("supports_top_p", True):
                 payload["top_p"] = 1.0
+        if extra_payload:
+            payload.update(extra_payload)
         return payload
 
     def _post(self, payload: Dict[str, Any]) -> Tuple[Dict[str, Any], float]:
@@ -164,23 +178,32 @@ class ChatLLMClient:
         return data, latency
 
     def generate(self, messages: List[Dict[str, str]], temperature: float = 0.2,
-                 max_tokens: int = 4096) -> str:
+                 max_tokens: int = 4096, *, extra_payload: Optional[Dict[str, Any]] = None) -> str:
         """Multi-turn chat completion; returns the assistant message content."""
         if not self.api_key:
             raise RuntimeError(f"No API key configured for provider '{self.provider}'.")
         strip_optional = (self.provider, self.model) in _STRIPPED_OPTIONAL_PARAMS
-        payload = self._build_payload(messages, temperature, max_tokens, strip_optional=strip_optional)
+        payload = self._build_payload(
+            messages, temperature, max_tokens, strip_optional=strip_optional, extra_payload=extra_payload
+        )
         try:
             data, latency = call_with_retries(lambda: self._post(payload))
         except LLMProviderError as exc:
-            # Retry ONCE without optional params when the provider rejects them.
-            if not strip_optional and is_unsupported_param_error(exc):
+            # Retry ONCE without optional params when the provider rejects them (not for schema/tool extra_payload).
+            if not strip_optional and not extra_payload and is_unsupported_param_error(exc):
                 _STRIPPED_OPTIONAL_PARAMS.add((self.provider, self.model))
-                payload = self._build_payload(messages, temperature, max_tokens, strip_optional=True)
+                payload = self._build_payload(
+                    messages, temperature, max_tokens, strip_optional=True, extra_payload=extra_payload
+                )
                 data, latency = call_with_retries(lambda: self._post(payload))
             else:
                 raise
-        choice = data["choices"][0]["message"]["content"]
+        choice0 = data["choices"][0]
+        msg0 = choice0.get("message") or {}
+        choice = msg0.get("content") or ""
+        finish_reason = choice0.get("finish_reason")
+        refusal = msg0.get("refusal")
+        tool_calls = list(msg0.get("tool_calls") or [])
         usage = data.get("usage", {})
         tok_meta = extract_usage_tokens(usage)
         ctx = current_llm_context()
@@ -208,6 +231,9 @@ class ChatLLMClient:
             phase=rec.phase,
             attempt=rec.attempt,
             latency_s=rec.latency_s,
+            finish_reason=finish_reason,
+            refusal=refusal,
+            tool_calls=tool_calls,
         )
         return choice
 

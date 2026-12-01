@@ -286,8 +286,24 @@ def compile_time_forcing_schedule(
     def _const_frac(node: _ast.AST) -> Optional[Fraction]:
         if isinstance(node, _ast.Constant) and type(node.value) in (int, float):
             return Fraction(str(node.value))
-        if isinstance(node, _ast.UnaryOp) and isinstance(node.op, _ast.USub) and isinstance(node.operand, _ast.Constant) and type(node.operand.value) in (int, float):
-            return -Fraction(str(node.operand.value))
+        if isinstance(node, _ast.UnaryOp) and isinstance(node.op, (_ast.USub, _ast.UAdd)):
+            inner = _const_frac(node.operand)
+            if inner is None:
+                return None
+            return -inner if isinstance(node.op, _ast.USub) else inner
+        if isinstance(node, _ast.BinOp) and isinstance(node.op, (_ast.Add, _ast.Sub, _ast.Mult, _ast.Div)):
+            lv = _const_frac(node.left)
+            rv = _const_frac(node.right)
+            if lv is None or rv is None:
+                return None
+            if isinstance(node.op, _ast.Add):
+                return lv + rv
+            if isinstance(node.op, _ast.Sub):
+                return lv - rv
+            if isinstance(node.op, _ast.Mult):
+                return lv * rv
+            if isinstance(node.op, _ast.Div):
+                return None if rv == 0 else (lv / rv)
         return None
 
     def _extract_t_breakpoints(test: _ast.AST, bps: set[Fraction]) -> None:
@@ -347,6 +363,28 @@ def compile_time_forcing_schedule(
             return True
         raise ValueError("PIECEWISE_STATE_DEPENDENT_UNSUPPORTED")
 
+    def _is_const_piecewise(node: _ast.AST) -> bool:
+        if _const_frac(node) is not None:
+            return True
+        if isinstance(node, _ast.IfExp):
+            return _is_const_piecewise(node.body) and _is_const_piecewise(node.orelse)
+        return False
+
+    def _collect_piecewise_bps(node: _ast.AST, bps: set[Fraction]) -> None:
+        if isinstance(node, _ast.IfExp):
+            node.test = _BindFixed().visit(node.test)
+            _extract_t_breakpoints(node.test, bps)
+            _collect_piecewise_bps(node.body, bps)
+            _collect_piecewise_bps(node.orelse, bps)
+
+    def _eval_piecewise_at(node: _ast.AST, t_val: Fraction) -> Optional[Fraction]:
+        val = _const_frac(node)
+        if val is not None:
+            return val
+        if isinstance(node, _ast.IfExp):
+            return _eval_piecewise_at(node.body if _eval_pred_at(node.test, t_val) else node.orelse, t_val)
+        return None
+
     t0_f = Fraction(str(t_start))
     t1_f = Fraction(str(t_end))
     breakpoints: set[Fraction] = {t0_f, t1_f}
@@ -373,12 +411,11 @@ def compile_time_forcing_schedule(
                     if _const_frac(branch) != 0:
                         parts.append(f"({factor}) * ({_ast.unparse(self.visit(branch))})")
                 return _ast.copy_location(_ast.parse(" + ".join(parts) or "0", mode="eval").body, node)
-            b_val = _const_frac(node.body)
-            e_val = _const_frac(node.orelse)
-            if b_val is None or e_val is None:
+            if not _is_const_piecewise(node):
                 raise ValueError(
                     f"PIECEWISE_STATE_DEPENDENT_UNSUPPORTED: time forcing branches must be constants in {_ast.unparse(node)}"
                 )
+            _collect_piecewise_bps(node, breakpoints)
             key = _ast.unparse(node)
             if key not in slot_for_cond:
                 sname = f"{param_prefix}{counter}"
@@ -404,8 +441,11 @@ def compile_time_forcing_schedule(
         mid = (a + b) / 2
         vals: dict[str, str] = {}
         for _key, (sname, cnode) in slot_for_cond.items():
-            active = _eval_pred_at(cnode.test, mid)
-            chosen = Fraction(int(active)) if selectors else _const_frac(cnode.body if active else cnode.orelse)
+            if selectors:
+                active = _eval_pred_at(cnode.test, mid)
+                chosen: Optional[Fraction] = Fraction(int(active))
+            else:
+                chosen = _eval_piecewise_at(cnode, mid)
             assert chosen is not None
             vals[sname] = f"{chosen.numerator}/{chosen.denominator}" if chosen.denominator != 1 else str(chosen.numerator)
             fv = float(chosen)
@@ -648,6 +688,8 @@ def sciir_to_research_blueprint(
     user_prompt: str,
     title: str = "",
     question_kind: str = "MIXED",
+    horizon_override: tuple[float, float] | None = None,
+    min_steps: int | None = None,
 ) -> dict[str, Any]:
     """ARCH-001: Deterministically derive a ResearchBlueprint dict from a SealedSciIR.
 
@@ -951,6 +993,14 @@ def sciir_to_research_blueprint(
         steps = max(20, min(4000, int(getattr(ir.config, "sample_points", 200) or 200)))
         dt = span / steps
 
+    if horizon_override is not None and ir.archetype.value == "ODE_PDE":
+        span = max(1e-6, float(horizon_override[1]) - float(horizon_override[0]))
+        steps = max(20, min(4096, int(min_steps or steps)))
+        dt = span / steps
+    elif min_steps is not None and ir.archetype.value == "ODE_PDE":
+        steps = max(steps, min(4096, int(min_steps)))
+        dt = span / steps
+
     # Reconcile horizon from user prompt ledger in the model's declared time unit (NL-F04)
     from invar_agent.ir.units import parse_unit as _parse_unit
 
@@ -969,7 +1019,12 @@ def sciir_to_research_blueprint(
             _time_scale_frac = Fraction(1)
 
     ledger = extract_claim_ledger(user_prompt)
-    if ledger.duration_si_s is not None and ir.archetype.value == "ODE_PDE":
+    _has_horizon_override = (
+        horizon_override is not None
+        and len(horizon_override) == 2
+        and float(horizon_override[1]) > float(horizon_override[0])
+    )
+    if not _has_horizon_override and ledger.duration_si_s is not None and ir.archetype.value == "ODE_PDE":
         dt, steps = reconcile_si_horizon(
             ledger, dt, steps, time_unit_scale_s=float(_time_scale_frac)
         )
@@ -988,21 +1043,53 @@ def sciir_to_research_blueprint(
             clock = clocks[0]
             start = Fraction(str(initial_state[slot_map[clock.name]]))
             horizon = (
-                Fraction(str(ledger.duration_si_s)) / _time_scale_frac
-                if ledger.duration_si_s is not None
-                else Fraction(str(span))
+                Fraction(str(horizon_override[1])) - Fraction(str(horizon_override[0]))
+                if _has_horizon_override and horizon_override is not None
+                else (
+                    Fraction(str(ledger.duration_si_s)) / _time_scale_frac
+                    if ledger.duration_si_s is not None
+                    else Fraction(str(span))
+                )
             )
             raw = "(" + ", ".join(f"({eq['expression']})" for _, eq in discontinuous) + ",)"
             prefix = "u__forcing_"
             while any(name.startswith(prefix) for name in (*sym_names, *let_map)):
                 prefix += "_"
-            rewritten, forcing_schedule, forcing_domains = compile_time_forcing_schedule(
-                raw, clock.name, start, start + horizon, state_symbols=derivative_states,
-                param_prefix=prefix, fixed_values={
-                    name: domain[name][0] for name in control_names
-                    if name in domain and domain[name][0] == domain[name][1]
-                }, selectors=True,
-            )
+            _fixed_vals = {
+                name: domain[name][0] for name in control_names
+                if name in domain and domain[name][0] == domain[name][1]
+            }
+            _used_selectors = False
+            try:
+                rewritten, forcing_schedule, forcing_domains = compile_time_forcing_schedule(
+                    raw, clock.name, start, start + horizon, state_symbols=derivative_states,
+                    param_prefix=prefix, fixed_values=_fixed_vals, selectors=False,
+                )
+            except ValueError:
+                _used_selectors = True
+                rewritten, forcing_schedule, forcing_domains = compile_time_forcing_schedule(
+                    raw, clock.name, start, start + horizon, state_symbols=derivative_states,
+                    param_prefix=prefix, fixed_values=_fixed_vals, selectors=True,
+                )
+            # Match constant-branch forcing slots to dimensioned let-bindings so dimensional analysis stays homogeneous.
+            _forcing_dims: dict[str, list[int | float]] = {}
+            if not _used_selectors:
+                def _exp_to_num(e: Any) -> int | float:
+                    if isinstance(e, (tuple, list)) and len(e) == 2:
+                        num, den = int(e[0]), int(e[1])
+                        return num // den if num % den == 0 else num / den
+                    return int(e) if float(e).is_integer() else float(e)
+
+                _let_if_dims: list[list[int | float]] = [
+                    [_exp_to_num(e) for e in lt.dimension.exponents]
+                    for lt in ir.let_bindings
+                    if lt.expr.kind == "if_then_else" and any(_exp_to_num(e) != 0 for e in lt.dimension.exponents)
+                ]
+                for idx_f, fname in enumerate(forcing_schedule.symbols):
+                    if idx_f < len(_let_if_dims):
+                        _forcing_dims[fname] = _let_if_dims[idx_f]
+                    elif len(_let_if_dims) == 1:
+                        _forcing_dims[fname] = _let_if_dims[0]
             steps = aligned_steps(forcing_schedule, steps, budget=4096)
             dt = float(horizon / steps)
             for (name, eq), rhs_node in zip(discontinuous, ast.parse(rewritten, mode="eval").body.elts):
@@ -1011,7 +1098,7 @@ def sciir_to_research_blueprint(
                 eq["expression"] = forcing_rhs[eq["state_symbol"]] = lowered_rhs
             for name in forcing_schedule.symbols:
                 idx = slot_map[name] = len(initial_state)
-                ihcg_slots.append({"slot_idx": idx, "symbol": name, "si_dim": [0] * 7,
+                ihcg_slots.append({"slot_idx": idx, "symbol": name, "si_dim": _forcing_dims.get(name, [0] * 7),
                                    "role": "CONTROL_PARAM", "semantic_tag": 0})
                 domain[name] = list(forcing_domains[name])
                 initial_state.append(float(Fraction(forcing_schedule.segments[0].values[name])))

@@ -989,26 +989,40 @@ class DefaultVerificationRunner:
             for node in conjuncts(m._parse(obligation.expression)):
                 local = graph.model_copy(update={"obligations":(obligation.model_copy(update={"expression":ast.unparse(node)}),)})
                 functionals.append(ast.unparse(_claim_margin(local,substitute_model=False)))
-        rows = []
-        for fraction in (0.25,0.5,0.75):
-            anchor = {p:graph.omega[p][0]+fraction*(graph.omega[p][1]-graph.omega[p][0]) for p in parameters}
-            columns = []
-            for parameter in parameters:
-                lo,hi = graph.omega[parameter]
-                step = min(sys.float_info.epsilon**(1/3)*max(1,abs(anchor[parameter])),(hi-lo)/8)
-                if step <= 0: raise UnsupportedVerification("DEGENERATE_MECHANISM_DOMAIN")
-                plus,_ = kernel.run({**anchor,parameter:anchor[parameter]+step})
-                minus,_ = kernel.run({**anchor,parameter:anchor[parameter]-step})
-                columns.append([(_point_value(f,{**plus,**kernel.formal["functional_controls"]})-
-                    _point_value(f,{**minus,**kernel.formal["functional_controls"]}))/(2*step)*
-                    max(1,abs(anchor[parameter]))/max(1,abs(_point_value(f,point))) for f in functionals])
-            rows.extend([list(row) for row in zip(*columns)])
-        if not rows: raise UnsupportedVerification("MECHANISM_NOT_DECLARED")
-        svd = json.loads(_native.py_compute_sensitivity_svd(rows))
-        dead = tuple(parameters[i] for i in svd["dead_parameters"])
-        active = m.IdentifiabilityAudit(coupling_passed=not dead and svd["rank"] == len(parameters), dead_parameters=dead,
-            column_norms=dict(zip(parameters,svd["column_norms"])), singular_values=tuple(svd["singular_values"]),
-            brun_collinearity_gamma_k=svd["brun_gamma_k"],fim_condition_number=svd["fim_condition_number"],excluded_certified_invariants=kernel.invariants)
+        if not parameters:
+            has_dynamics = any(eq.kind == "ODE_RHS" for eq in graph.equations.values()) or bool(graph.control_values)
+            if not has_dynamics:
+                raise UnsupportedVerification("MECHANISM_NOT_DECLARED")
+            active = m.IdentifiabilityAudit(
+                coupling_passed=True,
+                dead_parameters=(),
+                column_norms={},
+                singular_values=(),
+                brun_collinearity_gamma_k=1.0,
+                fim_condition_number=1.0,
+                excluded_certified_invariants=kernel.invariants,
+            )
+        else:
+            rows = []
+            for fraction in (0.25,0.5,0.75):
+                anchor = {p:graph.omega[p][0]+fraction*(graph.omega[p][1]-graph.omega[p][0]) for p in parameters}
+                columns = []
+                for parameter in parameters:
+                    lo,hi = graph.omega[parameter]
+                    step = min(sys.float_info.epsilon**(1/3)*max(1,abs(anchor[parameter])),(hi-lo)/8)
+                    if step <= 0: raise UnsupportedVerification("DEGENERATE_MECHANISM_DOMAIN")
+                    plus,_ = kernel.run({**anchor,parameter:anchor[parameter]+step})
+                    minus,_ = kernel.run({**anchor,parameter:anchor[parameter]-step})
+                    columns.append([(_point_value(f,{**plus,**kernel.formal["functional_controls"]})-
+                        _point_value(f,{**minus,**kernel.formal["functional_controls"]}))/(2*step)*
+                        max(1,abs(anchor[parameter]))/max(1,abs(_point_value(f,point))) for f in functionals])
+                rows.extend([list(row) for row in zip(*columns)])
+            if not rows: raise UnsupportedVerification("MECHANISM_NOT_DECLARED")
+            svd = json.loads(_native.py_compute_sensitivity_svd(rows))
+            dead = tuple(parameters[i] for i in svd["dead_parameters"])
+            active = m.IdentifiabilityAudit(coupling_passed=not dead and svd["rank"] == len(parameters), dead_parameters=dead,
+                column_norms=dict(zip(parameters,svd["column_norms"])), singular_values=tuple(svd["singular_values"]),
+                brun_collinearity_gamma_k=svd["brun_gamma_k"],fim_condition_number=svd["fim_condition_number"],excluded_certified_invariants=kernel.invariants)
         if not active.coupling_passed:
             return ExecutionEvidence(executable_digest=code_hash(code),formal_uast=kernel.formal,purity=purity,
                 identifiability=active,evaluation=evaluation,fidelity=fidelity)

@@ -499,11 +499,59 @@ class _Roundoff:
         op = {ast.Add:"+",ast.Sub:"-",ast.Mult:"*",ast.Div:"/"}[type(node.op)]
         if isinstance(node.op, ast.Mult) and ast.dump(node.left, include_attributes=False) == ast.dump(node.right, include_attributes=False):
             value = m._iv(m._parse("a**2"), {"a": a})
+        elif isinstance(node.op, ast.Div):
+            # Sound monotone enclosure for saturation kinetics x/(k+x) or (c*x)/(k+x) when x >= 0 and k > 0.
+            tight = self._monotone_saturation_iv(node.left, node.right, env, depth)
+            value = tight if tight is not None else m._iv(m._parse("a/b"), {"a": a, "b": b})
         else:
             value = m._iv(m._parse("a"+op+"b"),{"a":a,"b":b})
         error = math.nextafter(error*(1+128*u)+128*math.ulp(0.0),math.inf)
         if not math.isfinite(error+value.lo+value.hi): raise UnsupportedVerification("NONFINITE_ROUNDING_BOUND")
         return ((value.lo,value.hi),error)
+
+    def _monotone_saturation_iv(self, left, right, env, depth):
+        """Return a sound outward-rounded interval for x/(k+x) or (c*x)/(k+x) when x >= 0, k > 0."""
+        if not (isinstance(right, ast.BinOp) and isinstance(right.op, ast.Add)):
+            return None
+        r1_d = ast.dump(right.left, include_attributes=False)
+        r2_d = ast.dump(right.right, include_attributes=False)
+
+        def _match_denom(x_node):
+            xd = ast.dump(x_node, include_attributes=False)
+            if xd == r1_d:
+                return x_node, right.right
+            if xd == r2_d:
+                return x_node, right.left
+            return None
+
+        c_node = None
+        matched = _match_denom(left)
+        if matched is None and isinstance(left, ast.BinOp) and isinstance(left.op, ast.Mult):
+            m1 = _match_denom(left.right)
+            if m1 is not None:
+                c_node, matched = left.left, m1
+            else:
+                m2 = _match_denom(left.left)
+                if m2 is not None:
+                    c_node, matched = left.right, m2
+        if matched is None:
+            return None
+        x_node, k_node = matched
+        (x_lo, x_hi), _ = self.expression(x_node, env, depth + 1)
+        (k_lo, k_hi), _ = self.expression(k_node, env, depth + 1)
+        if not (math.isfinite(x_lo) and math.isfinite(x_hi) and math.isfinite(k_lo) and math.isfinite(k_hi)):
+            return None
+        if k_lo <= 0.0 or (k_lo + x_lo) <= 0.0:
+            return None
+        k_for_lo = k_hi if x_lo >= 0.0 else k_lo
+        k_for_hi = k_lo if x_hi >= 0.0 else k_hi
+        f_lo = m._iv(m._parse("x_lo / (k_v + x_lo)"), {"x_lo": (x_lo, x_lo), "k_v": (k_for_lo, k_for_lo)}).lo
+        f_hi = m._iv(m._parse("x_hi / (k_v + x_hi)"), {"x_hi": (x_hi, x_hi), "k_v": (k_for_hi, k_for_hi)}).hi
+        frac_iv = m._iv(m._parse("f"), {"f": (f_lo, f_hi)})
+        if c_node is None:
+            return frac_iv
+        c_iv, _ = self.expression(c_node, env, depth + 1)
+        return m._iv(m._parse("c * f"), {"c": c_iv, "f": (frac_iv.lo, frac_iv.hi)})
 
     def _fractional_power(self, base, exponent, env, depth):
         r = m._fraction(exponent)

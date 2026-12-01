@@ -130,7 +130,7 @@ class DeepSeekChatClient:
 
     def generate(self, messages: List[Dict[str, str]], temperature: float = 0.2,
                  max_tokens: int = 4096, thinking: Optional[bool] = None,
-                 json_object: bool = False) -> str:
+                 json_object: bool = False, *, extra_payload: Optional[Dict[str, Any]] = None) -> str:
         """Multi-turn chat completion; returns the assistant message content.
 
         ``temperature`` is accepted for interface compatibility but deliberately
@@ -148,6 +148,8 @@ class DeepSeekChatClient:
             # reasoning (observed: 1024/1024 tokens, empty content). Planning
             # calls disable it explicitly; the API accepts this on flash.
             extra["extra_body"] = {"thinking": {"type": "disabled"}}
+        if extra_payload:
+            extra.update(extra_payload)
 
         idle_timeout = float(os.environ.get("INVAR_DEEPSEEK_IDLE_TIMEOUT",
             os.environ.get("INVAR_DEEPSEEK_WALL_TIMEOUT", "180.0")))
@@ -314,8 +316,24 @@ class DeepSeekChatClient:
                 retry_extra["extra_body"] = {"thinking": {"type": "disabled"}}
             response = _call_and_capture(budget, retry_extra)
         latency = (time.perf_counter() - start) * 1000.0
-        choice_msg = response.choices[0].message
+        choice0_final = response.choices[0]
+        choice_msg = choice0_final.message
         choice = getattr(choice_msg, "content", "") or ""
+        raw_tc = getattr(choice_msg, "tool_calls", None) or []
+        tc_list = []
+        for tc in raw_tc:
+            if isinstance(tc, dict):
+                tc_list.append(tc)
+            else:
+                fn = getattr(tc, "function", None)
+                tc_list.append({
+                    "id": getattr(tc, "id", ""),
+                    "type": getattr(tc, "type", "function"),
+                    "function": {
+                        "name": getattr(fn, "name", "") if fn else "",
+                        "arguments": getattr(fn, "arguments", "") if fn else "",
+                    },
+                })
         tok_meta = last_tok_meta
         rec = last_rec
         self._last_response = _llm_response(
@@ -330,6 +348,9 @@ class DeepSeekChatClient:
             tier=rec.tier,
             phase=rec.phase,
             attempt=rec.attempt,
+            finish_reason=getattr(choice0_final, "finish_reason", None),
+            refusal=getattr(choice_msg, "refusal", None),
+            tool_calls=tc_list,
         )
         return choice
 

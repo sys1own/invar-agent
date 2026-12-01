@@ -916,11 +916,21 @@ def instrument_phases(code):
     return ast.unparse(tree), labels
 
 
-def validate_protocol(code, contract, question):
+def validate_protocol(code, contract, question, *, forcing_schedule=None):
     if not re.search(r'\b(protocol|phase|phases|pulse|switch|piecewise)\b', question or '', re.I):
         return {}
     instrumented, labels = instrument_phases(code)
     if not labels:
+        segs = (forcing_schedule or {}).get("segments") if isinstance(forcing_schedule, dict) else None
+        if segs and len(segs) >= 2:
+            return {
+                f"forcing_segment_{i}": {
+                    "t_start": s.get("t_start"),
+                    "t_end": s.get("t_end"),
+                    "values": s.get("values", {}),
+                }
+                for i, s in enumerate(segs)
+            }
         if re.search(r'\b(phases|switch|piecewise)\b', question or '', re.I):
             raise ValueError('SCIENTIFIC_INTEGRITY: no auditable time-phase conditions')
         return {}

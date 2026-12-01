@@ -535,6 +535,54 @@ def lower_to_sciir(
         if rew.changed:
             unit_conversions.append({"target": tgt, "factors": ", ".join(c.factor for c in rew.conversions)})
 
+    # Helper: lift bare numeric literals added/subtracted to a dimensioned target
+    # (e.g. T_K = T_C + 273.15) into explicit dimensioned CONSTANT symbols so
+    # downstream Buckingham-Pi dimensional homogeneity checks stay strictly exact.
+    _offset_idx = 0
+
+    def _lift_dim_offset(expr_node: Expr, target_unit: NodeUnit | None, target_label: str) -> Expr:
+        nonlocal _offset_idx
+        if target_unit is None or all(e == 0 for e in target_unit.dim):
+            return expr_node
+        from invar_agent.ir.expr_ast import Binary as _Binary, Const as _Const, Sym as _Sym, Unary as _Unary
+
+        if not isinstance(expr_node, _Binary) or expr_node.op not in ("add", "sub"):
+            return expr_node
+
+        def _const_val(n: Expr) -> float | None:
+            if isinstance(n, _Const):
+                return n.as_float()
+            if isinstance(n, _Unary) and n.op == "neg" and isinstance(n.arg, _Const):
+                return -n.arg.as_float()
+            return None
+
+        lv = _const_val(expr_node.lhs)
+        rv = _const_val(expr_node.rhs)
+        if (lv is None) == (rv is None):
+            return expr_node
+        val = rv if rv is not None else lv
+        assert val is not None
+        cname = f"_dim_offset_{_offset_idx}"
+        while cname in declared_names or any(sd.name == cname for sd in symbol_decls):
+            _offset_idx += 1
+            cname = f"_dim_offset_{_offset_idx}"
+        _offset_idx += 1
+        symbol_decls.append(
+            SymbolDecl(
+                name=cname,
+                role=SlotRole.CONSTANT,
+                dimension=SiDimension(
+                    exponents=[(f.numerator, f.denominator) for f in target_unit.dim],
+                    unit_label=target_label or "1",
+                ),
+                initial_or_default=val,
+                domain=IntervalBound(lo=val, hi=val),
+            )
+        )
+        if rv is not None:
+            return _Binary(op=expr_node.op, lhs=expr_node.lhs, rhs=_Sym(name=cname))
+        return _Binary(op=expr_node.op, lhs=_Sym(name=cname), rhs=expr_node.rhs)
+
     for t in obs_targets:
         grp = analysis.groups[t]
         combined = _combine_regime_group(grp)
@@ -551,7 +599,8 @@ def lower_to_sciir(
                 )
             )
             continue
-        obs_drafts.append(RawEquationDraft(target=t, semantics="ASSIGN", expr_text=render_for_sciir(rew.expr)))
+        lifted_expr = _lift_dim_offset(rew.expr, sym_units.get(t), next((s.unit for s in blueprint.symbols if s.name == t), "1"))
+        obs_drafts.append(RawEquationDraft(target=t, semantics="ASSIGN", expr_text=render_for_sciir(lifted_expr)))
         if rew.changed:
             unit_conversions.append({"target": t, "factors": ", ".join(c.factor for c in rew.conversions)})
 

@@ -559,7 +559,8 @@ def classify_obligations(
                     cls = ObligationClass.UNDECIDED
 
         classes[ob_id] = cls.value
-        if not claim_ids:
+        is_hypothesis = bool(claim_ids) or ob.get("obligation_class") == "HYPOTHESIS_TARGET"
+        if not is_hypothesis:
             # Auxiliary obligation
             if cls in (ObligationClass.DEFINITIONAL, ObligationClass.DOMAIN_ENTAILED):
                 pruned.append({

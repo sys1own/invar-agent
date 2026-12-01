@@ -191,7 +191,12 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
 
     for m_cmp in _CLAIM_CMP_RE.finditer(text):
         sym, op, num_s, unit = m_cmp.group(1), m_cmp.group(2), m_cmp.group(3), m_cmp.group(4)
-        if sym.lower() in {"if", "and", "or", "for", "over", "t"}:
+        if sym.lower() in {
+            "if", "and", "or", "for", "over", "t",
+            "n_steps", "steps", "max_steps", "min_steps",
+            "dt", "step_size", "atol", "rtol", "tol", "tolerance",
+            "horizon", "t_end", "t_max",
+        }:
             continue
         try:
             val = float(num_s)

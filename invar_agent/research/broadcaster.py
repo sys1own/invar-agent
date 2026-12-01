@@ -219,10 +219,12 @@ class ResearchRunManager:
         search_client=None,
         verification_runner=None,
         max_workers: int = 4,
+        nl_caller=None,
     ):
         self.workspace_root = Path(workspace_root)
         self.broadcaster = broadcaster
         self.llm_planner = llm_planner
+        self.nl_caller = nl_caller
         self.llm_fast = llm_fast
         self.search_client = search_client
         self.verification_runner = verification_runner
@@ -339,6 +341,7 @@ class ResearchRunManager:
             workspace_root=self.workspace_root,
             preretrieved_literature=pending_lit or None,
             literature_digest=pending_lit_digest,
+            nl_caller=self.nl_caller,
             **(
                 {"verification_runner": self.verification_runner}
                 if self.verification_runner is not None

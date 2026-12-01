@@ -44,6 +44,7 @@ faulthandler_timeout = 240
 addopts = '-m "not live" --timeout=120 --timeout-method=thread'
 markers = [
     "live: requires a real provider API key (skipped by default)",
+    "live_eval: opt-in multi-model NL compiler live evaluation suite (also marked live)",
     "serial: load-sensitive timing or solver-budget tests executed in the serial lane (-n 0)",
     "xdist_group(name): group tests onto the same pytest-xdist worker when using --dist loadgroup",
 ]
