@@ -104,3 +104,63 @@ def test_fingerprint_breaker_stops_on_repeat_and_cap() -> None:
     br.record_attempt()
     stop3, reason3 = br.should_stop("fp_c")
     assert stop3 and reason3 == "MAX_REPAIRS_REACHED"
+
+
+def test_user_explicit_equations_are_immutable_and_underdetermined_can_add_derived_equation() -> None:
+    bp = blueprint_from_wire(TRACE2, mode="research")
+    lock = compute_claim_lock(bp)
+    user_eq = next(e for e in bp.equations if e.provenance == "user_explicit")
+    patch = BlueprintPatch(
+        patch_version="invar.patch.v1",
+        operations=[PatchOp(op="replace", collection="equations", target_id=user_eq.id, field="rhs", value_json='"0"')],
+        residual_clarification=[],
+    )
+    res = apply_blueprint_patch(
+        bp,
+        patch,
+        allowed_targets=[f"equations:{user_eq.id}.rhs"],
+        mode="research",
+        claim_lock_before=lock,
+    )
+    assert not res.ok and "LOCKED_EQUATION_FORBIDDEN" in res.error
+
+    # Non-state/non-parameter underdetermination gets a tightly-scoped equation-add target.
+    from invar_agent.nl.contracts import DiagnosticItem
+
+    sparse = bp.model_copy(update={"equations": ()})
+    diag = DiagnosticItem(
+        error_code="E_UNDERDETERMINED_SYSTEM",
+        offending_collection="symbols",
+        offending_id="u",
+        math_explanation="undefined derived input",
+        valid_options=[],
+    )
+    slc = build_diagnostic_slice(sparse, (diag,), attempt_number=1)
+    assert "equations:+eq_u" in slc.allowed_patch_targets
+    add_obj = {
+        "id": "eq_u",
+        "form": "algebraic_explicit",
+        "lhs": "u",
+        "rhs": "0.5",
+        "solve_for": "",
+        "regime_condition": "",
+        "provenance": "user_explicit",
+    }
+    import json
+
+    add_patch = BlueprintPatch(
+        patch_version="invar.patch.v1",
+        operations=[PatchOp(op="add", collection="equations", target_id="+eq_u", field="", value_json=json.dumps(add_obj))],
+        residual_clarification=[],
+    )
+    added = apply_blueprint_patch(
+        sparse,
+        add_patch,
+        allowed_targets=["equations:+eq_u"],
+        mode="research",
+        claim_lock_before=compute_claim_lock(sparse),
+    )
+    assert added.ok, added.error
+    assert added.blueprint is not None
+    assert added.blueprint.equations[-1].id == "eq_u"
+    assert added.blueprint.equations[-1].provenance == "derived"

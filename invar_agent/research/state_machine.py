@@ -1656,8 +1656,10 @@ class ResearchStateMachine:
                  llm_formalizer: Optional[LLMFn] = None,
                  preretrieved_literature: Optional[List[Dict[str, Any]]] = None,
                  literature_digest: Optional[str] = None,
+                 planner_result: Optional[Dict[str, Any]] = None,
                  nl_caller: Optional[Any] = None):
         self.nl_caller = nl_caller
+        self.planner_result = dict(planner_result) if isinstance(planner_result, dict) else None
         self._preretrieved_literature: Optional[List[Dict[str, Any]]] = (
             list(preretrieved_literature) if preretrieved_literature is not None else None
         )
@@ -2527,6 +2529,7 @@ class ResearchStateMachine:
                 meaningfulness_certificate=state.meaningfulness_certificate,
                 canonical_signature=state.canonical_signature,
                 llm_telemetry=llm_summary,
+                sci_ir=(self.planner_result or {}).get("sci_ir") if isinstance(getattr(self, "planner_result", None), dict) else None,
                 intent_blueprint_jcs=(self.planner_result or {}).get("intent_blueprint_jcs") if isinstance(getattr(self, "planner_result", None), dict) else None,
                 nl_compile_report=(self.planner_result or {}).get("nl_report") if isinstance(getattr(self, "planner_result", None), dict) else None)
             report_path = vault.run_dir(state.blueprint.blueprint_id) / "report.md"

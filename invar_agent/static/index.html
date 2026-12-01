@@ -1343,6 +1343,7 @@ async function runResearchDirect(text, feasibility) {
           .map(d => `${d.field || 'field'}: ${d.message || d.code}${d.column ? ' (col ' + d.column + ')' : ''}`)
           .join('; ');
         addMsg('system', `Research inconclusive (${data.code || 'PLANNING_VALIDATION_FAILED'}): ${diags || data.diagnostics_summary || (data.diagnostics && data.diagnostics.message) || 'formalization did not validate.'}`);
+        renderNlDiagnosticCard(data);
         resetResearchStepper();
         return;
       }
@@ -1714,6 +1715,20 @@ function renderResearchCompletion(runId, status) {
     if (runId) openResearchViewer(runId); else showView('research');
   };
 }
+
+function renderNlDiagnosticCard(data) {
+  const raw = data && data.diagnostics;
+  const list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.diagnostics) ? raw.diagnostics : (raw && raw.per_field_diagnostics) || []);
+  const rows = list.slice(0, 8).map(d => {
+    const code = d.error_code || d.code || 'DIAGNOSTIC';
+    const msg = d.math_explanation || d.message || '';
+    const opts = Array.isArray(d.valid_options) && d.valid_options.length ? `<div class="hint">Supported: ${escapeHtml(d.valid_options.join('; '))}</div>` : '';
+    return `<div style="margin:6px 0"><code>${escapeHtml(code)}</code> — ${escapeHtml(msg)}${opts}</div>`;
+  }).join('');
+  const card = el(`<div class="rcard failure-card" style="border-color:#d29922"><h4>NL Compiler Diagnostics</h4><div class="rcard-sub">${escapeHtml(data.reason_code || data.code || 'INCONCLUSIVE_UNVERIFIED')}</div>${rows || '<div>No structured diagnostics returned.</div>'}<div class="row"><button class="ghost" onclick="this.closest('.rcard').remove()">Dismiss</button></div></div>`);
+  chat.appendChild(card); scrollChat();
+}
+
 function renderResearchFailure(msg) {
   _removeSameRunCards('.failure-card');
   const error = String(msg.error || 'unknown error');
@@ -2067,14 +2082,14 @@ const builderState = {ir:null,plan:null,buildId:null,files:[],stream:null};
 async function builderRequest(path,options={}) {
   const response=await fetch('/api/v1/builder'+path,options);
   const data=await response.json();
-  if(!response.ok) throw new Error(typeof data.detail==='string'?data.detail:JSON.stringify(data.detail));
+  if(!response.ok) { const d=data.detail; if(d&&typeof d==='object') { const fields=(d.per_field_diagnostics||[]).slice(0,3).map(f=>(f.field||'field')+': '+(f.message||f.code)).join(' | '); throw new Error((d.code||'ERROR')+(fields?' — '+fields:(d.message?' — '+d.message:''))); } throw new Error(typeof d==='string'?d:JSON.stringify(d)); }
   return data;
 }
-function builderError(error) { document.getElementById('builder-status').textContent=error.message; }
+function builderError(error) { const st=document.getElementById('builder-status'); st.textContent=error.message; st.style.display='block'; st.style.border='1px solid #f85149'; st.style.borderRadius='6px'; st.style.padding='8px'; st.style.color='#ffb4ad'; st.style.whiteSpace='pre-wrap'; }
 async function builderLoadVault() {
   try { const response=await api('/api/v1/research/vault');const select=document.getElementById('builder-vault');
     const selected=new Set(Array.from(select.selectedOptions).map(option=>option.value));select.replaceChildren();
-    for(const run of response.runs||[]) {const option=document.createElement('option');option.value=run.run_id;const vBadge=run.epistemic_verdict||run.status||'UNKNOWN';option.textContent='@research:'+run.run_id+' ['+vBadge+'] · '+(run.title||run.run_id);option.selected=selected.has(run.run_id);select.append(option);}
+    for(const run of response.runs||[]) {const option=document.createElement('option');option.value=run.run_id;const vBadge=run.epistemic_verdict||run.status||'UNKNOWN';option.textContent='@research:'+run.run_id+' ['+vBadge+'] · '+(run.title||run.run_id);const attachable=String(vBadge).startsWith('VERIFIED_');option.disabled=!attachable;option.selected=attachable&&selected.has(run.run_id);if(!attachable)option.title='Only verified positive evidence may be attached to Builder';select.append(option);}
   } catch(error) { builderError(error); }
 }
 function builderSetFiles(files) {

@@ -133,7 +133,9 @@ class FrontendResult:
 
 def _classify_unresolved_reason(diagnostics: tuple[DiagnosticItem, ...]) -> InconclusiveReasonCode:
     codes = {d.error_code for d in diagnostics}
-    if "E_UNSUPPORTED_ARCHETYPE" in codes or "E_UNSUPPORTED_FUNCTIONAL" in codes:
+    if "E_UNSUPPORTED_FUNCTIONAL" in codes:
+        return InconclusiveReasonCode.NL_UNSUPPORTED_FUNCTIONAL
+    if "E_UNSUPPORTED_ARCHETYPE" in codes:
         return InconclusiveReasonCode.NL_UNSUPPORTED_ARCHETYPE
     if "E_UNGROUNDED_CLAIM" in codes:
         return InconclusiveReasonCode.NL_UNGROUNDED_CLAIM
@@ -302,6 +304,22 @@ async def run_frontend(
             {"codes": [d.error_code for d in cres.diagnostics], "attempt": compile_repair_count},
         )
         active_bp = cres.blueprint or bp
+        if any(d.error_code.startswith("E_UNSUPPORTED_") for d in cres.diagnostics):
+            reason = _classify_unresolved_reason(cres.diagnostics)
+            _emit(progress_cb, "nl_unresolved", {"reason": reason.value, "repairs": compile_repair_count})
+            return FrontendResult(
+                ok=False,
+                mode=mode,
+                compile_result=cres,
+                compile_repair_count=compile_repair_count,
+                reason_code=reason,
+                diagnostics=cres.diagnostics,
+                advisories=cres.advisories,
+                claim_drift_log=tuple(drift_log),
+                stage1_markdown=derivation,
+                tier_used=tier_used,
+                recovery_steps=tuple(recovery_steps),
+            )
         slc = build_diagnostic_slice(
             active_bp,
             cres.diagnostics,

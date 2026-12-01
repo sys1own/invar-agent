@@ -252,6 +252,7 @@ async def plan_with_nl_frontend(
             "intent_blueprint_jcs": cres.blueprint_jcs,
             "compile_repair_count": fe.compile_repair_count,
             "equilibrium_analytics": analyses_res,
+            "sci_ir": sealed.ir.model_dump(mode="json"),
         },
     )
     if finalized is None:

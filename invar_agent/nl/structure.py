@@ -390,6 +390,7 @@ def analyze_structure(
         | frozenset(p.id for p in blueprint.conservation_pools)
         | frozenset(lf.id for lf in blueprint.builder_overlay.leaf_extensions)
         | frozenset(lo.name for lo in blueprint.builder_overlay.leaf_outputs)
+        | frozenset({"root"})
     )
 
     # Validate domain bounds: both or neither (E_DOMAIN_UNBOUND)
@@ -439,8 +440,12 @@ def analyze_structure(
                         valid_options=[],
                     )
                 )
+    family_node_prefixes = tuple(f"{fam.state_name}__" for fam in blueprint.families)
     for fn in blueprint.functionals:
-        if fn.target not in declared_names:
+        fn_target_declared = fn.target in declared_names or (
+            family_node_prefixes and fn.target.startswith(family_node_prefixes)
+        )
+        if not fn_target_declared:
             diags.append(
                 DiagnosticItem(
                     error_code="E_DANGLING_REFERENCE",
@@ -713,6 +718,43 @@ def analyze_structure(
             parsed_lhs=parsed_lhs_map,
             parsed_guards=parsed_guards_map,
         )
+
+    # Prune algebraically redundant rearrangements before cycle/overdetermination
+    # analysis.  Two explicit equations `x = a` and `y = b` can be the same rational
+    # relation rearranged (e.g. Poiseuille flow solved alternately for Q or dpdx);
+    # counting both as independent creates a spurious algebraic loop.
+    try:
+        import sympy as sp
+
+        single_alg: list[tuple[str, IntentEquation, Any]] = []
+        for target, entries in grouped_raw.items():
+            if len(entries) != 1:
+                continue
+            eq, val, guard = entries[0]
+            if eq.form == "algebraic_explicit" and guard is None:
+                expr = sp.Symbol(target) - ast_to_sympy(val.ast)
+                numerator = sp.fraction(sp.together(expr))[0]
+                single_alg.append((target, eq, sp.expand(numerator)))
+        redundant_targets: set[str] = set()
+        for i in range(len(single_alg)):
+            tgt_i, _eq_i, num_i = single_alg[i]
+            if tgt_i in redundant_targets:
+                continue
+            for j in range(i + 1, len(single_alg)):
+                tgt_j, _eq_j, num_j = single_alg[j]
+                if tgt_j in redundant_targets:
+                    continue
+                try:
+                    equivalent = sp.expand(num_i - num_j) == 0 or sp.expand(num_i + num_j) == 0
+                except Exception:
+                    equivalent = False
+                if equivalent:
+                    # Keep the first deterministic equation and drop the later duplicate.
+                    redundant_targets.add(tgt_j)
+        for tgt in redundant_targets:
+            grouped_raw.pop(tgt, None)
+    except Exception:
+        pass
 
     # Build equation groups (regime group = one definition; multiple unguarded equations for same target = overdetermined)
     groups: dict[str, EquationGroup] = {}

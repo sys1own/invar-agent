@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import difflib
 import re
 from typing import Any
 import unicodedata
@@ -13,6 +14,7 @@ from invar_agent.ir.provenance import (
     bind_obligation_provenance,
 )
 from invar_agent.nl.contracts import (
+    IntentAnalysis,
     IntentAssumption,
     IntentBlueprint,
     IntentClaim,
@@ -49,6 +51,104 @@ def _strip_stray_dollars(s: str) -> str:
     return unicodedata.normalize("NFC", s).replace("$", "").strip()
 
 
+def _float_or_none(text: str) -> float | None:
+    try:
+        return float(text.strip())
+    except (ValueError, TypeError):
+        return None
+
+
+def _normalize_hygiene(blueprint: IntentBlueprint) -> tuple[IntentBlueprint, tuple[str, ...]]:
+    """Deterministically repair semantics-free Stage 2 hygiene defects.
+
+    This pass is deliberately conservative and idempotent: it never edits claim
+    predicates/quotes, never invents scientific content, and records every dropped
+    or re-pointed item as an advisory.  It handles defects that would otherwise
+    consume the bounded LLM repair budget without carrying semantic information.
+    """
+    advisories: list[str] = []
+
+    # Half-open and value-contradicting domains.  Positivity is the canonical
+    # representation of one-sided non-negative/positive constraints; when a symbol
+    # already has an exact value, an incomplete interval carries no extra meaning.
+    symbols: list[IntentSymbol] = []
+    for s in blueprint.symbols:
+        lo = s.domain_low.strip()
+        hi = s.domain_high.strip()
+        pos = s.positivity
+        if bool(lo) != bool(hi):
+            lone = lo or hi
+            lone_val = _float_or_none(lone)
+            if lo and not hi and lone_val == 0.0 and pos == "unspecified":
+                pos = "nonnegative"
+            elif pos == "unspecified" and not s.value_expr.strip():
+                advisories.append(
+                    f"hygiene_domain_half_open_cleared:{s.name}: incomplete domain bound had no positivity or exact-value constraint"
+                )
+            lo = ""
+            hi = ""
+        elif lo and hi:
+            val = _float_or_none(s.value_expr)
+            lo_v = _float_or_none(lo)
+            hi_v = _float_or_none(hi)
+            if val is not None and lo_v is not None and hi_v is not None and not (lo_v <= val <= hi_v):
+                advisories.append(
+                    f"hygiene_domain_contradicts_value:{s.name}: cleared [{lo}, {hi}] contradicting value_expr"
+                )
+                lo = ""
+                hi = ""
+        symbols.append(
+            s.model_copy(update={"domain_low": lo, "domain_high": hi, "positivity": pos})
+            if (lo, hi, pos) != (s.domain_low, s.domain_high, s.positivity)
+            else s
+        )
+
+    # Ledger references frequently carry a leading collection word ("equations eq_x")
+    # or only the collection itself.  Resolve a unique contained identifier; otherwise
+    # attach the note to root rather than spending an LLM repair.
+    valid_refs = (
+        {s.name for s in symbols}
+        | {e.id for e in blueprint.equations}
+        | {f.id for f in blueprint.functionals}
+        | {f.id for f in blueprint.families}
+        | {p.id for p in blueprint.conservation_pools}
+        | {i.id for i in blueprint.intent_items}
+        | {a.id for a in blueprint.analyses}
+        | {"root"}
+    )
+    assumptions: list[IntentAssumption] = []
+    for a in blueprint.assumptions_ledger:
+        ref = a.symbol_or_eq_ref.strip()
+        if ref in valid_refs:
+            assumptions.append(a)
+            continue
+        tokens = _IDENT_SCAN_RE.findall(ref)
+        candidates = sorted({tok for tok in tokens if tok in valid_refs and tok != "root"})
+        if len(candidates) == 1:
+            new_ref = candidates[0]
+        elif candidates:
+            assumptions.append(a)
+            continue
+        else:
+            close = difflib.get_close_matches(ref, sorted(valid_refs - {"root"}), n=2, cutoff=0.75)
+            if len(close) == 1:
+                new_ref = close[0]
+            elif not ref or any(tok in {"equation", "equations", "symbol", "symbols", "functional", "family", "pool"} for tok in tokens):
+                new_ref = "root"
+            else:
+                # Arbitrary dangling references are semantic defects, not hygiene.  Keep
+                # them intact so structural validation diagnoses them explicitly.
+                assumptions.append(a)
+                continue
+        assumptions.append(a.model_copy(update={"symbol_or_eq_ref": new_ref}))
+        advisories.append(f"hygiene_ledger_ref_resolved:{a.id}:{ref}->{new_ref}")
+
+    return (
+        blueprint.model_copy(update={"symbols": symbols, "assumptions_ledger": assumptions}),
+        tuple(advisories),
+    )
+
+
 def normalize_blueprint(
     blueprint: IntentBlueprint,
     *,
@@ -56,7 +156,8 @@ def normalize_blueprint(
 ) -> NormalizationResult:
     """Apply deterministic Line 1 normalizations without mutating any user claim literal."""
     prompt_nfc = unicodedata.normalize("NFC", user_prompt or "")
-    advisories: list[str] = []
+    blueprint, hygiene_advisories = _normalize_hygiene(blueprint)
+    advisories: list[str] = list(hygiene_advisories)
     ledger_notes: list[str] = []
     temporal_bindings: dict[str, tuple[str, str]] = {}
 
@@ -343,15 +444,57 @@ def normalize_blueprint(
     h_hi_s = blueprint.horizon_high.strip()
     norm_functionals: list[IntentFunctional] = []
     for fn in functionals:
-        if (
+        full_horizon = (
             fn.op in ("min", "max", "final", "initial")
             and _num_eq(fn.window_low, h_lo_s)
             and _num_eq(fn.window_high, h_hi_s)
-        ):
+        )
+        terminal_point = (
+            fn.op == "final"
+            and _num_eq(fn.window_low, h_hi_s)
+            and _num_eq(fn.window_high, h_hi_s)
+        )
+        if full_horizon or terminal_point:
             norm_functionals.append(fn.model_copy(update={"window_low": "", "window_high": ""}))
         else:
             norm_functionals.append(fn)
     functionals = norm_functionals
+
+    # Family indexing syntax is a target-selector convenience, not a new wire field:
+    # `V[0]`, `V[first]`, `V[last]`, and `V.node(i)` deterministically denote the
+    # expanded scalar node `V__i` (row-major indices for multi-axis families).
+    family_by_state = {fam.state_name: fam for fam in blueprint.families}
+    mapped_functionals: list[IntentFunctional] = []
+    fam_target_re = re.compile(r"^([A-Za-z][A-Za-z0-9_]*)(?:\[([^\]]+)\]|\.node\(([^)]+)\))$")
+    for fn in functionals:
+        m_fam = fam_target_re.match(fn.target.strip())
+        if not m_fam or m_fam.group(1) not in family_by_state:
+            mapped_functionals.append(fn)
+            continue
+        fam = family_by_state[m_fam.group(1)]
+        raw_idx = (m_fam.group(2) or m_fam.group(3) or "").strip().lower()
+        axis0_n = fam.axes[0].grid_points if fam.axes else 0
+        if raw_idx == "first":
+            idx_parts = [0] * len(fam.axes)
+        elif raw_idx == "last":
+            idx_parts = [ax.grid_points - 1 for ax in fam.axes]
+        else:
+            try:
+                idx_parts = [int(x.strip()) for x in raw_idx.split(",")]
+            except ValueError:
+                idx_parts = []
+        if len(idx_parts) == 1 and len(fam.axes) == 1 and 0 <= idx_parts[0] < axis0_n:
+            target = f"{fam.state_name}__{idx_parts[0]}"
+        elif len(idx_parts) == len(fam.axes) and all(
+            0 <= ix < ax.grid_points for ix, ax in zip(idx_parts, fam.axes)
+        ):
+            target = f"{fam.state_name}__{'_'.join(str(ix) for ix in idx_parts)}"
+        else:
+            mapped_functionals.append(fn)
+            continue
+        mapped_functionals.append(fn.model_copy(update={"target": target}))
+        ledger_notes.append(f"mapped_family_functional:{fn.id}->{target}")
+    functionals = mapped_functionals
 
     # Expand comma-separated assumptions_ledger refs (e.g. "T_env, k") losslessly
     expanded_assumptions: list[IntentAssumption] = []
@@ -425,6 +568,156 @@ def normalize_blueprint(
     equations = dedup_eqs
     if dropped_dup_ids:
         assumptions = [a for a in assumptions if a.symbol_or_eq_ref not in dropped_dup_ids]
+
+    # Definition promotion: LLMs often write piecewise input/auxiliary definitions as
+    # SIMULATION_CONFIG / OPERATING_DOMAIN prose (`R_in(t) = 30 for t < 6`) instead of
+    # equation objects.  Promote only syntactically valid assignments into derived
+    # algebraic equations; malformed text remains untouched for diagnostics/clarification.
+    def _defined_target(lhs_text: str) -> str:
+        lhs_s = lhs_text.strip()
+        m_ode = re.match(r"^d\(([A-Za-z][A-Za-z0-9_]*)\)/d[A-Za-z][A-Za-z0-9_]*$", lhs_s)
+        if m_ode:
+            return m_ode.group(1)
+        m_rec = re.match(r"^([A-Za-z][A-Za-z0-9_]*)\[", lhs_s)
+        if m_rec:
+            return m_rec.group(1)
+        return lhs_s
+
+    defined_targets = {_defined_target(e.lhs) for e in equations if e.lhs.strip()}
+    defined_targets.update(e.solve_for.strip() for e in equations if e.solve_for.strip())
+    assign_re = re.compile(
+        r"^\s*([A-Za-z][A-Za-z0-9_]*)(?:\(([A-Za-z][A-Za-z0-9_]*)\))?\s*(?<![<>=!])=(?!=)\s*(.+?)(?:\s+for\s+(.+))?\s*$"
+    )
+    existing_eq_ids = {e.id for e in equations}
+    promoted_item_ids: set[str] = set()
+    try:
+        from invar_agent.nl.expressions import parse_and_validate_expr, parse_predicate
+
+        sym_names_now = {s.name for s in symbols}
+        for item in list(new_items):
+            if item.role not in ("SIMULATION_CONFIG", "OPERATING_DOMAIN"):
+                continue
+            m_assign = assign_re.match(item.predicate_expr.strip())
+            if not m_assign:
+                continue
+            sym_name, fn_indep, rhs_text, guard_text = m_assign.groups()
+            sym_obj = next((s for s in symbols if s.name == sym_name), None)
+            if sym_obj is None or sym_obj.role not in ("input_signal", "auxiliary", "output_metric"):
+                continue
+            if sym_name in defined_targets:
+                continue
+            if fn_indep and blueprint.independent_var.strip() and fn_indep != blueprint.independent_var.strip():
+                continue
+            rhs_val, rhs_diags = parse_and_validate_expr(
+                rhs_text,
+                declared_symbols=sym_names_now,
+                independent_var=blueprint.independent_var,
+                collection="intent_items",
+                item_id=item.id,
+            )
+            if rhs_val is None or rhs_diags:
+                continue
+            guard_text = (guard_text or "").strip()
+            if guard_text:
+                guard_val, _guard_syms, guard_diags = parse_predicate(
+                    guard_text,
+                    declared_symbols=sym_names_now,
+                    collection="intent_items",
+                    item_id=item.id,
+                )
+                if guard_val is None or guard_diags:
+                    continue
+            base_eq_id = f"eq_{sym_name}"
+            eq_id = base_eq_id
+            suffix = 2
+            while eq_id in existing_eq_ids:
+                eq_id = f"{base_eq_id}_{suffix}"
+                suffix += 1
+            equations.append(
+                IntentEquation(
+                    id=eq_id,
+                    form="algebraic_explicit",
+                    lhs=sym_name,
+                    rhs=rhs_text.strip(),
+                    solve_for="",
+                    regime_condition=guard_text,
+                    provenance="derived",
+                )
+            )
+            existing_eq_ids.add(eq_id)
+            defined_targets.add(sym_name)
+            promoted_item_ids.add(item.id)
+            ledger_notes.append(f"promoted_intent_definition:{item.id}->{eq_id}")
+    except Exception:
+        # Promotion is an optimization/normalization only; never invalidate a blueprint
+        # because this zero-token best-effort pass itself encountered unsupported syntax.
+        pass
+    if promoted_item_ids:
+        new_items = [item for item in new_items if item.id not in promoted_item_ids]
+
+    # Eigenvalue/sensitivity-style lambda declarations are analyses, not algebraic symbols.
+    analyses_out = list(blueprint.analyses)
+    existing_analysis_outputs = {a.output for a in analyses_out if a.output}
+    state_names_for_analysis = [s.name for s in symbols if s.role == "state"]
+    lambda_symbols = [
+        s for s in symbols
+        if re.fullmatch(r"(?:lambda|eig|eigenvalue)[A-Za-z0-9_]*", s.name, re.IGNORECASE)
+        and s.name not in defined_targets
+        and s.role in ("auxiliary", "output_metric")
+    ]
+    if lambda_symbols and state_names_for_analysis:
+        lambda_names = {s.name for s in lambda_symbols}
+        symbols = [s for s in symbols if s.name not in lambda_names]
+        for s in lambda_symbols:
+            if s.name in existing_analysis_outputs:
+                continue
+            an_id = f"an_{s.name}"
+            existing_an_ids = {a.id for a in analyses_out}
+            suffix = 2
+            while an_id in existing_an_ids:
+                an_id = f"an_{s.name}_{suffix}"
+                suffix += 1
+            analyses_out.append(
+                IntentAnalysis(
+                    id=an_id,
+                    kind="eigenvalues",
+                    states=state_names_for_analysis,
+                    parameter="",
+                    output=s.name,
+                )
+            )
+            ledger_notes.append(f"rerouted_eigenvalue_analysis:{s.name}")
+
+    # Drop genuinely unreferenced, equation-less derived symbols.  A symbol mentioned by
+    # any equation, claim, functional, analysis, or Builder port is never pruned.
+    ref_text_parts: list[str] = []
+    for e in equations:
+        ref_text_parts.extend((e.lhs, e.rhs, e.regime_condition))
+    for item in new_items:
+        ref_text_parts.append(item.predicate_expr)
+    for fn in functionals:
+        ref_text_parts.append(fn.target)
+    for an in analyses_out:
+        ref_text_parts.extend(an.states)
+        ref_text_parts.extend((an.parameter, an.output))
+    overlay0 = blueprint.builder_overlay
+    if overlay0 and overlay0.enabled:
+        ref_text_parts.extend(overlay0.input_ports + overlay0.output_ports + overlay0.sweep_parameters + overlay0.calibration_targets)
+    referenced_names = set().union(*(_IDENT_SCAN_RE.findall(x) for x in ref_text_parts)) if ref_text_parts else set()
+    pruned_symbol_names = {
+        s.name
+        for s in symbols
+        if s.role in ("auxiliary", "output_metric")
+        and s.name not in defined_targets
+        and s.name not in referenced_names
+        and not s.value_expr.strip()
+        and not s.domain_low.strip()
+        and not s.domain_high.strip()
+    }
+    if pruned_symbol_names:
+        symbols = [s for s in symbols if s.name not in pruned_symbol_names]
+        assumptions = [a for a in assumptions if a.symbol_or_eq_ref not in pruned_symbol_names]
+        ledger_notes.append(f"pruned_unreferenced_derived_symbols:{','.join(sorted(pruned_symbol_names))}")
 
     # Conservation-pool completion: if N-1 members of a pool have unconditional ODEs and 1 member
     # has no defining equation, derive its exact conservation-implied ODE (or algebraic closure).
@@ -588,6 +881,7 @@ def normalize_blueprint(
             "equations": equations,
             "functionals": functionals,
             "intent_items": new_items,
+            "analyses": analyses_out,
             "assumptions_ledger": assumptions,
             "builder_overlay": overlay,
         }
@@ -666,7 +960,19 @@ def pre_normalize_raw_blueprint(raw: dict[str, Any]) -> dict[str, Any]:
                 )
             ]
 
-    # 2. Coerce numeric scalars on pools/functionals/intent_items
+    # 2. Coerce numeric scalars on pools/functionals/intent_items and normalize
+    # near-miss enum literals before Pydantic validation.  Unknown literals otherwise
+    # trigger a whole-blueprint re-ask, which is non-deterministic and can re-roll roles.
+    valid_config_keys = {
+        "none", "min_steps", "max_step_size", "rel_tol", "abs_tol", "mc_samples",
+        "seed", "grid_points", "confidence_alpha", "max_iterations",
+    }
+    config_aliases = {"max_steps": "max_step_size", "steps": "min_steps", "dt": "max_step_size"}
+    valid_slot_kinds = {
+        "bespoke_data_adapter", "domain_visualization", "workflow_glue", "narrative_documentation",
+    }
+    slot_aliases = {"scientific_compute": "workflow_glue", "compute": "workflow_glue", "visualization": "domain_visualization"}
+
     for col, fields in (
         ("conservation_pools", ("total_expr",)),
         ("functionals", ("window_low", "window_high")),
@@ -681,12 +987,41 @@ def pre_normalize_raw_blueprint(raw: dict[str, Any]) -> dict[str, Any]:
                     for fk in fields:
                         if fk in ic:
                             ic[fk] = _to_str(ic[fk])
+                    if col == "intent_items" and isinstance(ic.get("config_key"), str):
+                        ck = ic["config_key"].strip()
+                        if ck and ck not in valid_config_keys:
+                            ic["config_key"] = config_aliases.get(
+                                ck,
+                                (difflib.get_close_matches(ck, sorted(valid_config_keys), n=1, cutoff=0.72) or ["none"])[0],
+                            )
                     if col == "conservation_pools" and isinstance(ic.get("coefficients"), list):
                         ic["coefficients"] = [_to_str(c) for c in ic["coefficients"]]
                     fixed.append(ic)
                 else:
                     fixed.append(item)
             out[col] = fixed
+
+    overlay = out.get("builder_overlay")
+    if isinstance(overlay, dict):
+        ov = dict(overlay)
+        leaves = ov.get("leaf_extensions")
+        if isinstance(leaves, list):
+            fixed_leaves = []
+            for leaf in leaves:
+                if isinstance(leaf, dict):
+                    lc = dict(leaf)
+                    sk = lc.get("slot_kind")
+                    if isinstance(sk, str) and sk.strip() and sk.strip() not in valid_slot_kinds:
+                        sk_s = sk.strip()
+                        lc["slot_kind"] = slot_aliases.get(
+                            sk_s,
+                            (difflib.get_close_matches(sk_s, sorted(valid_slot_kinds), n=1, cutoff=0.55) or ["workflow_glue"])[0],
+                        )
+                    fixed_leaves.append(lc)
+                else:
+                    fixed_leaves.append(leaf)
+            ov["leaf_extensions"] = fixed_leaves
+        out["builder_overlay"] = ov
 
     # 3. Disambiguate duplicate ids in equations and assumptions_ledger + coerce str fields
     for col in ("equations", "assumptions_ledger"):

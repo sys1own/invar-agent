@@ -217,11 +217,19 @@ def expand_state_family(
                 return _node_name(family.name, tuple(nidx))
             if bc is not None and bc.kind == "NEUMANN":
                 g = bc.value_text or "0.0"
-                # Ghost: u[-1] = u[1] - 2*h*g (LOW), u[N] = u[N-2] + 2*h*g (HIGH)
+                # Ghost: u[-1] = u[1] - 2*h*g (LOW), u[N] = u[N-2] + 2*h*g (HIGH).
+                # A homogeneous boundary contributes no length-scaled term at all;
+                # emitting `2*h*0` would incorrectly assign length units to the ghost.
                 mirror_i = 1 if side == "LOW" else N - 2
                 nidx = list(idx)
                 nidx[axis] = mirror_i
                 mname = _node_name(family.name, tuple(nidx))
+                try:
+                    homogeneous_neumann = _eval_numeric(g, coords) == 0.0
+                except ValueError:
+                    homogeneous_neumann = False
+                if homogeneous_neumann:
+                    return mname
                 sign = "-" if side == "LOW" else "+"
                 return f"({mname} {sign} 2.0 * {h_exprs[axis]} * ({g}))"
             raise ValueError(f"COMPILER_INVARIANT: missing boundary spec for axis={axis} side={side}")

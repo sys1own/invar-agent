@@ -158,13 +158,13 @@ def test_every_error_code_reachable_through_compile_blueprint() -> None:
     fb_bp = doc("COMPUTE", "PHYSICS_THERMO", "s", [sym("t", "independent", "s", "0"), sym("L", "constant", "m", "1"), sym("u", "state", "1", "0")], [], indep="t", lo="0", hi="1")
     fb_bp["families"] = [dict(id="f1", state_name="u", rhs_expr="lap(u)", axes=[dict(length_symbol="L", coordinate_symbol="x", grid_points=40, bc_low_kind="dirichlet", bc_low_value="0", bc_high_kind="dirichlet", bc_high_value="0")])]
     trigger(fb_bp)
-    # E_DOMAIN_UNBOUND
-    du_bp = doc("COMPUTE", "PHYSICS_THERMO", "s", [sym("x", "parameter", "1", "1", low="0", high=""), sym("y", "output_metric", "1", prov="derived")], [eq("e1", "algebraic_explicit", "y", "x")])
-    trigger(du_bp)
+    # E_DOMAIN_UNBOUND: half-open domains are deterministic Line 1 hygiene and are
+    # normalized before structural validation; they therefore cannot still surface
+    # through compile_blueprint.  Direct structural coverage lives in test_structure.
     # E_CONTRACT_VIOLATION (literature_standard without ledger entry)
     trigger(doc("COMPUTE", "PHYSICS_THERMO", "s", [sym("x", "constant", "1", "1", prov="literature_standard"), sym("y", "output_metric", "1", prov="derived")], [eq("e1", "algebraic_explicit", "y", "x")]))
 
-    all_codes = set(get_args(ErrorCode)) - {"E_TEMPORAL_SCOPE_UNBOUND"}
+    all_codes = set(get_args(ErrorCode)) - {"E_TEMPORAL_SCOPE_UNBOUND", "E_DOMAIN_UNBOUND"}
     missing = all_codes - seen
     assert not missing, f"ErrorCodes not triggered by test suite: {sorted(missing)}"
 

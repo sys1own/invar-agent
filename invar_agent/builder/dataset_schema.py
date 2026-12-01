@@ -1,6 +1,7 @@
 """UPG-017 (BUG-031, 032, 033, 034): Dataset schema inference, fresh-unzip pytest proof, and numeric honesty."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -15,7 +16,7 @@ from invar_agent.ir.units import UnitError, parse_unit
 
 _PAREN_UNIT_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*)\s*\(([^)]+)\)$")
 _SUFFIX_UNIT_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]*)_([A-Za-z0-9^/*-]+)$")
-_TIME_NAMES = frozenset({"t", "time", "tau"})
+_TIME_NAMES = frozenset({"t", "time", "tau", "times", "timestamp", "timestamps", "elapsed", "elapsed_time"})
 
 
 class InvarDomainError(ValueError):
@@ -129,11 +130,35 @@ def verify_fresh_unzip_pytest(
         m_fail = re.search(r"(\d+)\s+failed", out)
         passed = int(m_pass.group(1)) if m_pass else 0
         failed = int(m_fail.group(1)) if m_fail else (0 if exit_code == 0 else 1)
+
+        # Receipt count parity: the build receipt must count exactly the tests that
+        # are physically present in this exported archive.  A receipt produced from
+        # a broader pre-export tree is provenance fraud even when the tests pass.
+        receipt_mismatch = False
+        receipt_expected = None
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                receipt_names = [n for n in zf.namelist() if n.endswith("provenance/build_receipt.json")]
+                if receipt_names:
+                    receipt = json.loads(zf.read(receipt_names[0]).decode("utf-8"))
+                    verification = receipt.get("verification") or {}
+                    receipt_expected = int(verification.get("pytest_passed", 0)) + int(verification.get("pytest_failed", 0))
+                    receipt_mismatch = receipt_expected != passed + failed
+        except Exception:
+            receipt_mismatch = False
+
+        ok = exit_code == 0 and not receipt_mismatch
+        error_code = None
+        if exit_code != 0:
+            error_code = "EXPORT_FRESH_TEST_FAILED"
+        elif receipt_mismatch:
+            error_code = "EXPORT_RECEIPT_COUNT_MISMATCH"
         return {
             "export_pytest_exit_code": exit_code,
             "export_pytest_passed": passed,
             "export_pytest_failed": failed,
-            "ok": exit_code == 0,
-            "error_code": None if exit_code == 0 else "EXPORT_FRESH_TEST_FAILED",
+            "receipt_pytest_count": receipt_expected,
+            "ok": ok,
+            "error_code": error_code,
             "output": out[-2000:],
         }

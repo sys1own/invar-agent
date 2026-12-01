@@ -634,6 +634,38 @@ class BuilderStateMachine:
             function = next((item for item in tree.body if isinstance(item, ast.FunctionDef) and item.name == port.port_name), None)
             if function is None or [arg.arg for arg in function.args.args] != [field.name for field in port.inputs] or function.args.vararg or function.args.kwarg or function.args.kwonlyargs or function.args.posonlyargs:
                 raise BuildFault("HIS_CONTRACT_DRIFT", "Frozen function signature drift")
+
+            # Every helper emitted inside a leaf must be reachable from the frozen
+            # entry point.  An unreferenced helper is dead generated code and often
+            # means the LLM implemented the requested feature beside, rather than
+            # inside, the callable artifact.
+            fn_nodes = {
+                item.name: item
+                for item in tree.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+
+            def _called_names(fn) -> set[str]:
+                return {
+                    n.func.id
+                    for n in ast.walk(fn)
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                }
+
+            reachable = {port.port_name}
+            frontier = [function]
+            while frontier:
+                cur = frontier.pop()
+                for called in _called_names(cur):
+                    if called in fn_nodes and called not in reachable:
+                        reachable.add(called)
+                        frontier.append(fn_nodes[called])
+            unreachable = sorted(set(fn_nodes) - reachable)
+            if unreachable:
+                raise BuildFault(
+                    "LEAF_UNREACHABLE_HELPER",
+                    f"Leaf helper(s) not callable from frozen entry point: {', '.join(unreachable)}",
+                )
             # Wire leaf_contracts validation when slot contract is declared on IR hints
             slot_hints = (getattr(self.ir, "nl_architecture_hints", None) or {}).get("leaf_slot_requests") or []
             matched_hint = next((h for h in slot_hints if isinstance(h, dict) and h.get("slot_id") == node.node_id), None)

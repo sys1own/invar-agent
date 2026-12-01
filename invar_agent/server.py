@@ -1988,6 +1988,7 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                     telemetry_session=run_ctx.telemetry_session,
                     literature=run_ctx.literature,
                     literature_digest=run_ctx.literature_digest,
+                    planner_result=outcome,
                 )
                 try:
                     approved = manager.approve(run_uid=diag_run_uid)

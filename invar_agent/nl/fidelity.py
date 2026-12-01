@@ -282,19 +282,14 @@ def check_fidelity(
             updated_items.append(item)
         else:
             if quote and not quote_in_prompt:
-                diags.append(
-                    DiagnosticItem(
-                        error_code="E_PREDICATE_DRIFT",
-                        offending_collection="intent_items",
-                        offending_id=item.id,
-                        math_explanation=f"Item {item.id!r} source_quote is not a verbatim substring of the user prompt.",
-                        valid_options=[],
-                    )
+                advisories.append(
+                    f"dropped_unverifiable_nonclaim_item:{item.id}: source_quote is not a verbatim prompt substring"
                 )
+                continue
             updated_items.append(item)
 
     # Check 2 (explicit prompts only): numeric literal preservation
-    if is_explicit and mode == "research":
+    if is_explicit and mode in ("research", "builder"):
         bp_nums = _collect_blueprint_numbers(blueprint)
         # Skip approximate order-of-magnitude prose like `~10^122` or `~ 6e-10`
         approx_spans = [

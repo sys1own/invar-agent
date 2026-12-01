@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from invar_agent.llm.errors import redact_secrets
+from invar_agent.llm.telemetry import llm_telemetry_scope
 from invar_agent.nl.frontend import NLCaller, run_frontend
 
 _SHADOW_SEM = asyncio.Semaphore(1)
@@ -40,15 +41,26 @@ async def run_nl_shadow(
 
     async with _SHADOW_SEM:
         t0 = time.perf_counter()
+        record: dict[str, Any] = {
+            "schema_version": "invar.nl_shadow.v1",
+            "run_uid": safe_uid,
+            "elapsed_s": 0.0,
+            "v2_ok": False,
+            "error": "shadow did not complete",
+        }
         try:
-            fe = await asyncio.wait_for(
-                run_frontend(question, mode="research", llm_caller=nl_caller),
-                timeout=_SHADOW_TIMEOUT_S,
-            )
+            # Shadow calls must not contaminate the legacy run's Vault telemetry.
+            # The context is copied into asyncio.to_thread workers, so structured
+            # provider calls land in this isolated session rather than the caller's.
+            with llm_telemetry_scope(run_id=f"nl_shadow_{safe_uid}"):
+                fe = await asyncio.wait_for(
+                    run_frontend(question, mode="research", llm_caller=nl_caller),
+                    timeout=_SHADOW_TIMEOUT_S,
+                )
             elapsed_s = time.perf_counter() - t0
             legacy_feas = legacy_result.get("feasibility")
             legacy_verdict = getattr(getattr(legacy_feas, "verdict", None), "value", str(legacy_feas or ""))
-            record: dict[str, Any] = {
+            record = {
                 "schema_version": "invar.nl_shadow.v1",
                 "run_uid": safe_uid,
                 "elapsed_s": round(elapsed_s, 3),
@@ -68,7 +80,7 @@ async def run_nl_shadow(
                 "v2_diagnostics": [d.model_dump(mode="json") for d in fe.diagnostics],
                 "v2_advisories": list(fe.advisories),
             }
-        except Exception as exc:
+        except BaseException as exc:  # asyncio.CancelledError is BaseException
             record = {
                 "schema_version": "invar.nl_shadow.v1",
                 "run_uid": safe_uid,
@@ -76,10 +88,13 @@ async def run_nl_shadow(
                 "v2_ok": False,
                 "error": redact_secrets(f"{type(exc).__name__}: {exc}", api_key=api_key),
             }
-
-        out_dir = Path(workspace_root) / ".invar" / "nl_shadow"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / f"{safe_uid}.json"
-        raw = redact_secrets(json.dumps(record, indent=2, sort_keys=True, ensure_ascii=True), api_key=api_key)
-        out_path.write_text(raw, encoding="utf-8")
+        finally:
+            try:
+                out_dir = Path(workspace_root) / ".invar" / "nl_shadow"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = out_dir / f"{safe_uid}.json"
+                raw = redact_secrets(json.dumps(record, indent=2, sort_keys=True, ensure_ascii=True), api_key=api_key)
+                out_path.write_text(raw, encoding="utf-8")
+            except Exception:
+                return None
         return out_path

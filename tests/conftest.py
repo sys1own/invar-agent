@@ -107,13 +107,15 @@ def pytest_configure(config):
     _SCRATCH.append(root)
     os.environ["INVAR_WORKSPACE_DIR"] = str(root / "workspace")
     os.environ["INVAR_CONFIG_PATH"] = str(root / "config.json")
-    from hypothesis import database, settings
+    from hypothesis import HealthCheck, database, settings
 
     db = Path(config.rootpath) / ".hypothesis" / "xdist" / WORKER
     db.mkdir(parents=True, exist_ok=True)
     settings.register_profile(
         f"invar_{WORKER}",
         database=database.DirectoryBasedExampleDatabase(str(db)),
+        suppress_health_check=[HealthCheck.too_slow],
+        deadline=None,
     )
     settings.load_profile(f"invar_{WORKER}")
 

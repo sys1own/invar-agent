@@ -630,6 +630,60 @@ class CanonicalResearchIngestionPipeline:
             for path in paths:
                 doc = parse_document(path)
                 source_text.append(doc.text)
+
+                # Dataset schema inference is part of ingestion, not an optional export-time
+                # nicety: malformed headers, dimensionally impossible columns, negative time,
+                # and negative rate columns are hard ingestion failures.
+                suffix = path.suffix.lower()
+                rows: list[list[Any]] = []
+                if suffix in {".csv", ".tsv"}:
+                    import csv, io
+                    rows = list(csv.reader(io.StringIO(doc.text), delimiter="\t" if suffix == ".tsv" else ","))
+                elif suffix == ".json":
+                    try:
+                        data = json.loads(doc.text)
+                        recs = data if isinstance(data, list) else []
+                        if recs and all(isinstance(r, dict) for r in recs):
+                            hdrs = list(recs[0])
+                            rows = [hdrs] + [[r.get(k, "") for k in hdrs] for r in recs]
+                    except Exception:
+                        rows = []
+                if rows and rows[0]:
+                    from ..dataset_schema import infer_dataset_schema
+                    known_symbols = {c.symbol for c in ir.constants} | {s.symbol for s in ir.state_variables}
+                    schema, schema_flags = infer_dataset_schema(path.name, rows[0], known_symbols=known_symbols)
+                    if schema_flags:
+                        raise IngestionError("DATA_SCHEMA_REQUIRED", "; ".join(schema_flags))
+                    if schema not in ir.dataset_schemas:
+                        ir.dataset_schemas.append(schema)
+                    dims = {c.symbol: c.dimension.exponents for c in ir.constants}
+                    dims.update({s.symbol: s.dimension.exponents for s in ir.state_variables})
+                    time_idx = None
+                    for ci, col in enumerate(schema.columns):
+                        if col.name == schema.time_column:
+                            time_idx = ci
+                        expected = dims.get(col.symbol)
+                        if expected is not None and col.unit:
+                            actual = unit_dimension(col.unit).exponents
+                            if tuple(actual) != tuple(expected):
+                                raise IngestionError(
+                                    "DATASET_DIMENSION_MISMATCH",
+                                    f"Dataset column {col.name!r} unit {col.unit!r} conflicts with symbol {col.symbol!r}",
+                                )
+                    header = rows[0]
+                    for row in rows[1:]:
+                        for ci, col in enumerate(schema.columns):
+                            if ci >= len(row):
+                                continue
+                            try:
+                                val = float(str(row[ci]).strip())
+                            except (TypeError, ValueError):
+                                continue
+                            if time_idx is not None and ci == time_idx and val < 0:
+                                raise IngestionError("DATASET_NUMERIC_INVALID", f"Negative time value in {path.name}")
+                            rate_like = "rate" in col.symbol.lower() or col.symbol.lower().startswith("k_") or col.symbol.lower() in {"k", "r"}
+                            if rate_like and val < 0:
+                                raise IngestionError("DATASET_NUMERIC_INVALID", f"Negative rate value in column {col.name!r}")
                 if doc.function_signatures:
                     ir.summary += "\nStatic signatures: " + "; ".join(doc.function_signatures)
                 from invar_agent.redact import to_portable_uri

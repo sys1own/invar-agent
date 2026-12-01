@@ -257,7 +257,7 @@ def lower_to_sciir(
                     offending_collection="functionals",
                     offending_id=fn.id,
                     math_explanation=f"Functional {fn.id!r} (op={fn.op}, window=[{fn.window_low},{fn.window_high}]) is not supported yet.",
-                    valid_options=["min", "max", "final"],
+                    valid_options=["empty full-horizon window", "window_low == window_high == horizon_high for final", "min/max/final without partial windows"],
                 )
             )
 
@@ -377,9 +377,20 @@ def lower_to_sciir(
         )
 
     # Add functional symbols as DERIVED_OBSERVABLE
+    family_node_base = {
+        f"{fam.state_name}__": fam.state_name for fam in blueprint.families
+    }
+
+    def _target_base_name(name: str) -> str:
+        for prefix, base in family_node_base.items():
+            if name.startswith(prefix):
+                return base
+        return name
+
     for fn in blueprint.functionals:
-        target_up = parsed_unit_objs[fn.target]
-        target_unit_lbl = next(s.unit for s in blueprint.symbols if s.name == fn.target)
+        target_base = _target_base_name(fn.target)
+        target_up = parsed_unit_objs[target_base]
+        target_unit_lbl = next(s.unit for s in blueprint.symbols if s.name == target_base)
         symbol_decls.append(
             SymbolDecl(
                 name=fn.id,
@@ -391,7 +402,7 @@ def lower_to_sciir(
                 description=f"Trajectory {fn.op} of {fn.target}",
             )
         )
-        sym_units[fn.id] = sym_units[fn.target]
+        sym_units[fn.id] = sym_units[target_base]
 
     # Expand PDE families via hardened `expand_state_family`
     family_dynamics: list[RawEquationDraft] = []

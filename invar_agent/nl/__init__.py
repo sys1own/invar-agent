@@ -99,6 +99,20 @@ def compile_blueprint(
                 early_verdict="NEEDS_CLARIFICATION",
                 clarification_questions=tuple(bp.clarification_needed[:3]),
             )
+
+        # Deterministic scope gate: a model with no governing relation, measurable
+        # trajectory functional, or numeric intent cannot be scientific evidence.
+        # This is terminal and must not consume the semantic repair budget.
+        import re as _re
+        numeric_intent = bool(_re.search(r"\d|<=|>=|<|>|==", user_prompt or ""))
+        if not bp.equations and not bp.families and not bp.functionals and not numeric_intent:
+            return CompileResult(
+                ok=True,
+                mode=mode,
+                blueprint=bp,
+                early_verdict="NO_EQUATIONS_FOUND" if mode == "builder" else "REFUSED_UNSUITABLE",
+            )
+
         promoted_advisories: list[str] = []
         if bp.feasibility_verdict == "NEEDS_CLARIFICATION" and (bp.equations or bp.families):
             promoted_advisories.extend(bp.clarification_needed)
@@ -109,27 +123,20 @@ def compile_blueprint(
         bp = norm.blueprint
         advisories = list(promoted_advisories) + list(norm.advisories)
 
-        # Passes 1, 3, 4, 5: Surface grammar, DAG, bipartite matching, regimes, archetype, pools
+        # Passes 1/3/4/5 and Line 2 are independent semantic audits.  Evaluate both
+        # before returning so one repair slice shows the complete diagnostic set rather
+        # than revealing one failure group per repair attempt.
         struct = analyze_structure(bp, mode=mode, locked_symbols=locked_symbols)
-        if not struct.ok:
-            return CompileResult(
-                ok=False,
-                mode=mode,
-                blueprint=bp,
-                diagnostics=struct.diagnostics,
-                advisories=tuple(advisories),
-            )
-
-        # Line 2: Prompt-to-model fidelity + Claim Lock
         fid = check_fidelity(bp, user_prompt=user_prompt, mode=mode)
         bp = fid.blueprint
         advisories.extend(fid.advisories)
-        if not fid.ok:
+        if not struct.ok or not fid.ok:
+            combined: list[DiagnosticItem] = list(struct.diagnostics) + list(fid.diagnostics)
             return CompileResult(
                 ok=False,
                 mode=mode,
                 blueprint=bp,
-                diagnostics=fid.diagnostics,
+                diagnostics=tuple(combined),
                 advisories=tuple(advisories),
                 claim_lock=fid.claim_lock,
             )

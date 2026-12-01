@@ -95,6 +95,21 @@ def build_diagnostic_slice(
             allowed.add(f"symbols:{oid}.value_expr")
             allowed.add(f"symbols:{oid}.domain_low")
             allowed.add(f"symbols:{oid}.domain_high")
+            sym_obj = sym_by_name.get(oid)
+            if (
+                d.error_code == "E_UNDERDETERMINED_SYSTEM"
+                and sym_obj is not None
+                and sym_obj.role not in ("state", "parameter", "constant", "independent")
+            ):
+                # The only semantically valid repair for an undefined derived/input
+                # quantity is often a NEW defining equation.  `+` marks addition;
+                # provenance is forced to `derived` by the deterministic applier.
+                base_eq_id = f"eq_{oid}"
+                allowed.add(f"equations:+{base_eq_id}")
+                allowed.add(f"equations:+{base_eq_id}_regime")
+                for item in blueprint.intent_items:
+                    if oid in _IDENT_RE.findall(f"{item.predicate_expr} {item.source_quote}"):
+                        ctx_claims.add(item.id)
             # 1-hop: equations referencing this symbol
             for e in blueprint.equations:
                 if oid in _IDENT_RE.findall(f"{e.lhs} {e.rhs} {e.regime_condition}"):
@@ -203,12 +218,17 @@ def apply_blueprint_patch(
         if c.role == "HYPOTHESIS_CLAIM"
     }
     drift_log: list[dict[str, str]] = []
+    user_explicit_equation_ids = {
+        e.id for e in blueprint.equations if e.provenance == "user_explicit"
+    }
+    immutable_equation_ids = set(locked_equation_ids) | user_explicit_equation_ids
 
     for op in patch.operations:
         col = op.collection
         tid = op.target_id
         fld = op.field.strip()
         target_key = f"{col}:{tid}.{fld}" if fld else f"{col}:{tid}"
+        is_equation_add = col == "equations" and op.op == "add" and tid.startswith("+")
 
         # Parse value_json strictly first so `add` on assumptions_ledger can be scoped by symbol_or_eq_ref
         parsed_val: Any = None
@@ -236,13 +256,17 @@ def apply_blueprint_patch(
                 error=f"PATCH_TARGET_FORBIDDEN: {target_key!r} is not in allowed_patch_targets",
             )
 
-        # Enforce vault/upload equation lock
-        if col == "equations" and tid in locked_equation_ids:
-            return PatchApplyResult(
-                ok=False,
-                blueprint=blueprint,
-                error=f"LOCKED_EQUATION_FORBIDDEN: cannot modify vault/upload equation {tid!r}",
-            )
+        # Enforce equation immutability: vault/upload equations and every prompt-derived
+        # `user_explicit` equation are part of the user trust boundary.  An LLM repair may
+        # add derived equations, but may never rewrite, remove, or whole-item replace them.
+        if col == "equations" and not is_equation_add:
+            locked_tid = tid[1:] if tid.startswith("+") else tid
+            if locked_tid in immutable_equation_ids:
+                return PatchApplyResult(
+                    ok=False,
+                    blueprint=blueprint,
+                    error=f"LOCKED_EQUATION_FORBIDDEN: cannot modify user/vault equation {locked_tid!r}",
+                )
 
         # Enforce Claim Lock: never add or remove HYPOTHESIS_CLAIM; only modify under drift exception
         if col == "intent_items":
@@ -294,7 +318,25 @@ def apply_blueprint_patch(
         if op.op == "add":
             if not isinstance(parsed_val, dict):
                 return PatchApplyResult(ok=False, blueprint=blueprint, error="add requires a JSON object")
-            container.append(_coerce_str_fields(parsed_val))
+            add_obj = _coerce_str_fields(dict(parsed_val))
+            if col == "equations":
+                expected_id = tid[1:] if tid.startswith("+") else tid
+                if add_obj.get("id") != expected_id:
+                    return PatchApplyResult(
+                        ok=False,
+                        blueprint=blueprint,
+                        error=f"EQUATION_ADD_ID_MISMATCH: object id must be {expected_id!r}",
+                    )
+                # Force repair-added equations into the derived trust class even if
+                # the model attempts to counterfeit user provenance.
+                add_obj["provenance"] = "derived"
+                if add_obj.get("form") not in ("algebraic_explicit", "ode"):
+                    return PatchApplyResult(
+                        ok=False,
+                        blueprint=blueprint,
+                        error="EQUATION_ADD_FORM_FORBIDDEN: repair may add only algebraic_explicit or ode equations",
+                    )
+            container.append(add_obj)
         elif op.op == "remove":
             new_c = [item for item in container if item.get(id_key) != tid]
             if len(new_c) == len(container):

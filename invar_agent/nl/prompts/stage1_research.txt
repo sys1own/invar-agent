@@ -21,6 +21,10 @@ One relation per line, in ASCII:
 - ODE: d(X)/dt = ...          - algebraic definition: Y = ...
 - implicit residual: 0 = ...  - fixed-point map: x = T(x)      - recurrence: y[n] = ... y[n-1] ...
 - PDE on a grid: give d(u)/dt using lap(u), ddx(u), plus grid size and boundary condition per side.
+- stochastic differential equation: write Euler-Maruyama form, for example
+  X[n+1] = X[n] + drift(X[n], p) * dt + diffusion(X[n], p) * sqrt(dt) * rand_normal01(seed, n).
+  Do not invent reserved symbols named dt or dW; declare mc_samples, seed and the estimator as
+  SIMULATION_CONFIG or equations.
 Natural log is ln(x). Base-10 log is log10(x). Never write a bare log. Write every multiplication with *.
 For piecewise inputs, write one line per regime with its guard, for example: u = 2.4 for 10 <= t and t < 30.
 Cover the whole horizon with no gap and no overlap.
@@ -43,7 +47,9 @@ Every value or mechanism the user did not supply, with its scientific basis.
 
 ## 6. Feasibility
 One of OPTIMAL_DIRECT, REFORMULATED_SURROGATE, REFUSED_IMPOSSIBLE, REFUSED_UNSUITABLE,
-NEEDS_CLARIFICATION, with one sentence of justification. If clarification is needed, list at most
+NEEDS_CLARIFICATION, with one sentence of justification. Use REFUSED_UNSUITABLE immediately when
+the request has no governing relation, no measurable scientific quantity, and no computable claim;
+do not manufacture equations merely to make it executable. If clarification is needed, list at most
 three precise questions.
 
 Good partition: "ATP stays at or above 4.0 mM for all t" is a HYPOTHESIS_CLAIM. "Use at least 2000

@@ -572,14 +572,40 @@ impl Value {
             }
             "^" | "**" | "pow" => {
                 need(2)?;
-                let e = args[1]
-                    .form
-                    .coefficient()
-                    .ok_or("dimensional power requires an exact rational exponent")?;
                 if args[1].dimension.iter().any(|x| *x != Rational::ZERO) {
                     return Err("dimensionful exponent".into());
                 }
-                if e.d != 1 && args[0].dimension.iter().any(|x| *x != Rational::ZERO) {
+                let base_dimensionful = args[0].dimension.iter().any(|x| *x != Rational::ZERO);
+                let exact_exponent = args[1].form.coefficient();
+
+                // Dimensionless bases may carry symbolic dimensionless exponents when the
+                // base is domain-proven positive (or the exponent is independently known
+                // to be an exact integer).  Dimensionful bases still require an exact
+                // rational exponent so their SI exponents remain exact.
+                if exact_exponent.is_none() {
+                    if base_dimensionful {
+                        return Err("dimensional power requires an exact rational exponent".into());
+                    }
+                    if !args[0].positive {
+                        return Err(
+                            "dimensionless symbolic powers require a domain-proven positive base"
+                                .into(),
+                        );
+                    }
+                    return Ok(Self {
+                        form: Polynomial::atom(format!(
+                            "(^ {} {})",
+                            args[0].form.text(),
+                            args[1].form.text()
+                        )),
+                        dimension: vec![Rational::ZERO; 7],
+                        positive: true,
+                        bounds: None,
+                    });
+                }
+
+                let e = exact_exponent.unwrap();
+                if e.d != 1 && base_dimensionful {
                     return Err(
                         "dimensionful rational powers require symbolic unit-root normalization"
                             .into(),
@@ -1317,5 +1343,53 @@ mod tests {
         assert!(canonical_system(&[unguarded], 64)
             .unwrap_err()
             .contains("nonzero denominator"));
+    }
+
+    #[test]
+    fn power_dimensionless_symbolic_exponent() {
+        let sym = |positive: bool, dim: [i8; 7]| CanonicalSymbol {
+            role: WireRole::ControlParam,
+            si_dim: dim,
+            semantic_tag: 0,
+            unit_scale: [1, 1],
+            positive,
+            domain: None,
+        };
+        let dimless_symbols = BTreeMap::from([
+            ("r".into(), sym(true, [0; 7])),
+            ("gamma".into(), sym(true, [0; 7])),
+            ("x".into(), sym(true, [0; 7])),
+            ("y".into(), sym(false, [0; 7])),
+        ]);
+        let otto = TaggedCselEq {
+            expr: "(^ r (- 1 gamma))".into(),
+            symbols: dimless_symbols.clone(),
+        };
+        assert!(canonical_system(&[otto], 64).is_ok());
+        let positive_xy = TaggedCselEq {
+            expr: "(^ x y)".into(),
+            symbols: dimless_symbols.clone(),
+        };
+        assert!(canonical_system(&[positive_xy], 64).is_ok());
+
+        let mut negative_base = dimless_symbols.clone();
+        negative_base.get_mut("x").unwrap().positive = false;
+        let unguarded = TaggedCselEq {
+            expr: "(^ x y)".into(),
+            symbols: negative_base,
+        };
+        assert!(canonical_system(&[unguarded], 64)
+            .unwrap_err()
+            .contains("positive base"));
+
+        let mut dimensional = dimless_symbols;
+        dimensional.get_mut("r").unwrap().si_dim = [0, 1, 0, 0, 0, 0, 0];
+        let dimensionful = TaggedCselEq {
+            expr: "(^ r (- 1 gamma))".into(),
+            symbols: dimensional,
+        };
+        assert!(canonical_system(&[dimensionful], 64)
+            .unwrap_err()
+            .contains("exact rational exponent"));
     }
 }

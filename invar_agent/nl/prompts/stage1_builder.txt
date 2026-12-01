@@ -9,8 +9,9 @@ Write exactly these sections, with these headings:
 Profiles (hybrid_compute_library, interactive_workbench, executable_paper_audit,
 calibration_inverse_design), target languages (python, cpp20, rust), input ports, output ports,
 sweep parameters, calibration targets, and dataset column bindings (file, column, symbol, unit, role).
-Scientific computation stays 100% deterministic. Add a leaf extension only for a data adapter,
-a visualisation, workflow glue or narrative text.
+Scientific computation stays 100% deterministic. Add a leaf extension only when the user
+explicitly requested that capability. Never invent extra leaves, profiles, datasets, filenames,
+ports, target languages or software requirements. If the user did not ask for it, omit it.
 
 ## 2. Mathematical Formulation
 Equations from the Evidence Bundle are authoritative: copy them unchanged and never re-derive them.
@@ -28,7 +29,8 @@ literature_standard, assumed_default, derived).
 
 ## 4. Requirements and Verification Points
 Accuracy targets, edge cases, and reference points as BUILDER_SOFTWARE_REQUIREMENT or
-OPERATING_DOMAIN statements.
+OPERATING_DOMAIN statements. Every requirement must be copied from or directly tied to a verbatim
+user sentence; unquoted inferred requirements are not requirements and must be omitted.
 
 ## 5. Leaf Specifications
 For each leaf: id slot_<snake_case>, kind, inputs, named outputs with type (f64, i64, bool, str,

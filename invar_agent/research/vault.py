@@ -99,6 +99,7 @@ def write_vault_manifest(
     epistemic_verdict: str,
     status: str,
     llm_telemetry: Optional[Dict[str, Any]] = None,
+    source: str = "",
 ) -> Dict[str, Any]:
     """Compute and atomically persist RFC 8785 canonical Vault Manifest v2."""
     artifacts: Dict[str, str] = {}
@@ -118,6 +119,7 @@ def write_vault_manifest(
         "certificate_digest": artifacts.get("meaningfulness_certificate.json", ""),
         "artifacts": artifacts,
         "llm_telemetry": dict(llm_telemetry or {}),
+        "source": str(source or ""),
     }
     manifest["manifest_digest"] = _manifest_digest(manifest)
     _atomic_write_text(
@@ -153,6 +155,10 @@ def verify_vault_manifest(directory: Path) -> Dict[str, Any]:
     for req in REQUIRED_VAULT_ARTIFACTS:
         if req not in artifacts:
             raise VaultIntegrityError("VAULT_ARTIFACT_MISSING", f"Required artifact {req} missing from manifest")
+    if manifest.get("source") == "llm_nl_v2":
+        for req in ("intent_blueprint.json", "nl_compile_report.json", "sci_ir.json"):
+            if req not in artifacts:
+                raise VaultIntegrityError("VAULT_ARTIFACT_MISSING", f"NL v2 artifact {req} missing from manifest")
     for name, expected_art in artifacts.items():
         if "/" in name or "\\" in name or ".." in name:
             raise VaultIntegrityError("VAULT_MANIFEST_INVALID", f"Invalid artifact name: {name}")
@@ -373,7 +379,8 @@ class ResearchVaultManager:
                      llm_telemetry: Optional[Dict[str, Any]] = None,
                      sci_ir: Optional[Dict[str, Any]] = None,
                      intent_blueprint_jcs: Optional[str] = None,
-                     nl_compile_report: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                     nl_compile_report: Optional[Dict[str, Any]] = None,
+                     source: str = "") -> Dict[str, Any]:
         """Archive one completed research run into the vault atomically with Manifest v2."""
         telemetry = dict(telemetry or {})
         llm_tel = dict(llm_telemetry or telemetry.get("llm_telemetry") or {})
@@ -444,6 +451,7 @@ class ResearchVaultManager:
                 epistemic_verdict=epistemic_verdict,
                 status=status,
                 llm_telemetry=llm_tel,
+                source=source or ("llm_nl_v2" if (intent_blueprint_jcs is not None or nl_compile_report is not None) else ""),
             )
             return metadata
 
