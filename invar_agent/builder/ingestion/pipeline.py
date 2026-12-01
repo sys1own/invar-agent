@@ -706,6 +706,16 @@ class CanonicalResearchIngestionPipeline:
         ir.constants = list(unique.values())
         for index, constant in enumerate(ir.constants):
             constant.constant_id = f"constant:{index}"
+        equation_defs = {}
+        for equation in ir.equations:
+            key = (equation.lhs_symbol or equation.canonical_latex, equation.role.value)
+            prior = equation_defs.get(key)
+            if prior is not None and prior != equation.canonical_latex:
+                raise IngestionError(
+                    "E_CONTRACT_VIOLATION",
+                    f"Hybrid prose/upload/vault sources define conflicting equations for {key[0]!r}",
+                )
+            equation_defs[key] = equation.canonical_latex
         for index, equation in enumerate(ir.equations):
             equation.equation_id = f"equation:{index}"
             if equation.role == EquationRole.EVOLUTION_LAW and equation.lhs_symbol and equation.lhs_symbol not in {s.symbol for s in ir.state_variables}:
