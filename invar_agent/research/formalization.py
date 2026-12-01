@@ -108,11 +108,15 @@ class FormalizationError(ValueError):
                     "elapsed_s": item.get("elapsed_s"),
                     "diagnostics": item.get("diagnostics") or [],
                     "encoding_diagnostics": item.get("encoding_diagnostics") or [],
+                    "nl_report": item.get("nl_report"),
                 }
                 for item in self.validation_attempts
             ],
             "per_field_diagnostics": per_field,
         }
+        first_nl_report = next((item.get("nl_report") for item in self.validation_attempts if item.get("nl_report") is not None), None)
+        if first_nl_report is not None:
+            out["nl_report"] = first_nl_report
         if run_uid:
             out["run_uid"] = run_uid
         if diagnostics_dir:

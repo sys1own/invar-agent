@@ -202,7 +202,7 @@ def compile_builder_uast(ir: CanonicalResearchIR, spec: BuilderArchitectureSpec)
     if calibration:
         data_paths += [f"{prefix}/calibration/{name}.py" for name in ("data_loader", "fitter")]
     module("mod_data", "calibration_engine" if calibration else "data_serializer", "calibration" if calibration else "hybrid_compute",
-        data_paths, {"datasets": ir.datasets_attached, "calibration_target_symbols": spec.calibration_target_symbols})
+        data_paths, {"datasets": ir.datasets_attached, "dataset_schemas": [schema.model_dump(mode="json") for schema in ir.dataset_schemas], "calibration_target_symbols": spec.calibration_target_symbols})
     tests = [f"tests/{name}.py" for name in ("test_kernel_contracts", "test_z3_invariants", "test_research_parity")]
     if workbench:
         tests.append("tests/test_workbench_api.py")

@@ -2875,6 +2875,17 @@ async def generate_plan_with_feasibility(question: str,
         f"Heuristic feasibility pre-check (advisory when LLM configured): verdict={heuristic.verdict}",
         verdict=str(heuristic.verdict),
     )
+    # The qualitative/no-computable-intent gate is deterministic, not advisory:
+    # literary or purely subjective prompts must never consume planner budget or
+    # be math-washed, even when a live LLM is configured. Quantitative prompts
+    # remain LLM-interpretable because keyword heuristics can over-refuse.
+    from .feasibility import _QUANTITATIVE_HINTS
+    if (
+        heuristic.verdict == FeasibilityVerdict.REFUSED_UNSUITABLE
+        and not assume_feasible
+        and not _QUANTITATIVE_HINTS.search(question.lower())
+    ):
+        return {"feasibility": heuristic, "blueprint": None, "source": "heuristic_offline"}
     if llm_complete is None:
         if heuristic.verdict.startswith("REFUSED") and not assume_feasible:
             return {"feasibility": heuristic, "blueprint": None, "source": "heuristic_offline"}

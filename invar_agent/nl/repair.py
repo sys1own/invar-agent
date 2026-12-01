@@ -199,6 +199,21 @@ class PatchApplyResult:
     claim_drift_log: tuple[dict[str, str], ...] = ()
 
 
+def _algebraically_equivalent_expr_text(a: str, b: str) -> bool:
+    """Conservative SymPy rational equivalence check for equation repair exceptions."""
+    try:
+        import sympy as sp
+        from invar_agent.ir.expr_ast import parse_expr
+        from invar_agent.nl.structure import ast_to_sympy
+
+        ea = ast_to_sympy(parse_expr(a))
+        eb = ast_to_sympy(parse_expr(b))
+        diff = sp.expand(sp.together(ea - eb))
+        return diff == 0
+    except Exception:
+        return False
+
+
 def apply_blueprint_patch(
     blueprint: IntentBlueprint,
     patch: BlueprintPatch,
@@ -262,11 +277,17 @@ def apply_blueprint_patch(
         if col == "equations" and not is_equation_add:
             locked_tid = tid[1:] if tid.startswith("+") else tid
             if locked_tid in immutable_equation_ids:
-                return PatchApplyResult(
-                    ok=False,
-                    blueprint=blueprint,
-                    error=f"LOCKED_EQUATION_FORBIDDEN: cannot modify user/vault equation {locked_tid!r}",
-                )
+                equivalent_exception = False
+                if op.op == "replace" and fld == "rhs":
+                    prior = next((e for e in blueprint.equations if e.id == locked_tid), None)
+                    if prior is not None and isinstance(parsed_val, str):
+                        equivalent_exception = _algebraically_equivalent_expr_text(prior.rhs, parsed_val)
+                if not equivalent_exception:
+                    return PatchApplyResult(
+                        ok=False,
+                        blueprint=blueprint,
+                        error=f"LOCKED_EQUATION_FORBIDDEN: cannot modify user/vault equation {locked_tid!r}",
+                    )
 
         # Enforce Claim Lock: never add or remove HYPOTHESIS_CLAIM; only modify under drift exception
         if col == "intent_items":

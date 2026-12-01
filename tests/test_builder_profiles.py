@@ -141,7 +141,7 @@ def evaluate(values): return residuals_and_jacobian(rows,dict(zip(['v','k'],valu
 actual=evaluate(theta)[1]
 finite=approx_derivative(lambda values:evaluate(values)[0],theta,method='3-point',rel_step=1e-5)
 assert np.linalg.norm(actual-finite)/np.linalg.norm(finite)<1e-7
-result=fit(rows,initial_guess={{'v':1.5e-5,'k':.04}})
+result=fit(rows,initial_guess={{'v':1.5e-5,'k':.04}},mode='trajectory')
 assert result['success'] and result['rank']==2
 for key,truth in [('v',2e-5),('k',.025)]:
  assert abs(result['parameters'][key]-truth)<3*result['stderr'][key],result
@@ -197,7 +197,7 @@ for rows in ([],[{'t':0.,'x':math.nan}]):
  try: fit(rows)
  except ValueError: pass
  else: raise AssertionError('Invalid data accepted')
-result=fit([{'t':0.,'x':.1},{'t':0.,'x':.1}])
+result=fit([{'t':0.,'x':.1},{'t':0.,'x':.1}],mode='trajectory')
 assert result['rank_deficient'] and result['rank']==0 and math.isinf(result['condition_number'])
 ''')
     assert result.returncode==0,result.stdout+result.stderr
@@ -278,7 +278,7 @@ rows=[]
 for x in np.linspace(.001,.2,30):
  value=2e-5*x/(.025+x)
  rows.extend([{'x':x,'flux':value-1e-8,'sigma':1e-8},{'x':x,'flux':value+1e-8,'sigma':1e-8}])
-result=fit(rows,initial_guess={'v':1.5e-5,'k':.04})
+result=fit(rows,initial_guess={'v':1.5e-5,'k':.04},mode='rate')
 assert result['success']
 assert abs(result['parameters']['v']-2e-5)<1e-10
 assert abs(result['parameters']['k']-.025)<1e-6

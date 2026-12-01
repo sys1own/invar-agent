@@ -32,7 +32,11 @@ def load_data(path,si_scales=None):
         raise ValueError('Empty calibration dataset')
     result=[]
     for row in rows:
-        values={key:float(value)*(si_scales or {}).get(key,1.) for key,value in row.items()}
+        merged_scales={**COLUMN_SI_SCALES,**(si_scales or {})}
+        values={}
+        for key,value in row.items():
+            out_key=COLUMN_RENAMES.get(key,key)
+            values[out_key]=float(value)*merged_scales.get(key,merged_scales.get(out_key,1.))+COLUMN_SI_OFFSETS.get(key,0.)
         if not all(math.isfinite(value) for value in values.values()):
             raise ValueError('Nonfinite observation')
         result.append(values)
@@ -202,4 +206,24 @@ def test_analytical_adjoint_matches_three_point():
 
 def emit(node,context):
     prefix=f"src/{package_name(context)}"
-    return selected(node,{f"{prefix}/serializers.py":hybrid_compute.SERIALIZERS,f"{prefix}/calibration/data_loader.py":LOADER,f"{prefix}/calibration/fitter.py":FITTER})
+    renames={}
+    scales={}
+    offsets={}
+    from invar_agent.ir.units import UnitError, parse_unit
+    for schema in node.emitter_config.get('dataset_schemas') or []:
+        time_column=schema.get('time_column')
+        for col in schema.get('columns') or []:
+            raw_name=str(col.get('name') or '')
+            symbol=str(col.get('symbol') or raw_name)
+            target='t' if time_column and raw_name==time_column else symbol
+            if raw_name and target and raw_name!=target:
+                renames[raw_name]=target
+            unit=str(col.get('unit') or '1')
+            try:
+                parsed=parse_unit(unit)
+                scales[raw_name]=float(parsed.scale)
+                offsets[raw_name]=float(parsed.offset)
+            except (UnitError, ValueError, TypeError):
+                scales[raw_name]=1.0
+    loader='COLUMN_RENAMES='+repr(renames)+'\nCOLUMN_SI_SCALES='+repr(scales)+'\nCOLUMN_SI_OFFSETS='+repr(offsets)+'\n'+LOADER
+    return selected(node,{f"{prefix}/serializers.py":hybrid_compute.SERIALIZERS,f"{prefix}/calibration/data_loader.py":loader,f"{prefix}/calibration/fitter.py":FITTER})

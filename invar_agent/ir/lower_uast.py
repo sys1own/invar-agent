@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ast
+import math
+import re
 from fractions import Fraction
 from typing import Any, Optional, TYPE_CHECKING
 
@@ -560,6 +562,78 @@ def emit_python_kernel_from_sciir(
     for idx, name in enumerate(forcing_slots, start=len(symbols_sorted)):
         lines.append(f"    {name} = buf.data[{idx}]")
 
+    # Monte Carlo Euler-Maruyama kernels are one-sample kernels: the MC verifier
+    # invokes simulation_step once per replicate after resetting non-control slots.
+    # Therefore compiler-owned `dt_step` recurrence maps are advanced through the
+    # whole time horizon inside this single call.  Noise is stateless in
+    # (seed, replicate counter, channel, timestep), preserving common-random-number
+    # paired comparisons while avoiding a mutable global PRNG stream.
+    if ir.archetype.value == "MONTE_CARLO" and "dt_step" in slot_idx_map:
+        dt_decl = next(s for s in symbols_sorted if s.name == "dt_step")
+        dt_val = max(float(dt_decl.initial_or_default or 1.0), 1e-15)
+        indep = next((s for s in symbols_sorted if s.role == SlotRole.INDEPENDENT_VAR), None)
+        span = 1.0
+        if indep is not None and indep.domain is not None:
+            span = max(1e-15, float(indep.domain.hi) - float(indep.domain.lo))
+        mc_time_steps = max(1, min(4096, int(math.ceil(span / dt_val))))
+
+        def _mc_noise_render(expr_node: Any) -> str:
+            text = _render_expr_to_python(expr_node, sym_names)
+            text = re.sub(
+                r"_splitmix64_normal01\((\d+)\)",
+                lambda m: f"invar_rand_normal(mc_seed, mc_counter, mc_channel + {m.group(1)})",
+                text,
+            )
+            text = re.sub(
+                r"_splitmix64_uniform01\((\d+)\)",
+                lambda m: f"invar_rand_u01(mc_seed, mc_counter, mc_channel + {m.group(1)})",
+                text,
+            )
+            text = re.sub(
+                r"_splitmix64_exponential1\((\d+)\)",
+                lambda m: f"(-math.log(1.0 - invar_rand_u01(mc_seed, mc_counter, mc_channel + {m.group(1)})))",
+                text,
+            )
+            return text
+
+        lines.insert(2, "\n".join([
+            "_MASK64 = (1 << 64) - 1",
+            "def _mc_splitmix64_stateless(seed, step, channel):",
+            "    z = (int(seed) + int(step) * 0x9E3779B97F4A7C15 + int(channel) * 0xBF58476D1CE4E5B9) & _MASK64",
+            "    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64",
+            "    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64",
+            "    return z ^ (z >> 31)",
+            "def invar_rand_u01(seed, step, channel):",
+            "    return ((_mc_splitmix64_stateless(seed, step, channel) >> 11) * (1.0 / 9007199254740992.0)) or 2.220446049250313e-16",
+            "def invar_rand_normal(seed, step, channel):",
+            "    ch = int(channel) & _MASK64",
+            "    u1 = invar_rand_u01(seed, step, (ch * 2) & _MASK64)",
+            "    u2 = invar_rand_u01(seed, step, (ch * 2 + 1) & _MASK64)",
+            "    return math.sqrt(-2.0 * math.log(u1)) * math.cos(6.2831853071795864769 * u2)",
+            "",
+        ]))
+        lines.append(f"    for _mc_step in range({mc_time_steps}):")
+        map_eqs = [eq for eq in ir.dynamics_or_residuals if eq.semantics in (None, "MAP", "ASSIGN")]
+        if not map_eqs:
+            lines.append("        pass")
+        for eq in map_eqs:
+            rhs_mc = _mc_noise_render(eq.expr)
+            lines.append(f"        _mc_next_{eq.target} = {rhs_mc}")
+        lines.append("        mc_counter = mc_counter + 1")
+        for eq in map_eqs:
+            lines.append(f"        {eq.target} = _mc_next_{eq.target}")
+        for eq in map_eqs:
+            tgt = next((x for x in symbols_sorted if x.name == eq.target), None)
+            if tgt is not None:
+                lines.append(f"        buf.data[{slot_idx_map[eq.target]}] = {eq.target}")
+        for obs in ir.observables:
+            rhs = _mc_noise_render(obs.expr)
+            tgt = next((x for x in symbols_sorted if x.name == obs.target), None)
+            if tgt is not None and tgt.role != SlotRole.CONTROL_PARAM:
+                lines.append(f"    {obs.target} = {rhs}")
+                lines.append(f"    buf.data[{slot_idx_map[obs.target]}] = {obs.target}")
+        return "\n".join(lines) + "\n"
+
     # Build inlined let-binding map so RK4 stages re-evaluate let-bindings at intermediate states
     let_exprs: list[tuple[str, str]] = []
     let_map: dict[str, str] = {}
@@ -773,15 +847,25 @@ def sciir_to_research_blueprint(
             and s.name in domain
             and domain[s.name][1] > domain[s.name][0]
             and s.name not in locked
+            and not s.name.startswith("mc_")
         ):
             mechanism_params.append(s.name)
-        ihcg_slots.append({
+        stochastic_role = {
+            "mc_uniform": "UNIFORM",
+            "mc_seed": "SEED",
+            "mc_counter": "COUNTER",
+            "mc_channel": "CHANNEL",
+        }.get(s.name)
+        slot_obj = {
             "slot_idx": idx,
             "symbol": s.name,
             "si_dim": si_dim,
             "role": ihcg_role,
             "semantic_tag": 0,
-        })
+        }
+        if stochastic_role:
+            slot_obj["stochastic_role"] = stochastic_role
+        ihcg_slots.append(slot_obj)
 
     # Inline let-bindings into IHCG formula expressions so IHCG sees only declared slot symbols
     let_map: dict[str, str] = {}
@@ -846,11 +930,21 @@ def sciir_to_research_blueprint(
                 "state_symbol": eq.target,
             }
         else:
-            ihcg_equations[eq.target] = {
-                "expression": rhs_ihcg,
-                "si_dim": s_dim,
-                "kind": "ALGEBRAIC",
-            }
+            if ir.archetype.value == "MONTE_CARLO":
+                # The population sample is the terminal state produced by the
+                # compiler-generated Euler-Maruyama kernel, not the one-step RHS.
+                ihcg_equations[eq.target] = {
+                    "expression": eq.target,
+                    "si_dim": s_dim,
+                    "kind": "MC_SAMPLE",
+                    "state_symbol": eq.target,
+                }
+            else:
+                ihcg_equations[eq.target] = {
+                    "expression": rhs_ihcg,
+                    "si_dim": s_dim,
+                    "kind": "ALGEBRAIC",
+                }
 
     # Detect boolean-indicator observables (`1.0 if (lhs op rhs) else 0.0`) so we can
     # unwrap obligations directly onto `lhs op rhs` instead of emitting Python ternaries into IHCG.
@@ -968,7 +1062,7 @@ def sciir_to_research_blueprint(
         invariants.append({"variable_name": "finite", "assertion": "telemetry['finite'] == 1.0", "tolerance": 0.0})
 
     dt = 0.05
-    steps = 200
+    steps = int(getattr(ir.config, "replicates", 200) or 200) if ir.archetype.value == "MONTE_CARLO" else 200
     if ir.archetype.value == "ODE_PDE" and hasattr(ir.config, "t_span"):
         t0, t1 = ir.config.t_span
         span = max(1e-6, float(t1) - float(t0))

@@ -98,6 +98,10 @@ def _install_z3_probe() -> None:
 
 def pytest_configure(config):
     global _TRACE_FILE
+    try:
+        os.environ["INVAR_LIVE_K"] = str(max(1, int(config.getoption("--k"))))
+    except Exception:
+        pass
     progress = os.environ.get("INVAR_TEST_PROGRESS")
     if progress:
         trace = Path(f"{progress}.trace.{os.getpid()}")

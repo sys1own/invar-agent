@@ -569,6 +569,81 @@ def normalize_blueprint(
     if dropped_dup_ids:
         assumptions = [a for a in assumptions if a.symbol_or_eq_ref not in dropped_dup_ids]
 
+
+    # Euler-Maruyama SDE desugaring: exact surface grammar
+    # `dX = drift*dt + diffusion*dW` is compiler input, not executable noise notation.
+    # Replace reserved pseudo-symbols with an internal positive time-step constant and
+    # deterministic seeded normal streams.  Explicit seed/counter argument mistakes in
+    # rand_* calls are canonicalized to unique nonnegative stream ids.
+    uses_sde_step = False
+    rand_stream_next = 1
+    rand_call_re = re.compile(r"\b(rand_uniform01|rand_normal01|rand_exponential1)\s*\(([^()]*)\)")
+
+    def _canonicalize_rand_streams(text: str) -> str:
+        nonlocal rand_stream_next
+
+        def _one(m: re.Match[str]) -> str:
+            nonlocal rand_stream_next
+            arg = m.group(2).strip()
+            explicit = -1
+            if re.fullmatch(r"\d+", arg):
+                explicit = int(arg)
+            if explicit > 0:
+                rand_stream_next = max(rand_stream_next, explicit + 1)
+                return f"{m.group(1)}({explicit})"
+            stream = rand_stream_next
+            rand_stream_next += 1
+            return f"{m.group(1)}({stream})"
+
+        return rand_call_re.sub(_one, text)
+
+    sde_eqs: list[IntentEquation] = []
+    recurrence_index = blueprint.independent_var.strip() or "n"
+    for e in equations:
+        lhs = e.lhs
+        rhs = _canonicalize_rand_streams(e.rhs)
+        if e.form == "discrete_recurrence":
+            # Stage 1 naturally writes Euler-Maruyama as X[n+1] = X[n] + ...;
+            # the wire recurrence represents the current update as X[idx] with X[idx-k] lags.
+            m_next = re.fullmatch(r"\s*([A-Za-z][A-Za-z0-9_]*)\s*\[\s*n\s*\+\s*1\s*\]\s*", lhs)
+            if m_next:
+                lhs = f"{m_next.group(1)}[{recurrence_index}]"
+                rhs = re.sub(r"\[\s*n\s*\]", f"[{recurrence_index}]", rhs)
+        if re.search(r"\b(?:dW|dB)\b", rhs):
+            stream = rand_stream_next
+            rand_stream_next += 1
+            rhs = re.sub(r"\b(?:dW|dB)\b", f"sqrt(dt_step) * rand_normal01({stream})", rhs)
+            uses_sde_step = True
+        if re.search(r"\bdt\b", rhs):
+            rhs = re.sub(r"\bdt\b", "dt_step", rhs)
+            uses_sde_step = True
+        if rhs != e.rhs or lhs != e.lhs:
+            sde_eqs.append(e.model_copy(update={"lhs": lhs, "rhs": rhs}))
+        else:
+            sde_eqs.append(e)
+    if uses_sde_step or sde_eqs != equations:
+        equations = sde_eqs
+        if "dt_step" not in {s.name for s in symbols}:
+            indep_unit = next(
+                (s.unit for s in symbols if s.name == blueprint.independent_var.strip()),
+                "1",
+            )
+            symbols.append(
+                IntentSymbol(
+                    name="dt_step",
+                    role="constant",
+                    unit=indep_unit or "1",
+                    value_expr="",
+                    domain_low="",
+                    domain_high="",
+                    positivity="positive",
+                    discrete_values=[],
+                    provenance="derived",
+                    description="Compiler-owned Euler-Maruyama integration step in the independent-variable unit",
+                )
+            )
+            ledger_notes.append("desugared_sde_euler_maruyama:dt_step")
+
     # Definition promotion: LLMs often write piecewise input/auxiliary definitions as
     # SIMULATION_CONFIG / OPERATING_DOMAIN prose (`R_in(t) = 30 for t < 6`) instead of
     # equation objects.  Promote only syntactically valid assignments into derived

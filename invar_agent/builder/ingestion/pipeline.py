@@ -654,6 +654,11 @@ class CanonicalResearchIngestionPipeline:
                     schema, schema_flags = infer_dataset_schema(path.name, rows[0], known_symbols=known_symbols)
                     if schema_flags:
                         raise IngestionError("DATA_SCHEMA_REQUIRED", "; ".join(schema_flags))
+                    if schema.time_column is None and len(rows) > 2 and len(schema.columns) >= 2:
+                        raise IngestionError(
+                            "DATA_SCHEMA_REQUIRED",
+                            f"Numeric trajectory dataset {path.name} has no recognizable time column",
+                        )
                     if schema not in ir.dataset_schemas:
                         ir.dataset_schemas.append(schema)
                     dims = {c.symbol: c.dimension.exponents for c in ir.constants}
@@ -667,7 +672,7 @@ class CanonicalResearchIngestionPipeline:
                             actual = unit_dimension(col.unit).exponents
                             if tuple(actual) != tuple(expected):
                                 raise IngestionError(
-                                    "DATASET_DIMENSION_MISMATCH",
+                                    "E_DIMENSIONAL_MISMATCH",
                                     f"Dataset column {col.name!r} unit {col.unit!r} conflicts with symbol {col.symbol!r}",
                                 )
                     header = rows[0]

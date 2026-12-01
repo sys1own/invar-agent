@@ -49,7 +49,7 @@ from invar_agent.ir.unit_algebra import (
     rewrite_expression_units,
 )
 from invar_agent.ir.units import _dim_sub
-from invar_agent.nl.contracts import DiagnosticItem, IntentBlueprint
+from invar_agent.nl.contracts import DiagnosticItem, IntentBlueprint, IntentSymbol
 from invar_agent.nl.expressions import (
     eval_constant_expr,
     parse_and_validate_expr,
@@ -248,6 +248,26 @@ def lower_to_sciir(
             )
         )
 
+    # Compiler-owned Euler-Maruyama step size.  It is internal (`dt_step`) so the
+    # user cannot forge it, but it must have a concrete value before symbol validation.
+    dt_sym = next((s for s in blueprint.symbols if s.name == "dt_step"), None)
+    if dt_sym is not None and not dt_sym.value_expr.strip():
+        try:
+            h_lo_f = float(Fraction(blueprint.horizon_low.strip())) if blueprint.horizon_low.strip() else 0.0
+            h_hi_f = float(Fraction(blueprint.horizon_high.strip())) if blueprint.horizon_high.strip() else 1.0
+        except ValueError:
+            h_lo_f, h_hi_f = 0.0, 1.0
+        n_steps = max(64, min(4096, int(min_steps or 256)))
+        dt_val = (h_hi_f - h_lo_f) / n_steps if h_hi_f > h_lo_f else 1.0 / n_steps
+        blueprint = blueprint.model_copy(
+            update={
+                "symbols": [
+                    s.model_copy(update={"value_expr": format(dt_val, ".17g")}) if s.name == "dt_step" else s
+                    for s in blueprint.symbols
+                ]
+            }
+        )
+
     # 3. Validate functionals (refuse peak_abs, period, partial windows -> E_UNSUPPORTED_FUNCTIONAL)
     for fn in blueprint.functionals:
         if fn.op in ("peak_abs", "period") or fn.window_low.strip() or fn.window_high.strip():
@@ -291,6 +311,37 @@ def lower_to_sciir(
                     changed = True
     let_targets = [t for t in analysis.let_order if t in let_set]
 
+    # Monte Carlo execution needs explicit immutable stream controls so paired
+    # replicate audits can bind seed/counter/channel/uniform slots deterministically.
+    if analysis.research_archetype == "MONTE_CARLO":
+        existing_mc = {x.name for x in blueprint.symbols}
+        mc_symbols = list(blueprint.symbols)
+        seed_val = str(int(cfg_vals.get("seed", 42)))
+
+        def _mc_sym(name: str, value: str, lo: str = "", hi: str = "") -> IntentSymbol:
+            return IntentSymbol(
+                name=name, role="constant", unit="1", value_expr=value,
+                domain_low=lo, domain_high=hi, positivity="nonnegative",
+                discrete_values=[], provenance="derived",
+                description="Compiler-owned Monte Carlo stream control",
+            )
+
+        for name, value, lo, hi in (
+            ("mc_uniform", "0.5", "0.0", "1.0"),
+            ("mc_seed", seed_val, seed_val, seed_val),
+            ("mc_counter", "0", "0", "0"),
+            ("mc_channel", "0", "0", "0"),
+        ):
+            if name not in existing_mc:
+                mc_sym = _mc_sym(name, value, lo, hi)
+                mc_symbols.append(mc_sym)
+                up = parse_unit_checked("1")
+                parsed_unit_objs[name] = up
+                sym_units[name] = NodeUnit(dim=up.dim, scale=up.scale, offset=up.offset, kind=up.kind)
+        blueprint = blueprint.model_copy(update={"symbols": mc_symbols})
+
+    symbol_decls: list[SymbolDecl] = []
+    family_state_names = {f.state_name for f in blueprint.families}
     symbol_decls: list[SymbolDecl] = []
     family_state_names = {f.state_name for f in blueprint.families}
     sym_numeric_values: dict[str, float] = {}
@@ -513,7 +564,7 @@ def lower_to_sciir(
             unit_conversions.append({"target": t, "factors": ", ".join(c.factor for c in rew.conversions)})
 
     for tgt, grp in analysis.groups.items():
-        if grp.form not in ("ode", "implicit_residual", "fixed_point_map"):
+        if grp.form not in ("ode", "implicit_residual", "fixed_point_map", "discrete_recurrence", "monte_carlo_estimand"):
             continue
         combined = _combine_regime_group(grp)
         if grp.form == "ode":
@@ -531,8 +582,11 @@ def lower_to_sciir(
         elif grp.form == "implicit_residual":
             sem = "RESIDUAL"
             eff_target = None
-        else:
+        elif grp.form in ("fixed_point_map", "discrete_recurrence"):
             sem = "MAP"
+            eff_target = sym_units.get(tgt)
+        else:
+            sem = "ASSIGN"
             eff_target = sym_units.get(tgt)
         try:
             rew = rewrite_expression_units(combined, eff_target, sym_units, render_dialect="sci_text")

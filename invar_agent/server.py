@@ -1466,6 +1466,16 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
             f"# Research Planning Outcome ({outcome_status})\n\nPrompt: {question[:400]}\n",
             encoding="utf-8",
         )
+        nl_report = diag.get("nl_report")
+        if nl_report is None:
+            nl_report = next(
+                (item.get("nl_report") for item in diag.get("attempts", []) if isinstance(item, dict) and item.get("nl_report") is not None),
+                None,
+            )
+        if nl_report is not None:
+            (vault_dir / "nl_compile_report.json").write_text(
+                json.dumps(nl_report, indent=2, sort_keys=True, default=str), encoding="utf-8"
+            )
         meta = {
             "run_id": run_uid,
             "kind": "planning",
@@ -1836,6 +1846,16 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                         )),
                         encoding="utf-8",
                     )
+                    nl_report = detail.get("nl_report")
+                    if nl_report is None:
+                        nl_report = next(
+                            (item.get("nl_report") for item in detail.get("attempts", []) if isinstance(item, dict) and item.get("nl_report") is not None),
+                            None,
+                        )
+                    if nl_report is not None:
+                        (vault_dir / "nl_compile_report.json").write_text(
+                            json.dumps(nl_report, indent=2, sort_keys=True, default=str), encoding="utf-8"
+                        )
                     write_vault_manifest(
                         vault_dir,
                         run_id=diag_run_uid,
