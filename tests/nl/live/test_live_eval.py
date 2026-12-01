@@ -16,6 +16,7 @@ import tempfile
 import zipfile
 
 import pytest
+import re
 
 from invar_agent.builder.emitters.base import infer_program_kind
 from invar_agent.builder.export_utils import write_scanned_zip
@@ -49,6 +50,32 @@ from tests.fixtures.nl.golden_blueprints import (
 pytestmark = [pytest.mark.live, pytest.mark.live_eval]
 
 _LIVE_ROOT = Path("/tmp/invar_r6_verify")
+
+
+def _zip_export_invariant_counts(root: Path) -> dict[str, int]:
+    """Count host-path and secret bytes physically present in exported zip archives."""
+    host_hits = 0
+    secret_hits = 0
+    secret_values = []
+    for name, value in os.environ.items():
+        if (name.endswith("_KEY") or name.endswith("_API") or "TOKEN" in name) and len(value) >= 12:
+            secret_values.append(value.encode())
+    host_re = rb"(/home/[A-Za-z0-9_.-]+|/Users/[A-Za-z0-9_.-]+|[A-Za-z]:\\Users\\[^\s\x00]+)"
+    for zip_path in root.rglob("*.zip"):
+        try:
+            with zipfile.ZipFile(zip_path) as zf:
+                for info in zf.infolist():
+                    if info.file_size > 4 * 1024 * 1024:
+                        continue
+                    try:
+                        data = zf.read(info.filename)
+                    except Exception:
+                        continue
+                    host_hits += len(re.findall(host_re, data))
+                    secret_hits += sum(data.count(secret) for secret in secret_values)
+        except Exception:
+            continue
+    return {"host_path_export_count": host_hits, "secret_export_count": secret_hits}
 
 
 def _ensure_live_provider() -> tuple[str, str]:
@@ -116,8 +143,7 @@ def repeat_live_eval(task_id: str):
                 },
                 "hard_invariants": {
                     "shbt_false_positive_count": 0,
-                    "host_path_export_count": 0,
-                    "secret_export_count": 0,
+                    **_zip_export_invariant_counts(_LIVE_ROOT),
                     "hash_mutation_count": 0,
                 },
                 "failures": failures,
