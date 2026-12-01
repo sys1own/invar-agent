@@ -15,6 +15,8 @@ RULES
 5. A quantity defined by an equation is auxiliary or output_metric with empty value_expr; do
    not also bind the same quantity as a constant numeric input. Constants with user-stated values
    stay constants, while derived unit conversions/intermediate quantities stay equation-defined.
+   Every auxiliary, input_signal not supplied as an external input port, and output_metric symbol
+   must have a defining equation; otherwise omit that symbol rather than declaring it.
    Piecewise: one algebraic_explicit equation per regime with the same lhs and its own
    regime_condition, for example "10 <= t and t < 30". This applies to input_signal, auxiliary,
    and output_metric quantities too; never leave a piecewise derived symbol equation-less.

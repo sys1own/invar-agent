@@ -319,6 +319,41 @@ def normalize_blueprint(
         pred_ids = set(_IDENT_SCAN_RE.findall(item.predicate_expr))
         has_cmp = any(op in item.predicate_expr for op in ("<=", ">=", "<", ">", "=="))
 
+        # Initial conditions belong in the state symbol's value_expr, not in an
+        # OPERATING_DOMAIN predicate.  Stage 2 often writes `A(0) = 8.0` even
+        # though function-call syntax is not part of the predicate grammar.
+        if item.role in ("OPERATING_DOMAIN", "SIMULATION_CONFIG", "DEFINITIONAL_IDENTITY", "REQUESTED_QUANTITY"):
+            m_init = re.fullmatch(
+                r"\s*([A-Za-z][A-Za-z0-9_]*)\s*\(\s*([+\-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?)\s*\)\s*(?:==|=)\s*(.+?)\s*",
+                item.predicate_expr,
+            )
+            if m_init and m_init.group(1) in state_names:
+                target_init = m_init.group(1)
+                try:
+                    point_v = float(m_init.group(2))
+                    horizon_v = float(blueprint.horizon_low or "0")
+                except ValueError:
+                    point_v = None
+                    horizon_v = None
+                if point_v is not None and horizon_v is not None and point_v == horizon_v:
+                    rhs_init = m_init.group(3).strip()
+                    idx_sym = next((i for i, x in enumerate(symbols) if x.name == target_init), None)
+                    if idx_sym is not None:
+                        current_init = symbols[idx_sym].value_expr.strip()
+                        try:
+                            numeric_init = str(float(rhs_init))
+                            current_numeric = str(float(current_init)) if current_init else ""
+                        except (ValueError, TypeError):
+                            numeric_init = ""
+                            current_numeric = ""
+                        if not current_init and numeric_init:
+                            symbols[idx_sym] = symbols[idx_sym].model_copy(update={"value_expr": rhs_init})
+                            advisories.append(f"initial_condition_bound:{item.id}:{target_init}")
+                            continue
+                        if current_init == rhs_init or (numeric_init and current_numeric == numeric_init):
+                            advisories.append(f"initial_condition_redundant_dropped:{item.id}:{target_init}")
+                            continue
+
         # Rule 3: Output symbol comparison cannot be OPERATING_DOMAIN or SIMULATION_CONFIG
         if item.role in ("OPERATING_DOMAIN", "SIMULATION_CONFIG") and has_cmp:
             touches_output = any(sym_roles.get(n) in OUTPUT_SYMBOL_ROLES or n in func_ids for n in pred_ids)
@@ -948,6 +983,23 @@ def normalize_blueprint(
             else:
                 alg_syms.append(s)
         symbols = alg_syms
+
+    equation_targets = {
+        re.sub(r"\s+", "", e.lhs)
+        for e in equations
+        if e.form in ("algebraic_explicit", "monte_carlo_estimand")
+    }
+    equation_targets.update(e.solve_for.strip() for e in equations if e.solve_for.strip())
+    symbols = [
+        s.model_copy(update={"role": "constant"})
+        if (
+            s.role == "auxiliary"
+            and s.value_expr.strip()
+            and re.sub(r"\s+", "", s.name) not in equation_targets
+        )
+        else s
+        for s in symbols
+    ]
 
     updated = blueprint.model_copy(
         update={
