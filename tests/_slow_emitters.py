@@ -24,3 +24,9 @@ def slow_emitters() -> EmitterRegistry:
     for name in ("kernel", "hybrid_compute", "workbench", "executable_paper", "calibration", "receipts"):
         reg.register(name, _sleep_forever_emit)
     return reg
+
+
+class EchoWorker:
+    def echo(self, value: int, delay: float) -> int:
+        time.sleep(delay)
+        return value
