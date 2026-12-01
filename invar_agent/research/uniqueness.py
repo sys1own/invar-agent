@@ -274,8 +274,41 @@ def _normalized_residual(node, oriented=True):
         return _canonical_arithmetic(node)
 
 
+def _box_implies(node, box):
+    def extent(term):
+        if isinstance(term, ast.Name) and term.id in box:
+            return tuple(Fraction(v) for v in box[term.id])
+        value = m._fraction(term)
+        return None if value is None else (value, value)
+
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        return all(_box_implies(part, box) for part in node.values)
+    if isinstance(node, ast.Constant):
+        return node.value is True
+    if not isinstance(node, ast.Compare):
+        return False
+    for left, op, right in zip([node.left, *node.comparators], node.ops, node.comparators):
+        if isinstance(op, (ast.Gt, ast.GtE)):
+            left, right = right, left
+        a, b = extent(left), extent(right)
+        if a is None or b is None:
+            return False
+        if isinstance(op, (ast.Lt, ast.Gt)):
+            proved = a[1] < b[0]
+        elif isinstance(op, (ast.LtE, ast.GtE)):
+            proved = a[1] <= b[0]
+        elif isinstance(op, ast.Eq):
+            proved = a[0] == a[1] == b[0] == b[1]
+        else:
+            proved = False
+        if not proved:
+            return False
+    return True
+
+
 class CanonicalSignatureEngine:
-    def compute_cds(self, ihcg: m.IhcgGraph, uast: Mapping[str, Any], verdict: m.EpistemicVerdict) -> CdsTriplet:
+    def compute_cds(self, ihcg: m.IhcgGraph, uast: Mapping[str, Any], verdict: m.EpistemicVerdict, *,
+                    _duplicate_comparison: bool = False) -> CdsTriplet:
         ihcg.assert_sealed(); deadline = time.monotonic()+20
         residuals = _residuals(ihcg, uast)
         tags = {}
@@ -297,12 +330,16 @@ class CanonicalSignatureEngine:
             tags[slot.symbol] = dict(role=slot.role, si_dim=list(slot.si_dim), semantic_tag=slot.semantic_tag,
                                      unit_scale=list(scale), positive=ihcg.omega[slot.symbol][0] > 0 or (ihcg.omega[slot.symbol][0] >= 0 and slot.symbol in strictly_positive),
                                      domain=list(ihcg.omega[slot.symbol]))
+        assumptions = [
+            expr for expr in ihcg.environmental_assumptions
+            if not _duplicate_comparison or not _box_implies(m._parse(expr), ihcg.omega)
+        ]
         model = _native_canonical(_tagged(residuals, tags))
         claims = [o.expression for o in ihcg.obligations if o.obligation_class == "HYPOTHESIS_TARGET"]
         governing = [e.expression for e in ihcg.equations.values() if isinstance(m._parse(e.expression), (ast.BoolOp, ast.UnaryOp, ast.Call)) and any(isinstance(n, ast.Compare) for n in ast.walk(m._parse(e.expression)))
                      or isinstance(m._parse(e.expression), ast.Compare) and any(not isinstance(op, ast.Eq) for op in m._parse(e.expression).ops)]
         comparison_residuals = []
-        for claim in [*claims, *ihcg.environmental_assumptions]:
+        for claim in [*claims, *assumptions]:
             for node in ast.walk(m._parse(claim)):
                 if isinstance(node, ast.Compare):
                     for a, b in zip([node.left, *node.comparators], node.comparators):
@@ -325,7 +362,7 @@ class CanonicalSignatureEngine:
                 if symbol in equation["symbols"]: equation["symbols"][symbol]["semantic_tag"] = marker
             colors[symbol] = (not tags[symbol]["positive"], _native_canonical(rooted), m._json({k: v for k, v in tags[symbol].items() if k not in {"unit_scale", "domain"}}))
         referenced_symbols = set()
-        for expr_text in [*residuals, *comparison_residuals, *claims, *governing, *ihcg.environmental_assumptions]:
+        for expr_text in [*residuals, *comparison_residuals, *claims, *governing, *assumptions]:
             referenced_symbols.update(m._variables(m._parse(expr_text)))
         for eq in ihcg.equations.values():
             referenced_symbols.update(m._variables(m._parse(eq.expression)))
@@ -380,12 +417,26 @@ class CanonicalSignatureEngine:
                 return m._and(parts)
             normalized_claims = tuple(sorted(predicate(m._parse(expr)) for expr in claims))
             normalized_governing = tuple(sorted(predicate(m._parse(expr)) for expr in governing))
-            environment = tuple(sorted(predicate(m._parse(expr)) for expr in ihcg.environmental_assumptions if expr != "True"))
+            environment = tuple(sorted(predicate(m._parse(expr)) for expr in assumptions if expr != "True"))
             chart = m._json({"model": normalized_model, "basis": basis, "tags": [{k: v for k, v in tags[s].items() if k not in {"unit_scale", "domain"}} for s in order]})
             domain = _pi_domain(ihcg, tags, order, pivots, free, basis, chart, environment)
             key = (normalized_model, evolution, normalized_governing, normalized_claims, domain.model_dump_json())
-            if best is None or key < best[0]: best = key, normalized_claims, domain, normalized_governing, evolution
-        _, normalized_claims, domain, normalized_governing, evolution = best
+            if _duplicate_comparison and (best is None or key <= best[0]):
+                names = {name: f"slot{i:02}" for i, name in enumerate(order)}
+                class Rename(ast.NodeTransformer):
+                    def __init__(self, mapping):
+                        self.mapping = mapping
+
+                    def visit_Name(self, node):
+                        return ast.Name(id=self.mapping.get(node.id, node.id), ctx=node.ctx)
+                rename = Rename(names)
+                renamed = [ast.unparse(rename.visit(m._parse(expr))) for expr in residuals]
+                native = _native_canonical(_tagged(renamed, {names[s]: tag for s, tag in tags.items()}))
+                if best is None or (key, native) < best[:2]:
+                    best = key, native, normalized_claims, domain, normalized_governing, evolution
+            elif not _duplicate_comparison and (best is None or key < best[0]):
+                best = key, model, normalized_claims, domain, normalized_governing, evolution
+        _, model, normalized_claims, domain, normalized_governing, evolution = best
         if normalized_governing: model = m._json({"native_system": model, "governing_predicates": normalized_governing})
         if evolution: model = m._json({"native_system":model,"evolution":evolution})
         claim = m._json({"predicates": normalized_claims})
@@ -647,3 +698,48 @@ def load_verified_vault_entries(vault) -> tuple[VaultEntry, ...]:
         entries.append(VaultEntry(run_id=certificate.run_id, cds=cds, verdict=certificate.epistemic_verdict,
                                  epsilon_total=total, epsilon_disc=disc))
     return tuple(entries)
+
+
+def find_archived_duplicate(graph, formal_uast, candidate, verdict, vault, entries):
+    """Compare old signed entries under current canonicalization, without admitting extensions."""
+    from ..schemas.research import ResearchBlueprint
+    from .epistemic import compile_blueprint_ihcg, parse_run_certificate
+    from .vault import verify_vault_manifest
+
+    eligible = [entry for entry in entries if entry.verdict == verdict
+                and entry.cds.equation_count == candidate.equation_count
+                and entry.cds.stage_count == candidate.stage_count
+                and json.loads(entry.cds.domain_and_verdict)["quantifier"] == graph.quantifier_mode]
+    if not eligible:
+        return None
+    engine = CanonicalSignatureEngine()
+    try:
+        normalized = engine.compute_cds(graph, formal_uast, verdict, _duplicate_comparison=True)
+    except CanonicalizationError:
+        return None
+    for entry in sorted(eligible, key=lambda item: item.run_id):
+        directory = vault.run_dir(entry.run_id)
+        try:
+            if verify_vault_manifest(directory)["run_id"] != entry.run_id:
+                continue
+            cert = parse_run_certificate((directory / "meaningfulness_certificate.json").read_text(encoding="utf-8"))
+            if (not isinstance(cert, m.MeaningfulnessCertificate) or cert.run_id != entry.run_id
+                    or cert.epistemic_verdict != entry.verdict
+                    or cert.uniqueness_audit.cds_full_hash != entry.cds.full_hash):
+                continue
+            blueprint = ResearchBlueprint.model_validate_json((directory / "blueprint.json").read_text(encoding="utf-8"))
+            graph = compile_blueprint_ihcg(blueprint, stage=entry.cds.stage_count)
+            if graph is None or graph.h_ihcg != cert.ihcg_anchor.ihcg_digest:
+                continue
+            signature = engine.compute_cds(graph, {
+                "equation_form": "assignment",
+                "symbol_metadata": {slot.symbol: {"unit_scale": slot.unit_scale} for slot in graph.slots},
+            }, verdict, _duplicate_comparison=True)
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        if signature.full_hash == normalized.full_hash:
+            return VaultUniquenessAudit(
+                passed=False, vault_class="EXACT_ALGEBRAIC_DUPLICATE",
+                related_run_id=f"@research:{entry.run_id}", failure_reason="EXACT_ALGEBRAIC_DUPLICATE",
+            )
+    return None

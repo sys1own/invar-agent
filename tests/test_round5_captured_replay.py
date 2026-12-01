@@ -1,15 +1,27 @@
 """Offline replays of the DeepSeek checkpoint."""
 
 import json
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
 from invar_agent.ir.staged_synthesizer import StagedSciIRSynthesizer
-from invar_agent.research.claim_ledger import extract_claim_ledger, verify_claim_fidelity
+from invar_agent.research import meaningfulness as m
+from invar_agent.research.claim_ledger import (
+    extract_claim_ledger,
+    verify_claim_fidelity,
+)
+from invar_agent.research.epistemic import compile_blueprint_ihcg
 from invar_agent.research.formalization import FormalizationError
 from invar_agent.research.planner import generate_plan_with_feasibility
 from invar_agent.research.state_machine import ResearchStateMachine
+from invar_agent.research.uniqueness import (
+    CanonicalSignatureEngine,
+    find_archived_duplicate,
+    load_verified_vault_entries,
+)
+from invar_agent.research.vault import ResearchVaultManager, write_vault_manifest
 
 
 def captured(case):
@@ -102,6 +114,56 @@ async def test_r5_9b_composite_extremum_requests_repair_before_falling_back():
     assert staged.pass2_attempts == 2
     assert "TRAJECTORY_EXPRESSION_UNSUPPORTED" in seen[-1][0][-1]["content"]
     assert staged.sealed.ir.obligations[0].provenance.quote in replay["prompt"]
+
+
+async def test_r5_9b_shared_capture_reaches_gate7_duplicate(tmp_path):
+    replay = captured("r5-9b-shared")
+    prior = replay["prior"]
+    verdict = m.EpistemicVerdict.VERIFIED_FALSIFICATION
+    vault = ResearchVaultManager(tmp_path)
+    run_id = prior["certificate"]["run_id"]
+    directory = vault.run_dir(run_id)
+    directory.mkdir(parents=True)
+    for filename, contents in (
+        ("blueprint.json", prior["blueprint"]),
+        ("meaningfulness_certificate.json", prior["certificate"]),
+        ("metadata.json", {"run_id": run_id, "canonical_signature": prior["signature"],
+                           "meaningfulness_certificate": prior["certificate"], "status": verdict.value}),
+    ):
+        (directory / filename).write_text(json.dumps(contents), encoding="utf-8")
+    (directory / "report.md").write_text("# Archived trial", encoding="utf-8")
+    (directory / "unified_module.py").write_text("", encoding="utf-8")
+    write_vault_manifest(directory, run_id=run_id, epistemic_verdict=verdict.value, status=verdict.value)
+    entries = load_verified_vault_entries(vault)
+    assert [entry.run_id for entry in entries] == [run_id]
+
+    async def interpreter(_prompt):
+        return replay["responses"][0]["response"]
+
+    plan = await generate_plan_with_feasibility(
+        replay["prompt"], llm_complete=interpreter,
+        staged_llm_call=staged_provider(replay, []), fallback=False,
+    )
+    blueprint = plan["blueprint"]
+    graph = compile_blueprint_ihcg(blueprint)
+    signature = CanonicalSignatureEngine().compute_cds(graph, {"equation_form": "assignment"}, verdict)
+    assert signature.model_hash != prior["signature"]["model_hash"]
+    result = await ResearchStateMachine(tmp_path).run(blueprint)
+    assert result.epistemic_verdict == "INCONCLUSIVE_UNVERIFIED"
+    audit = result.meaningfulness_certificate.uniqueness_audit
+    assert not audit.passed
+    assert audit.vault_class == "EXACT_ALGEBRAIC_DUPLICATE"
+    assert audit.related_run_id == f"@research:{run_id}"
+
+    formal = {"equation_form": "assignment"}
+    assert find_archived_duplicate(graph, formal, signature, verdict, vault, ()) is None
+    pack = deepcopy(blueprint.ihcg_evidence)
+    pack["evidence"]["environmental_assumptions"].append("R >= 0.3")
+    restricted = compile_blueprint_ihcg(blueprint.model_copy(update={"ihcg_evidence": pack}))
+    restricted_signature = CanonicalSignatureEngine().compute_cds(restricted, formal, verdict)
+    assert find_archived_duplicate(restricted, formal, restricted_signature, verdict, vault, entries) is None
+    (directory / "blueprint.json").write_text("{}", encoding="utf-8")
+    assert find_archived_duplicate(graph, formal, signature, verdict, vault, entries) is None
 
 
 async def test_r5_4b_captured_boundary_survives_compute_misclassification():

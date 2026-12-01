@@ -50,7 +50,7 @@ from .falsification import (MarginSpec, WitnessEvaluation, certify_phase_boundar
     run_mode2b_exhaustive_refutation)
 from .uniqueness import (CanonicalSignatureEngine, ReferenceRegistry,
     check_intra_vault_uniqueness, check_reference_nontriviality,
-    combine_uniqueness_audits, load_verified_vault_entries, si_error_budgets)
+    combine_uniqueness_audits, find_archived_duplicate, load_verified_vault_entries, si_error_budgets)
 
 
 TRUST_BOUNDARY = (
@@ -317,9 +317,12 @@ def evaluate_execution(blueprint, graph, evidence, *, executable_digest, vault, 
             elif action == "RUN_SIGNIFICANCE_AND_UNIQUENESS_GATE": verdict = m.EpistemicVerdict.VERIFIED_DISCOVERY
     signature = CanonicalSignatureEngine().compute_cds(graph, evidence.formal_uast, verdict)
     disc_si,total_si = si_error_budgets(graph,fidelity.epsilon_disc,fidelity.epsilon_total)
-    novel = check_intra_vault_uniqueness(signature, graph, verdict, load_verified_vault_entries(vault),
+    vault_entries = load_verified_vault_entries(vault)
+    novel = check_intra_vault_uniqueness(signature, graph, verdict, vault_entries,
         epsilon_disc=disc_si, epsilon_total=total_si, active_audit=evidence.identifiability,
         significance_audit=significance, compared_run_id=evidence.compared_run_id)
+    if novel.vault_class in {None, "NOVEL_INDEPENDENT"}:
+        novel = find_archived_duplicate(graph, evidence.formal_uast, signature, verdict, vault, vault_entries) or novel
     reference = check_reference_nontriviality(signature, graph, verdict, ReferenceRegistry(), significance_audit=significance,active_audit=evidence.identifiability)
     uniqueness = m.UniquenessAudit(passed=novel.passed and reference.passed, cds_model_hash=signature.model_hash,
         cds_claim_hash=signature.claim_hash, cds_full_hash=signature.full_hash, vault_class=novel.vault_class,
