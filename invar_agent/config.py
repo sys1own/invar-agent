@@ -126,7 +126,7 @@ def _parse_tier_env(value: str, provider: str, tier: str) -> Optional[str]:
 
 
 def load_file_config(path: Optional[str | Path] = None) -> Dict[str, Any]:
-    """Load the optional JSON file config (``tier_models`` section)."""
+    """Load the optional JSON file config (``tier_models``, ``provider_capabilities``, ``nl_routing``)."""
     config_path = Path(path) if path else Path(os.environ.get("INVAR_CONFIG_PATH", DEFAULT_CONFIG_PATH))
     try:
         if not config_path.is_file():
@@ -135,6 +135,18 @@ def load_file_config(path: Optional[str | Path] = None) -> Dict[str, Any]:
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
+
+
+def load_provider_capabilities_overrides(path: Optional[str | Path] = None) -> Dict[str, Any]:
+    cfg = load_file_config(path)
+    section = cfg.get("provider_capabilities")
+    return dict(section) if isinstance(section, dict) else {}
+
+
+def load_nl_routing_overrides(path: Optional[str | Path] = None) -> Dict[str, Any]:
+    cfg = load_file_config(path)
+    section = cfg.get("nl_routing")
+    return dict(section) if isinstance(section, dict) else {}
 
 
 def _file_config_model(file_config: Dict[str, Any], provider: str, tier: str) -> Optional[str]:

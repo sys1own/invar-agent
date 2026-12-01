@@ -16,7 +16,7 @@ def blueprint(identifier,archetype,slots,domain,equations,claim,code,initial,mec
         ihcg_evidence=dict(archetype=archetype,domain=domain,evidence=dict(
             slots=[dict(symbol=s[0],role=s[1],slot_idx=i,si_dim=[0]*7,**(dict(stochastic_role=s[2]) if len(s)>2 else {})) for i,s in enumerate(slots)],
             equations={k:dict(si_dim=[0]*7,**v) for k,v in equations.items()},environmental_assumptions=[],
-            obligations=[dict(id="h",expression=claim,obligation_class="HYPOTHESIS_TARGET",prompt_quote=claim,prompt_span=[start,start+len(claim)])],
+            obligations=[dict(id="h",expression=claim,obligation_class="HYPOTHESIS_TARGET",prompt_quote=claim,prompt_span=[start,start+len(claim)], provenance=dict(origin="USER_PROMPT", span=[start,start+len(claim)], quote=claim))],
             quantifier_mode="EXISTS",mechanism_parameters=[mechanism],mc_difference_bounds=[-150,150] if archetype == "MONTE_CARLO" else None)),
         contracts=[dict(contract_id="kernel",target_backend="cpp",initial_state=initial,dt=.1,steps=1,
             invariants=[dict(variable_name=claim.split()[0],assertion=claim)])],max_feedback_rounds=1)

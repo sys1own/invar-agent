@@ -1,0 +1,655 @@
+{
+  "prompt": "In a series RLC circuit, start with zero capacitor voltage and zero current, apply a constant 1 V source at t=0, and use L=1 H and C=1 F. For R in [0.2,1.0] ohm, is the peak capacitor voltage <= 1.25 V over the first 12 seconds for every R? If not, identify a counterexample and estimate the resistance where the peak crosses 1.25 V.",
+  "responses": [
+    {
+      "phase": "blueprint_planning",
+      "request": {
+        "max_tokens": 8192,
+        "messages": [
+          {
+            "role": "user"
+          }
+        ]
+      },
+      "response": "{\"feasibility\": {\"verdict\": \"OPTIMAL_DIRECT\", \"rationale\": \"Series RLC step-response peak capacitor voltage under a 1 V DC source is governed by the standard linear ODE L*di/dt = Vs - R*i - vC, C*dvC/dt = i. The requested universal claim over R in [0.2,1.0] ohm with a counterexample search and crossing resistance estimate is directly falsifiable by deterministic numerical integration (RK4) and a bounded R-sweep.\", \"violated_boundary\": null, \"reformulation\": null, \"questions\": [], \"missing_fields\": []}, \"question_kind\": \"MIXED\", \"blueprint\": {\"blueprint_id\": \"series_rlc_peak_vc\", \"title\": \"Series RLC DC Step-Response Peak Capacitor Voltage vs Resistance\", \"falsifiable_hypothesis\": \"For the series RLC circuit with L=1 H, C=1 F driven by a constant 1 V source from zero initial capacitor voltage and zero current, the peak capacitor voltage over t in [0,12] s is <= 1.25 V for every R in [0.2,1.0] ohm.\", \"search_queries\": [\"series RLC step response\", \"underdamped RLC overshoot\", \"capacitor voltage overshoot resistance\", \"RLC transient peak voltage\", \"second order circuit step response\"], \"target_research_stages\": 3, \"stage_objectives\": [\"Stage 1: integrate the series RLC step response for a representative underdamped R and verify state finiteness, energy bound, and peak tracking.\", \"Stage 2: sweep R over [0.2,1.0] ohm and detect whether any R violates the 1.25 V peak ceiling, recording the worst-case maximal peak.\", \"Stage 3: bisection-search the crossing resistance where the peak capacitor voltage equals 1.25 V and report it.\"], \"contracts\": [{\"contract_id\": \"c1_single_R_step_response\", \"target_backend\": \"cpp\", \"timeout_seconds\": 60, \"invariants\": [{\"variable_name\": \"peak_vc_V\", \"assertion\": \"state[7] >= 0.0\", \"tolerance\": 1e-9}, {\"variable_name\": \"peak_vc_V\", \"assertion\": \"state[7] <= 3.0\", \"tolerance\": 1e-6}, {\"variable_name\": \"vC_V\", \"assertion\": \"state[1] >= 0.0\", \"tolerance\": 1e-9}, {\"variable_name\": \"energy_J\", \"assertion\": \"state[6] <= 2.0\", \"tolerance\": 1e-6}, {\"variable_name\": \"peak_vc_V\", \"assertion\": \"state[7] >= state[1] - 1e-9\", \"tolerance\": 1e-9}], \"max_memory_mb\": 128, \"initial_values\": {\"time_s\": 0.0, \"R_ohm\": 0.2, \"L_H\": 1.0, \"C_F\": 1.0, \"Vs_V\": 1.0, \"vC_V\": 0.0, \"iL_A\": 0.0, \"energy_J\": 0.0, \"peak_vc_V\": 0.0, \"R_hi_ohm\": 1.0}, \"initial_state\": [0.0, 0.0, 0.0, 0.2, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0], \"dt\": 0.001, \"steps\": 12000}, {\"contract_id\": \"c2_resistance_sweep_peak\", \"target_backend\": \"cpp\", \"timeout_seconds\": 90, \"invariants\": [{\"variable_name\": \"worst_peak_vc_V\", \"assertion\": \"state[8] >= 0.0\", \"tolerance\": 1e-9}, {\"variable_name\": \"worst_peak_vc_V\", \"assertion\": \"state[8] <= 3.0\", \"tolerance\": 1e-6}, {\"variable_name\": \"vC_V\", \"assertion\": \"state[1] >= 0.0\", \"tolerance\": 1e-9}, {\"variable_name\": \"energy_J\", \"assertion\": \"state[6] <= 2.0\", \"tolerance\": 1e-6}], \"max_memory_mb\": 128, \"initial_values\": {\"time_s\": 0.0, \"R_ohm\": 0.2008333, \"L_H\": 1.0, \"C_F\": 1.0, \"Vs_V\": 1.0, \"vC_V\": 0.0, \"iL_A\": 0.0, \"energy_J\": 0.0, \"peak_vc_V\": 0.0, \"R_hi_ohm\": 1.0}, \"initial_state\": [0.0, 0.0, 0.0, 0.2008333, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0], \"dt\": 0.001, \"steps\": 12000}, {\"contract_id\": \"c3_crossing_resistance_search\", \"target_backend\": \"cpp\", \"timeout_seconds\": 90, \"invariants\": [{\"variable_name\": \"crossing_R_ohm\", \"assertion\": \"state[9] >= 0.2\", \"tolerance\": 1e-6}, {\"variable_name\": \"crossing_R_ohm\", \"assertion\": \"state[9] <= 1.0\", \"tolerance\": 1e-6}, {\"variable_name\": \"peak_vc_V\", \"assertion\": \"state[7] >= 0.0\", \"tolerance\": 1e-9}], \"max_memory_mb\": 128, \"initial_values\": {\"time_s\": 0.0, \"R_ohm\": 0.6, \"L_H\": 1.0, \"C_F\": 1.0, \"Vs_V\": 1.0, \"vC_V\": 0.0, \"iL_A\": 0.0, \"energy_J\": 0.0, \"peak_vc_V\": 0.0, \"R_hi_ohm\": 1.0}, \"initial_state\": [0.0, 0.0, 0.0, 0.6, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0], \"dt\": 0.001, \"steps\": 12000}], \"code_template\": \"import math\\n\\nV_IDX = 0\\ni_IDX = 1\\nt_IDX = 2\\nR_IDX = 3\\nL_IDX = 4\\nC_IDX = 5\\nVS_IDX = 6\\nE_IDX = 7\\nPEAK_IDX = 8\\nWORST_IDX = 9\\nCROSS_IDX = 10\\n\\ndef _peak_for_R(R, L, C, Vs, dt, nsteps):\\n    v = 0.0\\n    i = 0.0\\n    pk = 0.0\\n    t = 0.0\\n    k = 0\\n    while k < nsteps:\\n        dv1 = i / C\\n        di1 = (Vs - R * i - v) / L\\n        v2 = v + 0.5 * dt * dv1\\n        i2 = i + 0.5 * dt * di1\\n        dv2 = i2 / C\\n        di2 = (Vs - R * i2 - v2) / L\\n        v3 = v + 0.5 * dt * dv2\\n        i3 = i + 0.5 * dt * di2\\n        dv3 = i3 / C\\n        di3 = (Vs - R * i3 - v3) / L\\n        v4 = v + dt * dv3\\n        i4 = i + dt * di3\\n        dv4 = i4 / C\\n        di4 = (Vs - R * i4 - v4) / L\\n        v = v + (dt / 6.0) * (dv1 + 2.0 * dv2 + 2.0 * dv3 + dv4)\\n        i = i + (dt / 6.0) * (di1 + 2.0 * di2 + 2.0 * di3 + di4)\\n        if v > pk:\\n            pk = v\\n        t = t + dt\\n        k = k + 1\\n    return pk\\n\\ndef simulation_step(buf, dt):\\n    R = buf.data[R_IDX]\\n    L = buf.data[L_IDX]\\n    C = buf.data[C_IDX]\\n    Vs = buf.data[VS_IDX]\\n    v = buf.data[V_IDX]\\n    i = buf.data[i_IDX]\\n    dv1 = i / C\\n    di1 = (Vs - R * i - v) / L\\n    v2 = v + 0.5 * dt * dv1\\n    i2 = i + 0.5 * dt * di1\\n    dv2 = i2 / C\\n    di2 = (Vs - R * i2 - v2) / L\\n    v3 = v + 0.5 * dt * dv2\\n    i3 = i + 0.5 * dt * di2\\n    dv3 = i3 / C\\n    di3 = (Vs - R * i3 - v3) / L\\n    v4 = v + dt * dv3\\n    i4 = i + dt * di3\\n    dv4 = i4 / C\\n    di4 = (Vs - R * i4 - v4) / L\\n    vn = v + (dt / 6.0) * (dv1 + 2.0 * dv2 + 2.0 * dv3 + dv4)\\n    inew = i + (dt / 6.0) * (di1 + 2.0 * di2 + 2.0 * di3 + di4)\\n    buf.data[V_IDX] = vn\\n    buf.data[i_IDX] = inew\\n    buf.data[t_IDX] = buf.data[t_IDX] + dt\\n    en = 0.5 * C * vn * vn + 0.5 * L * inew * inew\\n    buf.data[E_IDX] = en\\n    if vn > buf.data[PEAK_IDX]:\\n        buf.data[PEAK_IDX] = vn\\n    nsteps = 12000\\n    pk = _peak_for_R(R, L, C, Vs, 0.001, nsteps)\\n    buf.data[PEAK_IDX] = pk\\n    if pk > buf.data[WORST_IDX]:\\n        buf.data[WORST_IDX] = pk\\n    lo = 0.2\\n    hi = 1.0\\n    m = 0\\n    while m < 20:\\n        mid = 0.5 * (lo + hi)\\n        pm = _peak_for_R(mid, L, C, Vs, 0.001, nsteps)\\n        if pm > 1.25:\\n            lo = mid\\n        else:\\n            hi = mid\\n        m = m + 1\\n    buf.data[CROSS_IDX] = 0.5 * (lo + hi)\\n\", \"variable_map\": {\"vC_V\": 0, \"iL_A\": 1, \"time_s\": 2, \"R_ohm\": 3, \"L_H\": 4, \"C_F\": 5, \"energy_J\": 7, \"peak_vc_V\": 8, \"worst_peak_vc_V\": 9, \"crossing_R_ohm\": 10}, \"typed_slots\": [{\"symbol\": \"vC_V\", \"slot_idx\": 0, \"si_dim\": [0, 0, 0, 0, 0, 0, 0], \"role\": \"DYNAMIC_STATE\", \"bounds\": [0.0, 3.0]}, {\"symbol\": \"iL_A\", \"slot_idx\": 1, \"si_dim\": [0, 0, 0, 0, 1, 0, 0], \"role\": \"DYNAMIC_STATE\", \"bounds\": [-100.0, 100.0]}, {\"symbol\": \"time_s\", \"slot_idx\": 2, \"si_dim\": [0, 0, 0, 0, 0, 0, 1], \"role\": \"TIME_STEP\", \"bounds\": [0.0, 12.0]}, {\"symbol\": \"R_ohm\", \"slot_idx\": 3, \"si_dim\": [-2, 1, -3, 0, -2, 0, 0], \"role\": \"CONTROL_PARAM\", \"bounds\": [0.2, 1.0]}, {\"symbol\": \"L_H\", \"slot_idx\": 4, \"si_dim\": [-2, 1, -2, 0, 0, 0, 0], \"role\": \"CONTROL_PARAM\", \"bounds\": [1.0, 1.0]}, {\"symbol\": \"C_F\", \"slot_idx\": 5, \"si_dim\": [-2, -1, 4, 0, 2, 0, 0], \"role\": \"CONTROL_PARAM\", \"bounds\": [1.0, 1.0]}, {\"symbol\": \"energy_J\", \"slot_idx\": 7, \"si_dim\": [-2, 1, -2, 0, 0, 0, 0], \"role\": \"DERIVED_OBSERVABLE\", \"bounds\": [0.0, 2.0]}, {\"symbol\": \"peak_vc_V\", \"slot_idx\": 8, \"si_dim\": [0, 0, 0, 0, 0, 0, 0], \"role\": \"DERIVED_OBSERVABLE\", \"bounds\": [0.0, 3.0]}, {\"symbol\": \"worst_peak_vc_V\", \"slot_idx\": 9, \"si_dim\": [0, 0, 0, 0, 0, 0, 0], \"role\": \"DERIVED_OBSERVABLE\", \"bounds\": [0.0, 3.0]}, {\"symbol\": \"crossing_R_ohm\", \"slot_idx\": 10, \"si_dim\": [-2, 1, -3, 0, -2, 0, 0], \"role\": \"DERIVED_OBSERVABLE\", \"bounds\": [0.2, 1.0]}], \"constants\": {\"Vs_V\": {\"value\": 1.0, \"si_unit\": \"V\", \"si_dim\": [0, 0, 0, 0, 0, 0, 0]}}, \"assumptions_ledger\": [\"Series RLC governed by L di/dt = Vs - R i - vC, C dvC/dt = i.\", \"Initial conditions vC(0)=0, i(0)=0, constant source Vs=1 V applied at t=0.\", \"L=1 H, C=1 F exactly as stated; R swept over [0.2,1.0] ohm.\", \"Horizon 12 s realized by dt=0.001 s and 12000 steps.\", \"Peak tracking uses a running maximum; crossing resistance found by bisection on a fixed RK4 sub-integration.\"], \"max_feedback_rounds\": 3}}"
+    },
+    {
+      "phase": "sciir_pass1",
+      "request": {
+        "max_tokens": 4096,
+        "messages": [
+          {
+            "role": "system"
+          }
+        ]
+      },
+      "response": "{\n  \"rationale\": \"Series RLC circuit with a constant 1 V step input at t=0, zero initial capacitor voltage and zero initial inductor current. Underdamped response for small R; risk of capacitor voltage overshoot above 1.25 V. R is modeled as a control parameter to sweep over [0.2, 1.0] ohm. L=1 H and C=1 F are fixed constants, defining natural frequency w0=1 rad/s and critical damping at R=2 ohm, so the entire sweep range is underdamped. The peak voltage is a derived observable computed per parameter value.\",\n  \"ir_id\": \"rlc_series_step_peak_01\",\n  \"archetype\": \"PARAM_SWEEP\",\n  \"domain\": \"ENGINEERING_CTRL\",\n  \"symbols\": [\n    {\n      \"name\": \"v_C\",\n      \"display_symbol\": \"v_C\",\n      \"role\": \"STATE\",\n      \"slot_index\": 0,\n      \"dimension\": {\"unit_label\": \"V\"},\n      \"initial_or_default\": 0.0,\n      \"strictly_positive\": false,\n      \"description\": \"Capacitor voltage\"\n    },\n    {\n      \"name\": \"i\",\n      \"display_symbol\": \"i\",\n      \"role\": \"STATE\",\n      \"slot_index\": 1,\n      \"dimension\": {\"unit_label\": \"A\"},\n      \"initial_or_default\": 0.0,\n      \"strictly_positive\": false,\n      \"description\": \"Series current through inductor and capacitor\"\n    },\n    {\n      \"name\": \"R\",\n      \"display_symbol\": \"R\",\n      \"role\": \"CONTROL_PARAM\",\n      \"slot_index\": 0,\n      \"dimension\": {\"unit_label\": \"ohm\"},\n      \"initial_or_default\": 0.2,\n      \"domain\": {\"lo\": 0.2, \"hi\": 1.0},\n      \"strictly_positive\": true,\n      \"description\": \"Series resistance swept over [0.2, 1.0] ohm\"\n    },\n    {\n      \"name\": \"L\",\n      \"display_symbol\": \"L\",\n      \"role\": \"CONSTANT\",\n      \"slot_index\": 0,\n      \"dimension\": {\"unit_label\": \"ohm*s\"},\n      \"initial_or_default\": 1.0,\n      \"strictly_positive\": true,\n      \"description\": \"Inductance (1 H = 1 ohm*s)\"\n    },\n    {\n      \"name\": \"C\",\n      \"display_symbol\": \"C\",\n      \"role\": \"CONSTANT\",\n      \"slot_index\": 1,\n      \"dimension\": {\"unit_label\": \"s/ohm\"},\n      \"initial_or_default\": 1.0,\n      \"strictly_positive\": true,\n      \"description\": \"Capacitance (1 F = 1 s/ohm)\"\n    },\n    {\n      \"name\": \"V_s\",\n      \"display_symbol\": \"V_s\",\n      \"role\": \"CONSTANT\",\n      \"slot_index\": 2,\n      \"dimension\": {\"unit_label\": \"V\"},\n      \"initial_or_default\": 1.0,\n      \"strictly_positive\": true,\n      \"description\": \"Constant source voltage applied at t=0\"\n    },\n    {\n      \"name\": \"t_end\",\n      \"display_symbol\": \"t_end\",\n      \"role\": \"CONSTANT\",\n      \"slot_index\": 3,\n      \"dimension\": {\"unit_label\": \"s\"},\n      \"initial_or_default\": 12.0,\n      \"strictly_positive\": true,\n      \"description\": \"Simulation horizon for the peak search\"\n    },\n    {\n      \"name\": \"peak_v_C\",\n      \"display_symbol\": \"max v_C\",\n      \"role\": \"DERIVED_OBSERVABLE\",\n      \"slot_index\": 0,\n      \"dimension\": {\"unit_label\": \"V\"},\n      \"initial_or_default\": 0.0,\n      \"strictly_positive\": true,\n      \"description\": \"Maximum capacitor voltage over [0, t_end] for given R\"\n    }\n  ],\n  \"conservation_pools\": [],\n  \"assumptions_ledger\": [\n    {\n      \"id\": \"A1\",\n      \"statement\": \"Source is a unit step V_s=1 V applied at t=0; zero initial capacitor voltage and zero initial inductor current.\",\n      \"source\": \"USER_PROMPT\",\n      \"falsifiable_impact\": \"Different initial conditions or source waveform change the overshoot peak.\"\n    },\n    {\n      \"id\": \"A2\",\n      \"statement\": \"Components are ideal (no parasitic ESR/ESL); state equations are L di/dt = V_s - R i - v_C and C dv_C/dt = i.\",\n      \"source\": \"LLM_DOMAIN_DEFAULT\",\n      \"falsifiable_impact\": \"Parasitic ESR increases damping and could remove overshoot counterexamples.\"\n    },\n    {\n      \"id\": \"A3\",\n      \"statement\": \"R sweep bounds [0.2, 1.0] ohm; L=1 H, C=1 F fixed; horizon 12 s chosen as requested.\",\n      \"source\": \"USER_PROMPT\",\n      \"falsifiable_impact\": \"Wider R range may reveal more severe overshoot.\"\n    },\n    {\n      \"id\": \"A4\",\n      \"statement\": \"The peak is evaluated per parameter value; the PARAM_SWEEP archetype is appropriate since R is the swept independent control.\",\n      \"source\": \"LLM_DOMAIN_DEFAULT\",\n      \"falsifiable_impact\": \"If R were time-varying, archetype would change to ODE_PDE.\"\n    }\n  ]\n}"
+    },
+    {
+      "phase": "sciir_pass2",
+      "request": {
+        "max_tokens": 12288,
+        "messages": [
+          {
+            "role": "system"
+          }
+        ]
+      },
+      "response": "{\"rationale\": \"Model the ideal series RLC with a constant unit step applied at t=0 and zero initial conditions: L di/dt = V_s - R i - v_C and C dv_C/dt = i. Since the sweep is over R, peak_v_C is the per-parameter trajectory maximum of the differentiated state v_C over [0, t_end]. The user's claim is the FORALL over R in [0.2,1.0] that peak_v_C <= 1.25 V; this is encoded exactly so the parametric sweep can refute it and identify a counterexample if any R exceeds the threshold.\", \"let_bindings\": [{\"name\": \"di_dt_rhs\", \"expr_text\": \"(V_s - R * i - v_C) / L\"}, {\"name\": \"dv_C_dt_rhs\", \"expr_text\": \"i / C\"}], \"dynamics_or_residuals\": [{\"target\": \"v_C\", \"expr_text\": \"dv_C_dt_rhs\", \"semantics\": \"DERIVATIVE\", \"reduction\": null}, {\"target\": \"i\", \"expr_text\": \"di_dt_rhs\", \"semantics\": \"DERIVATIVE\", \"reduction\": null}], \"observables\": [{\"target\": \"peak_v_C\", \"expr_text\": \"v_C\", \"semantics\": \"ASSIGN\", \"reduction\": \"TRAJECTORY_MAX\"}], \"obligations\": [{\"id\": \"obl_peak_voltage_le_1p25\", \"quantifier\": \"FORALL\", \"lhs_text\": \"peak_v_C\", \"comparator\": \"<=\", \"rhs_text\": \"1.25\", \"tolerance\": 1e-6, \"provenance\": {\"origin\": \"USER_PROMPT\", \"quote\": \"is the peak capacitor voltage <= 1.25 V over the first 12 seconds for every R?\"}}], \"config\": {\"kind\": \"param_sweep\", \"grid_strategy\": \"uniform\", \"points_per_axis\": 25, \"bisection_tol\": 1e-4}}"
+    }
+  ],
+  "prior": {
+    "blueprint": {
+      "blueprint_id": "rlc_series_step_01",
+      "title": "rlc_series_step_01",
+      "falsifiable_hypothesis": "v_C_peak <= 1.25",
+      "research_prompt": "In a series RLC circuit, start with zero capacitor voltage and zero current, apply a constant 1 V source at t=0, and use L=1 H and C=1 F. For R in [0.2,1.0] ohm, is the peak capacitor voltage <= 1.25 V over the first 12 seconds for every R? If not, identify a counterexample and estimate the resistance where the peak crosses 1.25 V.",
+      "search_queries": [
+        "series circuit start zero capacitor voltage zero current"
+      ],
+      "contracts": [
+        {
+          "contract_id": "c1_sciir_derived",
+          "target_backend": "cpp",
+          "timeout_seconds": 30.0,
+          "invariants": [
+            {
+              "variable_name": "obl_peak_le_1p25_forall_R",
+              "assertion": "state[3] <= 1.25",
+              "tolerance": 1e-06
+            }
+          ],
+          "max_memory_mb": 1024,
+          "initial_state": [
+            1.0,
+            0.2,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1.0
+          ],
+          "initial_values": null,
+          "dt": 0.06,
+          "steps": 200
+        }
+      ],
+      "code_template": "import math\n\ndef simulation_step(buf, dt):\n    L = buf.data[0]\n    R = buf.data[1]\n    v_C = buf.data[2]\n    v_C_peak = buf.data[3]\n    C = buf.data[4]\n    i_L = buf.data[5]\n    V_s = buf.data[6]\n    _k1_v_C = i_L / C\n    _k1_i_L = (V_s - v_C - R * i_L) / L\n    _k2_v_C = (i_L + dt / 2 * _k1_i_L) / C\n    _k2_i_L = (V_s - (v_C + dt / 2 * _k1_v_C) - R * (i_L + dt / 2 * _k1_i_L)) / L\n    _k3_v_C = (i_L + dt / 2 * _k2_i_L) / C\n    _k3_i_L = (V_s - (v_C + dt / 2 * _k2_v_C) - R * (i_L + dt / 2 * _k2_i_L)) / L\n    _k4_v_C = (i_L + dt * _k3_i_L) / C\n    _k4_i_L = (V_s - (v_C + dt * _k3_v_C) - R * (i_L + dt * _k3_i_L)) / L\n    v_C = v_C + dt * (_k1_v_C + 2 * _k2_v_C + 2 * _k3_v_C + _k4_v_C) / 6\n    buf.data[2] = v_C\n    i_L = i_L + dt * (_k1_i_L + 2 * _k2_i_L + 2 * _k3_i_L + _k4_i_L) / 6\n    buf.data[5] = i_L\n    dv_C_raw = (i_L / C)\n    v_L_drive = ((V_s - v_C) - (R * i_L))\n    di_L_raw = (((V_s - v_C) - (R * i_L)) / L)\n    _obs_cur_v_C_peak = v_C\n    v_C_peak = max(v_C_peak, _obs_cur_v_C_peak)\n    buf.data[3] = v_C_peak\n",
+      "ihcg_evidence": {
+        "archetype": "ODE_PDE",
+        "domain": {
+          "L": [
+            1.0,
+            1.0
+          ],
+          "R": [
+            0.2,
+            1.0
+          ],
+          "C": [
+            1.0,
+            1.0
+          ],
+          "V_s": [
+            1.0,
+            1.0
+          ],
+          "i_L": [
+            -1.001961556204996,
+            1.2355126052154854
+          ],
+          "v_C": [
+            -0.4323119029858562,
+            2.161559514929281
+          ],
+          "v_C_peak": [
+            -0.4323119029858562,
+            2.161559514929281
+          ]
+        },
+        "evidence": {
+          "slots": [
+            {
+              "slot_idx": 0,
+              "symbol": "L",
+              "si_dim": [
+                1,
+                2,
+                -2,
+                -2,
+                0,
+                0,
+                0
+              ],
+              "role": "CONTROL_PARAM",
+              "semantic_tag": 0
+            },
+            {
+              "slot_idx": 1,
+              "symbol": "R",
+              "si_dim": [
+                1,
+                2,
+                -3,
+                -2,
+                0,
+                0,
+                0
+              ],
+              "role": "CONTROL_PARAM",
+              "semantic_tag": 0
+            },
+            {
+              "slot_idx": 2,
+              "symbol": "v_C",
+              "si_dim": [
+                1,
+                2,
+                -3,
+                -1,
+                0,
+                0,
+                0
+              ],
+              "role": "DYNAMIC_STATE",
+              "semantic_tag": 0
+            },
+            {
+              "slot_idx": 3,
+              "symbol": "v_C_peak",
+              "si_dim": [
+                1,
+                2,
+                -3,
+                -1,
+                0,
+                0,
+                0
+              ],
+              "role": "DERIVED_OBSERVABLE",
+              "semantic_tag": 252
+            },
+            {
+              "slot_idx": 4,
+              "symbol": "C",
+              "si_dim": [
+                -1,
+                -2,
+                4,
+                2,
+                0,
+                0,
+                0
+              ],
+              "role": "CONTROL_PARAM",
+              "semantic_tag": 0
+            },
+            {
+              "slot_idx": 5,
+              "symbol": "i_L",
+              "si_dim": [
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0
+              ],
+              "role": "DYNAMIC_STATE",
+              "semantic_tag": 0
+            },
+            {
+              "slot_idx": 6,
+              "symbol": "V_s",
+              "si_dim": [
+                1,
+                2,
+                -3,
+                -1,
+                0,
+                0,
+                0
+              ],
+              "role": "CONTROL_PARAM",
+              "semantic_tag": 0
+            }
+          ],
+          "equations": {
+            "d_i_L_dt": {
+              "expression": "(((V_s - v_C) - (R * i_L)) / L)",
+              "si_dim": [
+                0,
+                0,
+                -1,
+                1,
+                0,
+                0,
+                0
+              ],
+              "kind": "ODE_RHS",
+              "state_symbol": "i_L"
+            },
+            "d_v_C_dt": {
+              "expression": "(i_L / C)",
+              "si_dim": [
+                1,
+                2,
+                -4,
+                -1,
+                0,
+                0,
+                0
+              ],
+              "kind": "ODE_RHS",
+              "state_symbol": "v_C"
+            },
+            "v_C_peak": {
+              "expression": "v_C",
+              "si_dim": [
+                1,
+                2,
+                -3,
+                -1,
+                0,
+                0,
+                0
+              ],
+              "kind": "TRAJECTORY_MAX",
+              "state_symbol": "v_C"
+            }
+          },
+          "environmental_assumptions": [],
+          "quantifier_mode": "FORALL",
+          "mechanism_parameters": [
+            "R"
+          ],
+          "control_values": {
+            "L": 1.0,
+            "C": 1.0,
+            "V_s": 1.0
+          },
+          "claim_bounds": {
+            "R": [
+              0.2,
+              1.0
+            ],
+            "L": [
+              1.0,
+              1.0
+            ],
+            "C": [
+              1.0,
+              1.0
+            ]
+          },
+          "obligations": [
+            {
+              "id": "obl_peak_le_1p25_forall_R",
+              "expression": "v_C_peak <= 1.25",
+              "provenance": {
+                "origin": "USER_PROMPT",
+                "span": [
+                  168,
+                  199
+                ],
+                "quote": " peak capacitor voltage <= 1.25",
+                "thresholds": [
+                  "1.25"
+                ]
+              },
+              "obligation_class": "HYPOTHESIS_TARGET",
+              "prompt_quote": " peak capacitor voltage <= 1.25",
+              "prompt_span": [
+                168,
+                199
+              ]
+            }
+          ],
+          "claimless": false,
+          "assumptions_ledger": [
+            {
+              "kind": "OPERATING_DOMAIN",
+              "symbol_or_field": "v_C",
+              "value_or_expr": "[-0.4323119029858562, 2.161559514929281]",
+              "source": "COMPILER_PILOT",
+              "rationale": ""
+            },
+            {
+              "kind": "OPERATING_DOMAIN",
+              "symbol_or_field": "i_L",
+              "value_or_expr": "[-1.001961556204996, 1.2355126052154854]",
+              "source": "COMPILER_PILOT",
+              "rationale": ""
+            }
+          ]
+        }
+      }
+    },
+    "certificate": {
+      "schema_version": "1.0.0",
+      "run_id": "rlc_series_step_01",
+      "epistemic_verdict": "VERIFIED_FALSIFICATION",
+      "ihcg_anchor": {
+        "ihcg_digest": "6b0f326d615c2e8f5f50627b3cea0c90eb3823c4ec453d9cdbd055a96aa6914d",
+        "stage_chain_digests": [],
+        "quantifier_mode": "FORALL",
+        "archetype": "ODE_PDE",
+        "prompt_obligation_quotes": [
+          {
+            "quote": " peak capacitor voltage <= 1.25",
+            "csel": "v_C_peak <= 1.25",
+            "class": "HYPOTHESIS_TARGET"
+          }
+        ],
+        "assumptions_ledger": [
+          {
+            "kind": "OPERATING_DOMAIN",
+            "symbol_or_field": "v_C",
+            "value_or_expr": "[-0.4323119029858562, 2.161559514929281]",
+            "source": "COMPILER_PILOT",
+            "rationale": ""
+          },
+          {
+            "kind": "OPERATING_DOMAIN",
+            "symbol_or_field": "i_L",
+            "value_or_expr": "[-1.001961556204996, 1.2355126052154854]",
+            "source": "COMPILER_PILOT",
+            "rationale": ""
+          }
+        ]
+      },
+      "contract_audit": {
+        "entailment_locked": true,
+        "classification": "CONSTRAINING",
+        "z3_logic_tier": "QF_LRA",
+        "redundant_conjuncts": [],
+        "counterexample_if_weakened": null
+      },
+      "nontriviality_audit": {
+        "passed": true,
+        "claim": [
+          "v_C_peak <= 1.25"
+        ],
+        "contract_audit": {
+          "classification": "CONSTRAINING",
+          "queries": {
+            "Q1": {
+              "status": "SAT",
+              "z3_tier_used": "QF_LRA",
+              "witness": {
+                "C": 1.0,
+                "L": 1.0,
+                "R": 0.2
+              },
+              "exact_model": "[R = 3602879701896397/18014398509481984, L = 1, C = 1]",
+              "boxes_evaluated": 0,
+              "probes_evaluated": 0,
+              "reason": null
+            },
+            "Q2": {
+              "status": "SAT",
+              "z3_tier_used": "QF_LRA",
+              "witness": {
+                "C": 1.0,
+                "L": 1.0,
+                "R": 0.2,
+                "v_C_peak": 0.0
+              },
+              "exact_model": null,
+              "boxes_evaluated": 0,
+              "probes_evaluated": 0,
+              "reason": null
+            },
+            "Q3": {
+              "status": "SAT",
+              "z3_tier_used": "QF_LRA",
+              "witness": {
+                "C": 1.0,
+                "L": 1.0,
+                "R": 0.2,
+                "v_C_peak": 2.25
+              },
+              "exact_model": null,
+              "boxes_evaluated": 0,
+              "probes_evaluated": 0,
+              "reason": null
+            },
+            "Q4_0": {
+              "status": "SAT",
+              "z3_tier_used": "QF_LRA",
+              "witness": {
+                "C": 1.0,
+                "L": 1.0,
+                "R": 0.2,
+                "v_C_peak": 2.25
+              },
+              "exact_model": null,
+              "boxes_evaluated": 0,
+              "probes_evaluated": 0,
+              "reason": null
+            }
+          },
+          "redundant_conjuncts": [],
+          "z3_tier_used": "QF_LRA"
+        },
+        "failure_reason": null
+      },
+      "purity_audit": {
+        "static_purity_passed": true,
+        "violations": [],
+        "runtime_stabilizer_hits": 0,
+        "runtime_max_proj_residual": 0.0,
+        "total_steps": 800,
+        "preserved_steps": 800,
+        "projected_steps": 0,
+        "stabilized_steps": 0,
+        "enforcement_ratio": 0.0,
+        "domain_tag": "stage1/default"
+      },
+      "fidelity_audit": {
+        "passed": true,
+        "algebraic_equiv_passed": true,
+        "si_and_semantic_tag_passed": true,
+        "convergence_passed": true,
+        "physical_checks_passed": true,
+        "apparent_order_p": 3.936080151445569,
+        "gci_fine_abs": 3.7217260806521324e-07,
+        "secondary_gci_abs": 2.2873399668143964e-05,
+        "multi_scheme_delta": 1.6333979631966145e-05,
+        "convergence_reliability_ratio": 0.7026705747607365,
+        "scheme_delta_to_primary_gci": 43.88818327302598,
+        "eps_peak_loc": 2.0540188892359534e-05,
+        "epsilon_disc": 2.2873399668143964e-05,
+        "epsilon_stat": 0.0,
+        "epsilon_round": 3.839701100383702e-14,
+        "epsilon_total": 2.2873399706540974e-05,
+        "statistical_audit": null,
+        "failure_reason": null
+      },
+      "identifiability_audit": {
+        "coupling_passed": true,
+        "dead_parameters": [],
+        "column_norms": {
+          "R": 1.222921266778275
+        },
+        "singular_values": [
+          1.2229212667782747
+        ],
+        "brun_collinearity_gamma_k": 1.0000000000000002,
+        "fim_condition_number": 1.0,
+        "equilibrium_restoring_force": null,
+        "excluded_certified_invariants": []
+      },
+      "significance_audit": null,
+      "falsification_certificate": {
+        "mode": "MODE2A_COUNTEREXAMPLE",
+        "minimal_unsat_core": null,
+        "proof_checker": null,
+        "proof_digest": null,
+        "counterexample_theta": {
+          "L": 1.0,
+          "R": 0.2,
+          "v_C": 0.7737598917900275,
+          "v_C_peak": 1.7292476444902123,
+          "C": 1.0,
+          "i_L": -0.17748898981539246,
+          "V_s": 1.0
+        },
+        "signed_margin_at_witness": -0.47924764449021223,
+        "certified_sup_upper_bound": null,
+        "certified_subbox_count": 0,
+        "boxes_evaluated": 0,
+        "certified_refuted_volume_fraction": 0.0,
+        "budget_exhausted": false,
+        "max_unresolved_upper_bound": null,
+        "epsilon_total": 2.2873399706540974e-05,
+        "epistemic_verdict": "VERIFIED_FALSIFICATION",
+        "ihcg_digest": "6b0f326d615c2e8f5f50627b3cea0c90eb3823c4ec453d9cdbd055a96aa6914d",
+        "fidelity_passed": true,
+        "reliability_passed": true,
+        "failure_reason": null,
+        "witness_margin_interval": [
+          -0.47924764449021234,
+          -0.47924764449021223
+        ],
+        "model_consistency_status": null,
+        "core_minimal": false,
+        "solver_calls": 0,
+        "proof_smt2": null,
+        "proof_constraints": {},
+        "external_checker_status": "NOT_REQUESTED",
+        "unresolved_bound_unbounded": false,
+        "effective_max_boxes": 0,
+        "enclosure_method": null
+      },
+      "boundary_certificate": null,
+      "uniqueness_audit": {
+        "passed": true,
+        "cds_model_hash": "e0482a557c243c01da672b55bd9b02edb95549e994016c04484731b1c386cdec",
+        "cds_claim_hash": "3e60a8a28e6c689173244bbce6db9925c9b222546d0ac5181ebfc398e9dfb52d",
+        "cds_full_hash": "49a00bcc4030b7551049ad5b897f1f586255b5edc2efdc4e43dabe96be2a5428",
+        "vault_class": "NOVEL_FIRST_IN_VAULT",
+        "related_run_id": null,
+        "reference_nontrivial": true,
+        "shbt_open_boundary_closure": false
+      },
+      "convergence_reliability_ratio": 0.7026705747607365,
+      "preserved_vs_enforced": {
+        "stage1/rk4_ode/c1_sciir_derived": {
+          "static_purity_passed": true,
+          "violations": [],
+          "runtime_stabilizer_hits": 0,
+          "runtime_max_proj_residual": 0.0,
+          "total_steps": 200,
+          "preserved_steps": 200,
+          "projected_steps": 0,
+          "stabilized_steps": 0,
+          "enforcement_ratio": 0.0,
+          "domain_tag": "stage1/rk4_ode/c1_sciir_derived"
+        },
+        "stage1/default": {
+          "static_purity_passed": true,
+          "violations": [],
+          "runtime_stabilizer_hits": 0,
+          "runtime_max_proj_residual": 0.0,
+          "total_steps": 800,
+          "preserved_steps": 800,
+          "projected_steps": 0,
+          "stabilized_steps": 0,
+          "enforcement_ratio": 0.0,
+          "domain_tag": "stage1/default"
+        }
+      },
+      "relative_effect_size": null,
+      "domain_compression_bits": null,
+      "z3_tier_used": "QF_LRA",
+      "trust_boundary_version": "invar.tcb.phase2a.native-libm16.v1",
+      "uast_digest": "e951da247050f320f8fb60f980333945afc164b9f3c86e738928d5d8f1af6b0d",
+      "assumptions_ledger": [
+        {
+          "kind": "OPERATING_DOMAIN",
+          "symbol_or_field": "v_C",
+          "value_or_expr": "[-0.4323119029858562, 2.161559514929281]",
+          "source": "COMPILER_PILOT",
+          "rationale": ""
+        },
+        {
+          "kind": "OPERATING_DOMAIN",
+          "symbol_or_field": "i_L",
+          "value_or_expr": "[-1.001961556204996, 1.2355126052154854]",
+          "source": "COMPILER_PILOT",
+          "rationale": ""
+        }
+      ],
+      "blake3_receipt": "e1f03c0e0cbbcfecf36c18d363be7d116709cf11126e855b5e51ba6d1bec34cd"
+    },
+    "signature": {
+      "model_hash": "e0482a557c243c01da672b55bd9b02edb95549e994016c04484731b1c386cdec",
+      "claim_hash": "3e60a8a28e6c689173244bbce6db9925c9b222546d0ac5181ebfc398e9dfb52d",
+      "full_hash": "49a00bcc4030b7551049ad5b897f1f586255b5edc2efdc4e43dabe96be2a5428",
+      "canonical_model": "{\"evolution\":[[\"pi2 * (1 / 1)\",\"((1)*((pi0)**(-1)*(pi3)**(1)))\"],[\"pi2 * (1 / 1)\",\"TRAJECTORY_MAX:((1)*((pi2)**(1)))\"],[\"pi3 * (1 / 1)\",\"((1)*(1))+((-1)*((pi2)**(1)))+((-1)*((pi3)**(1)))\"]],\"native_system\":\"[[{\\\"role\\\":\\\"CONTROL_PARAM\\\",\\\"si_dim\\\":[-1,-2,4,2,0,0,0],\\\"semantic_tag\\\":0,\\\"unit_scale\\\":[1,1],\\\"positive\\\":true},{\\\"role\\\":\\\"CONTROL_PARAM\\\",\\\"si_dim\\\":[1,2,-3,-2,0,0,0],\\\"semantic_tag\\\":0,\\\"unit_scale\\\":[1,1],\\\"positive\\\":true},{\\\"role\\\":\\\"CONTROL_PARAM\\\",\\\"si_dim\\\":[1,2,-2,-2,0,0,0],\\\"semantic_tag\\\":0,\\\"unit_scale\\\":[1,1],\\\"positive\\\":true},{\\\"role\\\":\\\"CONTROL_PARAM\\\",\\\"si_dim\\\":[1,2,-3,-1,0,0,0],\\\"semantic_tag\\\":0,\\\"unit_scale\\\":[1,1],\\\"positive\\\":true},{\\\"role\\\":\\\"DYNAMIC_STATE\\\",\\\"si_dim\\\":[0,0,0,1,0,0,0],\\\"semantic_tag\\\":0,\\\"unit_scale\\\":[1,1],\\\"positive\\\":false},{\\\"role\\\":\\\"DYNAMIC_STATE\\\",\\\"si_dim\\\":[1,2,-3,-1,0,0,0],\\\"semantic_tag\\\":0,\\\"unit_scale\\\":[1,1],\\\"positive\\\":false},{\\\"role\\\":\\\"DERIVED_OBSERVABLE\\\",\\\"si_dim\\\":[1,2,-3,-1,0,0,0],\\\"semantic_tag\\\":252,\\\"unit_scale\\\":[1,1],\\\"positive\\\":false}],[[{\\\"n\\\":-1,\\\"d\\\":1},{\\\"n\\\":-2,\\\"d\\\":1},{\\\"n\\\":1,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1}],[{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":1,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":-1,\\\"d\\\":1},{\\\"n\\\":1,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1}],[{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":-1,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":1,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1}],[{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":-1,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":1,\\\"d\\\":1}]],[[[{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":-1,\\\"d\\\":1},{\\\"n\\\":1,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1}],\\\"(+ (+ (* (/ 1 3) (^ pi0 -1)) (* (* (/ -1 3) (^ pi0 -1)) pi1)) (* (* (/ -1 3) (^ pi0 -1)) pi2))\\\",\\\"[[{\\\\\\\"role\\\\\\\":\\\\\\\"CONTROL_PARAM\\\\\\\",\\\\\\\"si_dim\\\\\\\":[0,0,0,0,0,0,0],\\\\\\\"semantic_tag\\\\\\\":0,\\\\\\\"unit_scale\\\\\\\":[1,1],\\\\\\\"positive\\\\\\\":true},{\\\\\\\"role\\\\\\\":\\\\\\\"DERIVED_OBSERVABLE\\\\\\\",\\\\\\\"si_dim\\\\\\\":[0,0,0,0,0,0,0],\\\\\\\"semantic_tag\\\\\\\":3,\\\\\\\"unit_scale\\\\\\\":[1,1],\\\\\\\"positive\\\\\\\":false},{\\\\\\\"role\\\\\\\":\\\\\\\"DYNAMIC_STATE\\\\\\\",\\\\\\\"si_dim\\\\\\\":[0,0,0,0,0,0,0],\\\\\\\"semantic_tag\\\\\\\":1,\\\\\\\"unit_scale\\\\\\\":[1,1],\\\\\\\"positive\\\\\\\":false},{\\\\\\\"role\\\\\\\":\\\\\\\"DYNAMIC_STATE\\\\\\\",\\\\\\\"si_dim\\\\\\\":[0,0,0,0,0,0,0],\\\\\\\"semantic_tag\\\\\\\":2,\\\\\\\"unit_scale\\\\\\\":[1,1],\\\\\\\"positive\\\\\\\":false}],[\\\\\\\"(+ (* (* (safe_div -1 3) (safe_pow v0 -1)) v2) (+ (* (* (safe_div -1 3) (safe_pow v0 -1)) v3) (* (safe_div 1 3) (safe_pow v0 -1))))\\\\\\\"]]\\\"],[[{\\\"n\\\":1,\\\"d\\\":1},{\\\"n\\\":2,\\\"d\\\":1},{\\\"n\\\":-4,\\\"d\\\":1},{\\\"n\\\":-1,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1}],\\\"pi1\\\",\\\"[[{\\\\\\\"role\\\\\\\":\\\\\\\"CONTROL_PARAM\\\\\\\",\\\\\\\"si_dim\\\\\\\":[0,0,0,0,0,0,0],\\\\\\\"semantic_tag\\\\\\\":0,\\\\\\\"unit_scale\\\\\\\":[1,1],\\\\\\\"positive\\\\\\\":true},{\\\\\\\"role\\\\\\\":\\\\\\\"DERIVED_OBSERVABLE\\\\\\\",\\\\\\\"si_dim\\\\\\\":[0,0,0,0,0,0,0],\\\\\\\"semantic_tag\\\\\\\":3,\\\\\\\"unit_scale\\\\\\\":[1,1],\\\\\\\"positive\\\\\\\":false},{\\\\\\\"role\\\\\\\":\\\\\\\"DYNAMIC_STATE\\\\\\\",\\\\\\\"si_dim\\\\\\\":[0,0,0,0,0,0,0],\\\\\\\"semantic_tag\\\\\\\":1,\\\\\\\"unit_scale\\\\\\\":[1,1],\\\\\\\"positive\\\\\\\":false},{\\\\\\\"role\\\\\\\":\\\\\\\"DYNAMIC_STATE\\\\\\\",\\\\\\\"si_dim\\\\\\\":[0,0,0,0,0,0,0],\\\\\\\"semantic_tag\\\\\\\":2,\\\\\\\"unit_scale\\\\\\\":[1,1],\\\\\\\"positive\\\\\\\":false}],[\\\\\\\"v2\\\\\\\"]]\\\"],[[{\\\"n\\\":1,\\\"d\\\":1},{\\\"n\\\":2,\\\"d\\\":1},{\\\"n\\\":-3,\\\"d\\\":1},{\\\"n\\\":-1,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1},{\\\"n\\\":0,\\\"d\\\":1}],\\\"(+ (* (/ -1 2) pi2) (* (/ 1 2) pi3))\\\",\\\"[[{\\\\\\\"role\\\\\\\":\\\\\\\"CONTROL_PARAM\\\\\\\",\\\\\\\"si_dim\\\\\\\":[0,0,0,0,0,0,0],\\\\\\\"semantic_tag\\\\\\\":0,\\\\\\\"unit_scale\\\\\\\":[1,1],\\\\\\\"positive\\\\\\\":true},{\\\\\\\"role\\\\\\\":\\\\\\\"DERIVED_OBSERVABLE\\\\\\\",\\\\\\\"si_dim\\\\\\\":[0,0,0,0,0,0,0],\\\\\\\"semantic_tag\\\\\\\":3,\\\\\\\"unit_scale\\\\\\\":[1,1],\\\\\\\"positive\\\\\\\":false},{\\\\\\\"role\\\\\\\":\\\\\\\"DYNAMIC_STATE\\\\\\\",\\\\\\\"si_dim\\\\\\\":[0,0,0,0,0,0,0],\\\\\\\"semantic_tag\\\\\\\":1,\\\\\\\"unit_scale\\\\\\\":[1,1],\\\\\\\"positive\\\\\\\":false},{\\\\\\\"role\\\\\\\":\\\\\\\"DYNAMIC_STATE\\\\\\\",\\\\\\\"si_dim\\\\\\\":[0,0,0,0,0,0,0],\\\\\\\"semantic_tag\\\\\\\":2,\\\\\\\"unit_scale\\\\\\\":[1,1],\\\\\\\"positive\\\\\\\":false}],[\\\\\\\"(+ (* (safe_div -1 2) v3) (* (safe_div 1 2) v1))\\\\\\\"]]\\\"]]]\"}",
+      "canonical_claim": "{\"predicates\":[\"((((1)*(1))+((-4/5)*((pi1)**(1)))) >= 0)\"]}",
+      "domain_and_verdict": "{\"domain\":{\"bounds\":{\"pi0\":[\"1/25\",\"1\"],\"pi1\":[\"-2161559514929281/5000000000000000\",\"2161559514929281/1000000000000000\"],\"pi2\":[\"-2161559514929281/5000000000000000\",\"2161559514929281/1000000000000000\"],\"pi3\":[\"-250490389051249/250000000000000\",\"6177563026077427/5000000000000000\"]},\"coordinate_system\":\"{\\\"basis\\\":[[0,-1,2,1,0,0,0],[-1,0,0,0,1,0,0],[-1,0,0,0,0,1,0],[-1,0,1,0,0,0,1]],\\\"model\\\":[\\\"((1)*((pi0)**(-1)*(pi3)**(1)))\\\",\\\"((1)*((pi1)**(1)))+((-1)*((pi2)**(1)))\\\",\\\"((1)*(1))+((-1)*((pi2)**(1)))+((-1)*((pi3)**(1)))\\\"],\\\"tags\\\":[{\\\"positive\\\":true,\\\"role\\\":\\\"CONTROL_PARAM\\\",\\\"semantic_tag\\\":0,\\\"si_dim\\\":[1,2,-3,-1,0,0,0]},{\\\"positive\\\":true,\\\"role\\\":\\\"CONTROL_PARAM\\\",\\\"semantic_tag\\\":0,\\\"si_dim\\\":[1,2,-2,-2,0,0,0]},{\\\"positive\\\":true,\\\"role\\\":\\\"CONTROL_PARAM\\\",\\\"semantic_tag\\\":0,\\\"si_dim\\\":[1,2,-3,-2,0,0,0]},{\\\"positive\\\":true,\\\"role\\\":\\\"CONTROL_PARAM\\\",\\\"semantic_tag\\\":0,\\\"si_dim\\\":[-1,-2,4,2,0,0,0]},{\\\"positive\\\":false,\\\"role\\\":\\\"DERIVED_OBSERVABLE\\\",\\\"semantic_tag\\\":252,\\\"si_dim\\\":[1,2,-3,-1,0,0,0]},{\\\"positive\\\":false,\\\"role\\\":\\\"DYNAMIC_STATE\\\",\\\"semantic_tag\\\":0,\\\"si_dim\\\":[1,2,-3,-1,0,0,0]},{\\\"positive\\\":false,\\\"role\\\":\\\"DYNAMIC_STATE\\\",\\\"semantic_tag\\\":0,\\\"si_dim\\\":[0,0,0,1,0,0,0]}]}\",\"environmental_constraints\":[],\"exact_box\":false,\"full_dimensional\":false,\"source_bounds\":[[\"1\",\"1\"],[\"1\",\"1\"],[\"1/5\",\"1\"],[\"1\",\"1\"],[\"-2161559514929281/5000000000000000\",\"2161559514929281/1000000000000000\"],[\"-2161559514929281/5000000000000000\",\"2161559514929281/1000000000000000\"],[\"-250490389051249/250000000000000\",\"6177563026077427/5000000000000000\"]]},\"equation_count\":3,\"quantifier\":\"FORALL\",\"stage_count\":1,\"verdict\":\"VERIFIED_FALSIFICATION\"}",
+      "canonical_claim_expressions": [
+        "((((1)*(1))+((-4/5)*((pi1)**(1)))) >= 0)"
+      ],
+      "pi_domain": {
+        "bounds": {
+          "pi0": [
+            "1/25",
+            "1"
+          ],
+          "pi1": [
+            "-2161559514929281/5000000000000000",
+            "2161559514929281/1000000000000000"
+          ],
+          "pi2": [
+            "-2161559514929281/5000000000000000",
+            "2161559514929281/1000000000000000"
+          ],
+          "pi3": [
+            "-250490389051249/250000000000000",
+            "6177563026077427/5000000000000000"
+          ]
+        },
+        "source_bounds": [
+          [
+            "1",
+            "1"
+          ],
+          [
+            "1",
+            "1"
+          ],
+          [
+            "1/5",
+            "1"
+          ],
+          [
+            "1",
+            "1"
+          ],
+          [
+            "-2161559514929281/5000000000000000",
+            "2161559514929281/1000000000000000"
+          ],
+          [
+            "-2161559514929281/5000000000000000",
+            "2161559514929281/1000000000000000"
+          ],
+          [
+            "-250490389051249/250000000000000",
+            "6177563026077427/5000000000000000"
+          ]
+        ],
+        "exact_box": false,
+        "full_dimensional": false,
+        "coordinate_system": "{\"basis\":[[0,-1,2,1,0,0,0],[-1,0,0,0,1,0,0],[-1,0,0,0,0,1,0],[-1,0,1,0,0,0,1]],\"model\":[\"((1)*((pi0)**(-1)*(pi3)**(1)))\",\"((1)*((pi1)**(1)))+((-1)*((pi2)**(1)))\",\"((1)*(1))+((-1)*((pi2)**(1)))+((-1)*((pi3)**(1)))\"],\"tags\":[{\"positive\":true,\"role\":\"CONTROL_PARAM\",\"semantic_tag\":0,\"si_dim\":[1,2,-3,-1,0,0,0]},{\"positive\":true,\"role\":\"CONTROL_PARAM\",\"semantic_tag\":0,\"si_dim\":[1,2,-2,-2,0,0,0]},{\"positive\":true,\"role\":\"CONTROL_PARAM\",\"semantic_tag\":0,\"si_dim\":[1,2,-3,-2,0,0,0]},{\"positive\":true,\"role\":\"CONTROL_PARAM\",\"semantic_tag\":0,\"si_dim\":[-1,-2,4,2,0,0,0]},{\"positive\":false,\"role\":\"DERIVED_OBSERVABLE\",\"semantic_tag\":252,\"si_dim\":[1,2,-3,-1,0,0,0]},{\"positive\":false,\"role\":\"DYNAMIC_STATE\",\"semantic_tag\":0,\"si_dim\":[1,2,-3,-1,0,0,0]},{\"positive\":false,\"role\":\"DYNAMIC_STATE\",\"semantic_tag\":0,\"si_dim\":[0,0,0,1,0,0,0]}]}",
+        "environmental_constraints": []
+      },
+      "equation_count": 3,
+      "stage_count": 1
+    }
+  }
+}

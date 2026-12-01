@@ -514,7 +514,8 @@ class DynamicCABIBridge:
     def compile(self, cpp_code: str) -> Path:
         from .accel import accel_enabled
         key = self.cache_key(cpp_code)
-        if accel_enabled():
+        use_cache = accel_enabled()
+        if use_cache:
             cached = self._cache.get(key)
             if cached and cached.exists():
                 return cached
@@ -542,7 +543,8 @@ class DynamicCABIBridge:
             raise KernelExecutionError(
                 f"C-ABI compiler did not produce shared object: {so_path}",
                 compile_error=True)
-        self._cache[key] = so_path
+        if use_cache:
+            self._cache[key] = so_path
         return so_path
 
     def discard(self, cpp_code: str) -> None:

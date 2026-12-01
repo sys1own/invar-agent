@@ -53,18 +53,14 @@ class VaultIntegrityError(ValueError):
 
 
 def _jcs_bytes(obj: Any) -> bytes:
-    """RFC 8785-compatible canonical UTF-8 JSON encoding."""
-    try:
-        from ..ir.jcs import canonicalize_jcs
-        return canonicalize_jcs(obj)
-    except Exception:
-        return json.dumps(
-            obj,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        ).encode("utf-8")
+    """Canonical UTF-8 JSON encoding preserving historical Vault manifest digests."""
+    return json.dumps(
+        obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def _artifact_digest(name: str, data: bytes) -> str:
@@ -107,8 +103,9 @@ def write_vault_manifest(
     """Compute and atomically persist RFC 8785 canonical Vault Manifest v2."""
     artifacts: Dict[str, str] = {}
     tracked = list(REQUIRED_VAULT_ARTIFACTS)
-    if (directory / "sci_ir.json").is_file():
-        tracked.append("sci_ir.json")
+    for opt_name in ("sci_ir.json", "intent_blueprint.json", "nl_compile_report.json"):
+        if (directory / opt_name).is_file():
+            tracked.append(opt_name)
     for name in sorted(tracked):
         art_path = directory / name
         if art_path.is_file():
@@ -374,7 +371,9 @@ class ResearchVaultManager:
                      literature_count: Optional[int] = None,
                      meaningfulness_certificate=None, canonical_signature=None,
                      llm_telemetry: Optional[Dict[str, Any]] = None,
-                     sci_ir: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                     sci_ir: Optional[Dict[str, Any]] = None,
+                     intent_blueprint_jcs: Optional[str] = None,
+                     nl_compile_report: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Archive one completed research run into the vault atomically with Manifest v2."""
         telemetry = dict(telemetry or {})
         llm_tel = dict(llm_telemetry or telemetry.get("llm_telemetry") or {})
@@ -399,6 +398,13 @@ class ResearchVaultManager:
             _atomic_write_text(directory / "blueprint.json", blueprint.model_dump_json(indent=2))
             if sci_ir is not None:
                 _atomic_write_text(directory / "sci_ir.json", json.dumps(sci_ir, indent=2, default=str))
+            if intent_blueprint_jcs is not None:
+                _atomic_write_text(directory / "intent_blueprint.json", intent_blueprint_jcs)
+            if nl_compile_report is not None:
+                _atomic_write_text(
+                    directory / "nl_compile_report.json",
+                    json.dumps(nl_compile_report, indent=2, sort_keys=True, default=str),
+                )
             feasibility = blueprint.feasibility
             verdict = getattr(getattr(feasibility, "verdict", None), "value",
                               getattr(feasibility, "verdict", "")) if feasibility else ""
@@ -480,7 +486,10 @@ class ResearchVaultManager:
             if not directory.is_dir():
                 continue
             run_id = directory.name
-            meta = self._read_metadata(directory)
+            try:
+                meta = self._read_metadata(directory)
+            except (OSError, ValueError):
+                continue
             has_artifacts = any((directory / name).is_file()
                                 for name in ("report.md", "blueprint.json",
                                              "unified_module.py"))
@@ -543,9 +552,14 @@ class ResearchVaultManager:
         path = directory / "metadata.json"
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
+            if (directory / "meaningfulness_certificate.json").is_file():
+                raise ValueError("Vault certificate without metadata")
             return None
-        if not isinstance(data, dict): return None
+        if not isinstance(data, dict):
+            raise ValueError("Vault metadata must be an object")
+        if data.get("run_id") not in (None, "", directory.name):
+            raise ValueError("Vault metadata run identity mismatch")
         raw_certificate = data.get("meaningfulness_certificate")
         certificate_path = directory/"meaningfulness_certificate.json"
         if certificate_path.is_file():
@@ -569,7 +583,14 @@ class ResearchVaultManager:
         for directory in sorted(self.root.iterdir(), key=lambda p: p.name):
             if not directory.is_dir():
                 continue
-            meta = self._read_metadata(directory) or {"run_id": directory.name}
+            try:
+                if (directory / "manifest.json").is_file() or (directory / "meaningfulness_certificate.json").is_file():
+                    manifest = verify_vault_manifest(directory)
+                    if manifest["run_id"] != directory.name:
+                        raise ValueError("Vault manifest run identity mismatch")
+                meta = self._read_metadata(directory) or {"run_id": directory.name}
+            except (OSError, ValueError, KeyError):
+                meta = {"run_id": directory.name, "status": "INTEGRITY_ERROR"}
             meta = dict(meta)
             meta["run_id"] = meta.get("run_id") or directory.name
             meta["has_report"] = (directory / "report.md").is_file()
@@ -577,7 +598,7 @@ class ResearchVaultManager:
             runs.append(meta)
         runs.sort(key=lambda m: str(m.get("created_at", "")), reverse=True)
         for meta in runs:
-            meta["snippet"] = self._snippet(meta["run_id"], limit=180)
+            meta["snippet"] = "" if meta.get("status") == "INTEGRITY_ERROR" else self._snippet(meta["run_id"], limit=180)
         return runs
 
     def _snippet(self, run_id: str, limit: int = 180) -> str:

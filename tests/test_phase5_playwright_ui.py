@@ -11,6 +11,7 @@ Tests:
 from __future__ import annotations
 
 import io
+from contextlib import contextmanager
 import json
 import re
 import socket
@@ -43,35 +44,44 @@ def live_ui_server(tmp_path: Path) -> Iterator[tuple[str, Path]]:
     """Start a real unmodified FastAPI/uvicorn server on a loopback port for Playwright."""
     app = create_app(workspace_root=tmp_path)
     port = _free_port()
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", timeout_graceful_shutdown=3)
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     base_url = f"http://127.0.0.1:{port}"
-    deadline = time.monotonic() + 15.0
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(f"{base_url}/api/status", timeout=1.0) as resp:
-                if resp.status == 200:
-                    break
-        except Exception:
-            time.sleep(0.1)
-    else:
-        server.should_exit = True
-        raise RuntimeError("Live UI server failed to start within 15s")
     try:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"{base_url}/api/status", timeout=1.0) as resp:
+                    if resp.status == 200:
+                        break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("Live UI server failed to start within 15s")
         yield base_url, tmp_path
     finally:
         server.should_exit = True
-        thread.join(timeout=5.0)
+        thread.join(timeout=10.0)
+        assert not thread.is_alive(), "Live UI server failed to stop"
+
+
+@contextmanager
+def _browser():
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            yield browser
+        finally:
+            browser.close()
 
 
 def test_playwright_1_boot_offline_katex_renders(live_ui_server: tuple[str, Path]) -> None:
     """Gate 1: All external requests blocked (only localhost allowed); KaTeX math still renders."""
     base_url, _ = live_ui_server
     external_blocked: list[str] = []
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+    with _browser() as browser:
         context = browser.new_context()
 
         def _route_filter(route):
@@ -97,14 +107,12 @@ def test_playwright_1_boot_offline_katex_renders(live_ui_server: tuple[str, Path
         }""")
         assert rendered >= 2, f"Expected >=2 rendered .katex nodes offline, got {rendered}"
         assert not any("katex" in u.lower() for u in external_blocked), f"KaTeX hit external CDN: {external_blocked}"
-        browser.close()
 
 
 def test_playwright_2_needs_clarification_ui(live_ui_server: tuple[str, Path]) -> None:
     """Gate 2: Mocked NEEDS_CLARIFICATION shows all questions, resets stepper, keeps composer enabled."""
     base_url, _ = live_ui_server
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+    with _browser() as browser:
         page = browser.new_page()
         page.goto(base_url, wait_until="domcontentloaded")
         page.click("#mode-research")
@@ -145,14 +153,12 @@ def test_playwright_2_needs_clarification_ui(live_ui_server: tuple[str, Path]) -
         # Composer must remain enabled
         assert not page.locator("#input").is_disabled()
         assert not page.locator("#send").is_disabled()
-        browser.close()
 
 
 def test_playwright_3_live_progress_within_2s(live_ui_server: tuple[str, Path]) -> None:
     """Gate 3: Live progress event visible within 2 s of pressing Send."""
     base_url, _ = live_ui_server
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+    with _browser() as browser:
         page = browser.new_page()
         page.goto(base_url, wait_until="domcontentloaded")
         page.click("#mode-research")
@@ -176,7 +182,6 @@ def test_playwright_3_live_progress_within_2s(live_ui_server: tuple[str, Path]) 
         page.locator(".process-log-entries .activity-line").first.wait_for(state="visible", timeout=2000)
         elapsed = time.monotonic() - t0
         assert elapsed < 2.0, f"Live progress took {elapsed:.2f}s (> 2.0s)"
-        browser.close()
 
 
 def test_playwright_4_inconclusive_no_verified_labels(live_ui_server: tuple[str, Path]) -> None:
@@ -210,8 +215,7 @@ def test_playwright_4_inconclusive_no_verified_labels(live_ui_server: tuple[str,
     index_path = ws_root / ".invar" / "research_vault" / "index.json"
     index_path.write_text(json.dumps({"runs": [metadata]}), encoding="utf-8")
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+    with _browser() as browser:
         page = browser.new_page()
         page.goto(base_url, wait_until="domcontentloaded")
         page.evaluate(f"openResearchViewer({json.dumps(run_id)})")
@@ -227,7 +231,6 @@ def test_playwright_4_inconclusive_no_verified_labels(live_ui_server: tuple[str,
             # Match standalone "Verified" (not preceded by "Un" or inside "UNVERIFIED")
             bad_hits = re.findall(r"(?<![Uu]n)\b[Vv]erified\b", viewer_text)
             assert not bad_hits, f"Found forbidden 'Verified' label on tab {tab!r}: {viewer_text!r}"
-        browser.close()
 
 
 def test_playwright_5_builder_ui_e2e(live_ui_server: tuple[str, Path]) -> None:
@@ -240,8 +243,7 @@ def test_playwright_5_builder_ui_e2e(live_ui_server: tuple[str, Path]) -> None:
         "Parameters:\n"
         "- k = 0.5 1/s\n"
     )
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+    with _browser() as browser:
         page = browser.new_page()
         page.goto(base_url, wait_until="domcontentloaded")
         page.click("#view-tab-builder")
@@ -308,14 +310,12 @@ def test_playwright_5_builder_ui_e2e(live_ui_server: tuple[str, Path]) -> None:
         with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
             names = zf.namelist()
             assert any(n.endswith("build_receipt.json") for n in names), f"Missing build_receipt.json in {names}"
-        browser.close()
 
 
 def test_playwright_6_terminal_echo(live_ui_server: tuple[str, Path]) -> None:
     """Gate 6: Terminal executes `echo x` and prints `x`."""
     base_url, _ = live_ui_server
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+    with _browser() as browser:
         page = browser.new_page()
         page.goto(base_url, wait_until="domcontentloaded")
         # Open terminal drawer tab and verify WebSocket executes echo with CR
@@ -343,4 +343,3 @@ def test_playwright_6_terminal_echo(live_ui_server: tuple[str, Path]) -> None:
         }""")
         lines = [ln.strip() for ln in output.replace("\r", "\n").splitlines() if ln.strip()]
         assert "PW_TERM_MARKER_99" in lines, f"Expected PW_TERM_MARKER_99 in terminal output lines: {lines!r}"
-        browser.close()

@@ -126,14 +126,14 @@ def test_false_claim_with_physics_guards_falsifies() -> None:
             "eta": {"kind": "ALGEBRAIC", "expression": "1 - T_cold / T_hot", "si_dim": [0, 0, 0, 0, 0, 0, 0]},
         },
         "obligations": [
-            {"id": "h0", "expression": "eta >= 0.65", "obligation_class": "HYPOTHESIS_TARGET", "prompt_quote": "eta >= 0.65"},
+            {"id": "h0", "expression": "eta >= 0.65", "obligation_class": "HYPOTHESIS_TARGET", "provenance": {"origin": "USER_PROMPT", "quote": "eta >= 0.65", "span": [0, 11], "thresholds": ["0.65"]}},
         ],
         "environmental_assumptions": ["eta <= 1 - T_cold / T_hot"],
         "quantifier_mode": "FORALL",
         "mechanism_parameters": ["T_hot"],
     }
     domain = {"T_hot": [600.0, 600.0], "T_cold": [300.0, 300.0], "eta": [0.0, 1.0]}
-    graph = m.IhcgCompiler().compile_from_prompt("Carnot 65%", evidence, domain, "PARAM_SWEEP")
+    graph = m.IhcgCompiler().compile_from_prompt("eta >= 0.65", evidence, domain, "PARAM_SWEEP")
     # Even when environmental physics bound conflicts with eta >= 0.65, entailment lock MUST pass
     # so the model reaches Mode 1 deductive falsification instead of failing at planning.
     lock = m.verify_entailment_lock(graph, ["eta >= 0.65"])

@@ -174,6 +174,47 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
     Ok(tokens)
 }
 
+#[derive(Debug, Clone)]
+enum GuardPred {
+    Cmp {
+        op: CondOp,
+        lhs: RawExpr,
+        rhs: RawExpr,
+    },
+    Not(Box<GuardPred>),
+    And(Vec<GuardPred>),
+    Or(Vec<GuardPred>),
+}
+
+impl GuardPred {
+    fn lower(self, then_branch: RawExpr, else_branch: RawExpr) -> RawExpr {
+        match self {
+            GuardPred::Cmp { op, lhs, rhs } => RawExpr::IfThenElse {
+                cond_op: op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                then_branch: Box::new(then_branch),
+                else_branch: Box::new(else_branch),
+            },
+            GuardPred::Not(inner) => inner.lower(else_branch, then_branch),
+            GuardPred::And(preds) => {
+                let mut acc = then_branch;
+                for p in preds.into_iter().rev() {
+                    acc = p.lower(acc, else_branch.clone());
+                }
+                acc
+            }
+            GuardPred::Or(preds) => {
+                let mut acc = else_branch;
+                for p in preds.into_iter().rev() {
+                    acc = p.lower(then_branch.clone(), acc);
+                }
+                acc
+            }
+        }
+    }
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -260,31 +301,129 @@ impl Parser {
         }
     }
 
+    fn peek_ident_eq(&self, kw: &str) -> bool {
+        matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case(kw))
+    }
+
+    fn parse_guard_or(&mut self) -> Result<GuardPred, String> {
+        let mut items = vec![self.parse_guard_and()?];
+        while self.peek_ident_eq("or") {
+            self.next();
+            items.push(self.parse_guard_and()?);
+        }
+        if items.len() == 1 {
+            Ok(items.pop().unwrap())
+        } else {
+            Ok(GuardPred::Or(items))
+        }
+    }
+
+    fn parse_guard_and(&mut self) -> Result<GuardPred, String> {
+        let mut items = vec![self.parse_guard_not()?];
+        while self.peek_ident_eq("and") {
+            self.next();
+            items.push(self.parse_guard_not()?);
+        }
+        if items.len() == 1 {
+            Ok(items.pop().unwrap())
+        } else {
+            Ok(GuardPred::And(items))
+        }
+    }
+
+    fn parse_guard_not(&mut self) -> Result<GuardPred, String> {
+        self.depth += 1;
+        if self.depth > 64 {
+            return Err("Expression exceeds maximum nesting depth (64)".into());
+        }
+        let res = (|| {
+            if self.peek_ident_eq("not") {
+                self.next();
+                let inner = self.parse_guard_not()?;
+                return Ok(GuardPred::Not(Box::new(inner)));
+            }
+            if *self.peek() == Token::LParen {
+                let save = self.pos;
+                self.next();
+                if let Ok(pred) = self.parse_guard_or() {
+                    if *self.peek() == Token::RParen {
+                        self.next();
+                        if !matches!(
+                            self.peek(),
+                            Token::Lt | Token::Le | Token::Gt | Token::Ge | Token::EqEq
+                        ) {
+                            return Ok(pred);
+                        }
+                    }
+                }
+                self.pos = save;
+            }
+            self.parse_guard_cmp()
+        })();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_guard_cmp(&mut self) -> Result<GuardPred, String> {
+        let lhs = self.parse_expr(0)?;
+        let cond_op = match self.next() {
+            Token::Lt => CondOp::Lt,
+            Token::Le => CondOp::Le,
+            Token::Gt => CondOp::Gt,
+            Token::Ge => CondOp::Ge,
+            Token::EqEq => CondOp::Eq,
+            other => return Err(format!("Expected comparison operator in if(), got {:?}", other)),
+        };
+        let rhs = self.parse_expr(0)?;
+        if matches!(
+            self.peek(),
+            Token::Lt | Token::Le | Token::Gt | Token::Ge | Token::EqEq
+        ) {
+            let mut cmps = vec![GuardPred::Cmp {
+                op: cond_op,
+                lhs,
+                rhs: rhs.clone(),
+            }];
+            let mut prev = rhs;
+            while matches!(
+                self.peek(),
+                Token::Lt | Token::Le | Token::Gt | Token::Ge | Token::EqEq
+            ) {
+                let op2 = match self.next() {
+                    Token::Lt => CondOp::Lt,
+                    Token::Le => CondOp::Le,
+                    Token::Gt => CondOp::Gt,
+                    Token::Ge => CondOp::Ge,
+                    Token::EqEq => CondOp::Eq,
+                    _ => unreachable!(),
+                };
+                let rhs2 = self.parse_expr(0)?;
+                cmps.push(GuardPred::Cmp {
+                    op: op2,
+                    lhs: prev,
+                    rhs: rhs2.clone(),
+                });
+                prev = rhs2;
+            }
+            return Ok(GuardPred::And(cmps));
+        }
+        Ok(GuardPred::Cmp {
+            op: cond_op,
+            lhs,
+            rhs,
+        })
+    }
+
     fn parse_call(&mut self, name: &str) -> Result<RawExpr, String> {
         let lower = name.to_ascii_lowercase();
         if lower == "if" || lower == "if_then_else" {
-            let cond_lhs = self.parse_expr(0)?;
-            let cond_op = match self.next() {
-                Token::Lt => CondOp::Lt,
-                Token::Le => CondOp::Le,
-                Token::Gt => CondOp::Gt,
-                Token::Ge => CondOp::Ge,
-                Token::EqEq => CondOp::Eq,
-                other => return Err(format!("Expected comparison operator in if(), got {:?}", other)),
-            };
-            let cond_rhs = self.parse_expr(0)?;
+            let guard = self.parse_guard_or()?;
             self.expect(Token::Comma)?;
             let then_branch = self.parse_expr(0)?;
             self.expect(Token::Comma)?;
             let else_branch = self.parse_expr(0)?;
             self.expect(Token::RParen)?;
-            return Ok(RawExpr::IfThenElse {
-                cond_op,
-                lhs: Box::new(cond_lhs),
-                rhs: Box::new(cond_rhs),
-                then_branch: Box::new(then_branch),
-                else_branch: Box::new(else_branch),
-            });
+            return Ok(guard.lower(then_branch, else_branch));
         }
 
         let mut args = Vec::new();
@@ -304,11 +443,116 @@ impl Parser {
             "abs" | "fabs" => Self::unary(UnaryOp::Abs, args, name),
             "exp" => Self::unary(UnaryOp::Exp, args, name),
             "log" | "ln" => Self::unary(UnaryOp::Log, args, name),
+            "log10" => {
+                if args.len() != 1 {
+                    return Err(format!("{} expects 1 argument, got {}", name, args.len()));
+                }
+                let x = args.pop().unwrap();
+                Ok(RawExpr::Binary {
+                    op: BinaryOp::Div,
+                    lhs: Box::new(RawExpr::Unary {
+                        op: UnaryOp::Log,
+                        arg: Box::new(x),
+                    }),
+                    rhs: Box::new(RawExpr::Unary {
+                        op: UnaryOp::Log,
+                        arg: Box::new(RawExpr::Const { value: 10.0 }),
+                    }),
+                })
+            }
             "sqrt" => Self::unary(UnaryOp::Sqrt, args, name),
             "sin" => Self::unary(UnaryOp::Sin, args, name),
             "cos" => Self::unary(UnaryOp::Cos, args, name),
+            "tan" => {
+                if args.len() != 1 {
+                    return Err(format!("{} expects 1 argument, got {}", name, args.len()));
+                }
+                let x = args.pop().unwrap();
+                Ok(RawExpr::Binary {
+                    op: BinaryOp::Div,
+                    lhs: Box::new(RawExpr::Unary {
+                        op: UnaryOp::Sin,
+                        arg: Box::new(x.clone()),
+                    }),
+                    rhs: Box::new(RawExpr::Unary {
+                        op: UnaryOp::Cos,
+                        arg: Box::new(x),
+                    }),
+                })
+            }
+            "sinh" => {
+                if args.len() != 1 {
+                    return Err(format!("{} expects 1 argument, got {}", name, args.len()));
+                }
+                let x = args.pop().unwrap();
+                let ex = RawExpr::Unary {
+                    op: UnaryOp::Exp,
+                    arg: Box::new(x.clone()),
+                };
+                let emx = RawExpr::Unary {
+                    op: UnaryOp::Exp,
+                    arg: Box::new(RawExpr::Unary {
+                        op: UnaryOp::Neg,
+                        arg: Box::new(x),
+                    }),
+                };
+                Ok(RawExpr::Binary {
+                    op: BinaryOp::Div,
+                    lhs: Box::new(RawExpr::Binary {
+                        op: BinaryOp::Sub,
+                        lhs: Box::new(ex),
+                        rhs: Box::new(emx),
+                    }),
+                    rhs: Box::new(RawExpr::Const { value: 2.0 }),
+                })
+            }
+            "cosh" => {
+                if args.len() != 1 {
+                    return Err(format!("{} expects 1 argument, got {}", name, args.len()));
+                }
+                let x = args.pop().unwrap();
+                let ex = RawExpr::Unary {
+                    op: UnaryOp::Exp,
+                    arg: Box::new(x.clone()),
+                };
+                let emx = RawExpr::Unary {
+                    op: UnaryOp::Exp,
+                    arg: Box::new(RawExpr::Unary {
+                        op: UnaryOp::Neg,
+                        arg: Box::new(x),
+                    }),
+                };
+                Ok(RawExpr::Binary {
+                    op: BinaryOp::Div,
+                    lhs: Box::new(RawExpr::Binary {
+                        op: BinaryOp::Add,
+                        lhs: Box::new(ex),
+                        rhs: Box::new(emx),
+                    }),
+                    rhs: Box::new(RawExpr::Const { value: 2.0 }),
+                })
+            }
             "tanh" => Self::unary(UnaryOp::Tanh, args, name),
             "step" | "heaviside" => Self::unary(UnaryOp::Step, args, name),
+            "kl_term" => {
+                if args.len() != 2 {
+                    return Err(format!("{} expects 2 arguments, got {}", name, args.len()));
+                }
+                let q = args.pop().unwrap();
+                let p = args.pop().unwrap();
+                Ok(RawExpr::Binary {
+                    op: BinaryOp::Mul,
+                    lhs: Box::new(p.clone()),
+                    rhs: Box::new(RawExpr::Unary {
+                        op: UnaryOp::Log,
+                        arg: Box::new(RawExpr::Binary {
+                            op: BinaryOp::Div,
+                            lhs: Box::new(p),
+                            rhs: Box::new(q),
+                        }),
+                    }),
+                })
+            }
             "logistic_sigmoid" => {
                 if args.len() != 1 {
                     return Err("logistic_sigmoid expects 1 argument".into());

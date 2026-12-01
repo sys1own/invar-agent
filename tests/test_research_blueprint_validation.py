@@ -111,6 +111,8 @@ def test_research_run_endpoint_payload_with_oversized_title(client, monkeypatch)
     import invar_agent.server as server
     from invar_agent.research.planner import parse_blueprint
 
+    monkeypatch.setenv("INVAR_NL_ENGINE", "legacy")
+
     async def formalization_boundary(question, blueprint, complete):
         return parse_blueprint(blueprint)
     monkeypatch.setattr('invar_agent.research.formalization.formalize_blueprint',formalization_boundary)

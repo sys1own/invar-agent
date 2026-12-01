@@ -1,18 +1,63 @@
-"""Optional, non-blocking provenance annotation linking formalized obligations back to user prose.
-
-The deterministic engine NEVER blocks or rejects a run based on natural-language prose parsing
-or quote-span mismatches. When a user explicitly writes a formula or number that matches
-uniquely in ``prompt``, provenance offsets are attached; otherwise the obligation proceeds
-cleanly with ``prompt_span=None`` and its formalized provenance recorded in ``assumptions_ledger``.
-"""
+"""Verbatim prompt provenance for formalized research obligations."""
 from __future__ import annotations
 
 import ast
 import copy
+from decimal import Decimal
 import re
+import unicodedata
+
+from pydantic import ValidationError
+
+from ..ir.provenance import (
+    _CLAIM,
+    _NUMBER,
+    bind_obligation_provenance,
+)
+from ..ir.schema import ObligationProvenance
 
 from . import meaningfulness as m
 from .expr_frontend import normalize_expression as _fe_normalize
+
+
+def classify_evidence_provenance(prompt: str, pack: dict, *, question_kind: str) -> dict:
+    pack = copy.deepcopy(pack)
+    for part in [pack, *pack.get("extensions", ())]:
+        classify_obligation_evidence(prompt, part["evidence"], question_kind=question_kind)
+    return pack
+
+
+def reconcile_boundary_obligations(prompt: str, obligations: list[dict]) -> bool:
+    from .claim_ledger import boundary_target_span
+
+    target = boundary_target_span(unicodedata.normalize("NFC", prompt))
+    if target is None:
+        return False
+    for ob in obligations:
+        span = ob.get("prompt_span")
+        if ob.get("obligation_class") == "HYPOTHESIS_TARGET" and span and span[0] <= target[0] < target[1] <= span[1]:
+            return True
+    return False
+
+
+def classify_obligation_evidence(prompt: str, evidence: dict, *, question_kind: str) -> None:
+    obligations = evidence.get("obligations", ())
+    if not isinstance(obligations, (tuple, list)):
+        return
+    kind = "COMPUTE" if evidence.get("claimless") is True else question_kind
+    classified = []
+    for obligation in obligations:
+        if not isinstance(obligation, dict):
+            classified.append(obligation)
+            continue
+        bound = bind_obligation_provenance(prompt, obligation, question_kind=kind)
+        role = obligation.get("obligation_class")
+        if role in ("CONSERVATION_GUARD", "STAGE_COUPLING") and bound["obligation_class"] == "HYPOTHESIS_TARGET":
+            bound["obligation_class"] = role
+        classified.append(bound)
+    evidence["obligations"] = classified
+    if not any(isinstance(ob, dict) and ob["obligation_class"] == "HYPOTHESIS_TARGET" for ob in classified):
+        evidence["claimless"] = True
 
 
 def _quote_tokens(text):
@@ -23,62 +68,20 @@ def _quote_tokens(text):
         r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?|[^\W\d]\w*|>=|<=|==|!=|\*\*|\S", text)]
 
 
-def _anchor_evidence(prompt, pack):
-    """Best-effort, non-blocking provenance span annotation.
+def attach_formal_evidence(blueprint, *, question_kind="MIXED"):
+    """Bind existing evidence or extract new, literal claims from the research prompt.
 
-    Attaches exact ``[start, end]`` spans when ``prompt_quote`` matches uniquely in ``prompt``.
-    Never raises on paraphrased prose, casual English prompts, or missing spans.
-    """
-    pack = copy.deepcopy(pack)
-    if not isinstance(pack, dict):
-        return pack
-    prompt_text = prompt if isinstance(prompt, str) else ""
-    tokens = _quote_tokens(prompt_text)
-    values = [token[0] for token in tokens]
-    for evidence in [pack.get("evidence", {}), *(extension.get("evidence", {}) for extension in pack.get("extensions", ()))]:
-        if not isinstance(evidence, dict):
-            continue
-        for obligation in evidence.get("obligations", ()):
-            if not isinstance(obligation, dict):
-                continue
-            quote = obligation.get("prompt_quote", "")
-            span = obligation.get("prompt_span")
-            if not isinstance(quote, str) or not quote.strip():
-                obligation["prompt_quote"] = str(obligation.get("expression") or "")
-                obligation.pop("prompt_span", None)
-                continue
-            if isinstance(span, (list, tuple)) and len(span) == 2 and all(type(v) is int for v in span):
-                start, end = span
-                if 0 <= start < end <= len(prompt_text) and prompt_text[start:end] == quote:
-                    continue
-            needle = [token[0] for token in _quote_tokens(quote)]
-            matches = [
-                (tokens[i][1], tokens[i + len(needle) - 1][2])
-                for i in range(len(tokens) - len(needle) + 1)
-                if needle and values[i:i + len(needle)] == needle
-            ]
-            if len(matches) > 1 and isinstance(span, (list, tuple)) and len(span) == 2 and all(type(v) is int for v in span):
-                matches = [(s, e) for s, e in matches if s <= span[0] < e or s < span[1] <= e]
-            if len(matches) == 1:
-                start, end = matches[0]
-                obligation.update(prompt_quote=prompt_text[start:end], prompt_span=[start, end])
-            else:
-                # Non-blocking provenance: retain quote text as provenance note, drop unanchored span.
-                obligation.pop("prompt_span", None)
-    return pack
-
-
-def attach_formal_evidence(blueprint):
-    """Attach optional non-blocking provenance spans to an existing blueprint's IHCG evidence.
-
-    When ``ihcg_evidence`` is already present, annotates provenance spans without ever blocking.
+    Existing obligations are never re-anchored or granted missing provenance.
     When ``ihcg_evidence`` is absent, attempts optional literal extraction only if unambiguous
     formal lines (Claim:/Model:/x in [a,b]) exist, and silently returns the blueprint unchanged
     for natural-language prose.
     """
-    prompt = blueprint.research_prompt or blueprint.falsifiable_hypothesis
+    prompt = unicodedata.normalize("NFC", blueprint.research_prompt or "")
     if blueprint.ihcg_evidence is not None:
-        return blueprint.model_copy(update={"ihcg_evidence": _anchor_evidence(prompt, blueprint.ihcg_evidence)})
+        pack = classify_evidence_provenance(prompt, blueprint.ihcg_evidence, question_kind=question_kind)
+        return blueprint.model_copy(update={"ihcg_evidence": pack})
+    if question_kind == "COMPUTE":
+        return blueprint
     bounds = {match[1]: (float(match[2]), float(match[3])) for match in re.finditer(
         r"\b([A-Za-z_]\w*)\s+in\s*\[\s*([-+\d.eE]+)\s*,\s*([-+\d.eE]+)\s*\]", prompt)}
     claims, assumptions, equations = [], [], {}
@@ -88,8 +91,7 @@ def attach_formal_evidence(blueprint):
             start = match.start(2) + len(match[2]) - len(match[2].lstrip())
             fe = _fe_normalize(formula, declared_symbols=bounds.keys(), domain=bounds)
             expr_out = fe.canonical if fe.ok and fe.canonical is not None else formula
-            claims.append(dict(id=f"h{len(claims)}", expression=expr_out, obligation_class="HYPOTHESIS_TARGET",
-                prompt_quote=prompt[start:start + len(formula)], prompt_span=[start, start + len(formula)]))
+            claims.append(_literal_claim(f"h{len(claims)}", expr_out, formula, start))
         elif label == "assume":
             fe = _fe_normalize(formula, declared_symbols=bounds.keys(), domain=bounds)
             assumptions.append(fe.canonical if fe.ok and fe.canonical is not None else formula)
@@ -113,8 +115,7 @@ def attach_formal_evidence(blueprint):
             except (ValueError, SyntaxError):
                 node = None
             if isinstance(node, (ast.Compare, ast.BoolOp)):
-                claims.append(dict(id="h0", expression=cand, obligation_class="HYPOTHESIS_TARGET",
-                    prompt_quote=formula, prompt_span=[start, start + len(formula)]))
+                claims.append(_literal_claim("h0", cand, formula, start))
     if not claims or not bounds:
         return blueprint
     for match in re.finditer(r"(?m)^\s*([A-Za-z_]\w*)\s*=(?!=)\s*([^\n]+)$", prompt):
@@ -158,8 +159,15 @@ def attach_formal_evidence(blueprint):
     pack = dict(evidence=dict(slots=slots, equations=equations, environmental_assumptions=assumptions, obligations=claims,
         mechanism_parameters=[s.strip() for s in mechanism[1].split(",")] if mechanism else [],
         quantifier_mode=quantifier[1].upper() if quantifier else "FORALL"), domain=bounds, archetype=archetype[1].upper() if archetype else "ODE_PDE")
+    pack = classify_evidence_provenance(prompt, pack, question_kind=question_kind)
     try:
         m.IhcgCompiler().compile_from_prompt(prompt, **pack)
     except (ValueError, TypeError, SyntaxError):
         return blueprint
     return blueprint.model_copy(update={"ihcg_evidence": pack})
+
+
+def _literal_claim(id, expression, quote, start):
+    return dict(id=id, expression=expression, provenance=dict(
+        origin="USER_PROMPT", quote=quote, span=[start, start + len(quote)], thresholds=_NUMBER.findall(quote),
+    ))

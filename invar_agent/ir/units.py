@@ -228,8 +228,12 @@ _UNITS: dict[str, _UnitDef] = {
     "M_sun": _u(_d(M=1), Fraction(198847, 10**5) * Fraction(10**30), False),
     "degC": _u(_d(Th=1), Fraction(1), False, offset=Fraction(27315, 100), kind="affine"),
     "°C": _u(_d(Th=1), Fraction(1), False, offset=Fraction(27315, 100), kind="affine"),
+    "delta_degC": _u(_d(Th=1), Fraction(1), False, kind="linear"),
+    "ddegC": _u(_d(Th=1), Fraction(1), False, kind="linear"),
     "degF": _u(_d(Th=1), Fraction(5, 9), False, offset=Fraction(45967, 100) * Fraction(5, 9), kind="affine"),
     "°F": _u(_d(Th=1), Fraction(5, 9), False, offset=Fraction(45967, 100) * Fraction(5, 9), kind="affine"),
+    "delta_degF": _u(_d(Th=1), Fraction(5, 9), False, kind="linear"),
+    "ddegF": _u(_d(Th=1), Fraction(5, 9), False, kind="linear"),
     "Morgan": _u(DIM_ZERO, Fraction(1), True),
     "M_centi": _u(DIM_ZERO, Fraction(1, 100), False),
     "cM": _u(DIM_ZERO, Fraction(1, 100), False),
@@ -388,7 +392,11 @@ def parse_unit(label: str) -> UnitParse:
             rhs = parse_term()
             compound_ops += 1
             if acc.kind == "affine" or rhs.kind == "affine":
-                raise UnitError("UNIT_AFFINE_IN_COMPOUND", f"Affine unit cannot appear in compound expression {label!r}")
+                advisories.append("UNIT_AFFINE_TREATED_AS_DELTA")
+                if acc.kind == "affine":
+                    acc = UnitParse(dim=acc.dim, scale=acc.scale, offset=Fraction(0), kind="linear", tags=acc.tags)
+                if rhs.kind == "affine":
+                    rhs = UnitParse(dim=rhs.dim, scale=rhs.scale, offset=Fraction(0), kind="linear", tags=rhs.tags)
             if op == "MUL":
                 new_dim = _dim_add(acc.dim, rhs.dim)
                 new_sc = (acc.scale * rhs.scale) if isinstance(acc.scale, Fraction) and isinstance(rhs.scale, Fraction) else float(acc.scale) * float(rhs.scale)
@@ -421,7 +429,8 @@ def parse_unit(label: str) -> UnitParse:
             else:
                 raise UnitError("UNIT_UNKNOWN", f"Invalid exponent token {nxt[1]!r} in {label!r}")
             if atom.kind == "affine" and exp != 1:
-                raise UnitError("UNIT_AFFINE_IN_COMPOUND", f"Affine unit cannot be exponentiated in {label!r}")
+                advisories.append("UNIT_AFFINE_TREATED_AS_DELTA")
+                atom = UnitParse(dim=atom.dim, scale=atom.scale, offset=Fraction(0), kind="linear", tags=atom.tags)
             compound_ops += 1
             new_dim = _dim_scale(atom.dim, exp)
             if isinstance(atom.scale, Fraction) and exp.denominator == 1:

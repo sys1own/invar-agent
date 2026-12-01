@@ -1,6 +1,7 @@
 """Cumulative blueprint evolution, literature search, epistemic gate tests."""
 
 import ast
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -447,6 +448,7 @@ async def test_accretive_two_stage_run_commits_and_exports(tmp_path):
     assert [l.stage for l in state.blueprint.verified_layers] == [1, 2]
     unified = state.blueprint.unified_module_code
     assert "layer_1_step" in unified and "damping_force" in unified
+    assert hashlib.sha256(unified.encode()).hexdigest() == state.executed_module_digest
     assert state.checkpoint_path and Path(state.checkpoint_path).is_dir()
     assert (Path(state.checkpoint_path) / "stage_2_unified_module.py").exists()
     assert len(state.blueprint.evolution_history) >= 2
@@ -472,8 +474,21 @@ async def test_stage2_failure_rolls_back_delta_and_preserves_checkpoint(tmp_path
     assert state.status == "PARTIAL"
     assert len(state.blueprint.verified_layers) == 1
     assert state.checkpoint_path
+    assert hashlib.sha256(state.blueprint.unified_module_code.encode()).hexdigest() == state.executed_module_digest
     rollbacks = [h for h in state.blueprint.evolution_history if h.status != "VERIFIED"]
     assert rollbacks
+
+
+@pytest.mark.asyncio
+async def test_resume_accretion_from_executed_checkpoint(tmp_path):
+    first = await ResearchStateMachine(tmp_path).run(_blueprint())
+    assert first.status == "VERIFIED"
+    checkpoint = Path(first.checkpoint_path) / "blueprint.json"
+    bp = ResearchBlueprint.model_validate_json(checkpoint.read_text())
+    bp = bp.model_copy(update={"target_research_stages": 2})
+    state = await ResearchStateMachine(tmp_path, stage_synthesizer=_two_stage_synthesizer()).run(bp)
+    assert state.status == "VERIFIED"
+    assert [layer.stage for layer in state.blueprint.verified_layers] == [1, 2]
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,347 @@
+"""Line 3: Surgical 1-hop def-use slicer, allow-listed patch applier, and fingerprint breaker (Section 7.4)."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import re
+from typing import Any, Literal
+
+import blake3
+from pydantic import ValidationError
+
+from invar_agent.nl.contracts import (
+    BlueprintPatch,
+    CompilerDiagnosticSlice,
+    DiagnosticItem,
+    IntentBlueprint,
+)
+from invar_agent.nl.fidelity import compute_claim_lock
+
+MAX_REPAIRS = 2
+_MAX_CONTEXT_CHARS = 1600  # ~400 tokens
+_IDENT_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*)\b")
+
+_COLLECTION_ID_KEY: dict[str, str] = {
+    "symbols": "name",
+    "equations": "id",
+    "families": "id",
+    "conservation_pools": "id",
+    "functionals": "id",
+    "intent_items": "id",
+    "analyses": "id",
+    "assumptions_ledger": "id",
+    "leaf_extensions": "id",
+}
+
+
+def compute_diagnostic_fingerprint(diagnostics: list[DiagnosticItem] | tuple[DiagnosticItem, ...]) -> str:
+    """BLAKE3 of `(error_code, sorted offending ids, normalized message)` over the diagnostic set."""
+    rows = sorted(
+        (
+            d.error_code,
+            d.offending_collection,
+            d.offending_id,
+            re.sub(r"\s+", " ", d.math_explanation.strip().lower()),
+        )
+        for d in diagnostics
+    )
+    raw = json.dumps(rows, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return blake3.blake3(raw).hexdigest()
+
+
+@dataclass
+class FingerprintBreaker:
+    max_repairs: int = MAX_REPAIRS
+    seen_fingerprints: set[str] = field(default_factory=set)
+    attempts: int = 0
+
+    def should_stop(self, fingerprint: str) -> tuple[bool, str]:
+        if self.attempts >= self.max_repairs:
+            return True, "MAX_REPAIRS_REACHED"
+        if fingerprint in self.seen_fingerprints:
+            return True, "REPEATED_DIAGNOSTIC_FINGERPRINT"
+        self.seen_fingerprints.add(fingerprint)
+        return False, ""
+
+    def record_attempt(self) -> None:
+        self.attempts += 1
+
+
+def build_diagnostic_slice(
+    blueprint: IntentBlueprint,
+    diagnostics: list[DiagnosticItem] | tuple[DiagnosticItem, ...],
+    *,
+    attempt_number: int,
+    locked_equation_ids: frozenset[str] = frozenset(),
+) -> CompilerDiagnosticSlice:
+    """Construct a bounded (<= 400 tokens) 1-hop def-use diagnostic slice with strict allow list."""
+    fp = compute_diagnostic_fingerprint(diagnostics)
+    sym_by_name = {s.name: s for s in blueprint.symbols}
+    eq_by_id = {e.id: e for e in blueprint.equations}
+    claim_by_id = {c.id: c for c in blueprint.intent_items}
+
+    # 1-hop def-use closure
+    ctx_syms: set[str] = set()
+    ctx_eqs: set[str] = set()
+    ctx_claims: set[str] = set()
+    allowed: set[str] = set()
+
+    for d in diagnostics:
+        col, oid = d.offending_collection, d.offending_id
+        if col == "symbols":
+            ctx_syms.add(oid)
+            allowed.add(f"symbols:{oid}")
+            allowed.add(f"symbols:{oid}.unit")
+            allowed.add(f"symbols:{oid}.value_expr")
+            allowed.add(f"symbols:{oid}.domain_low")
+            allowed.add(f"symbols:{oid}.domain_high")
+            # 1-hop: equations referencing this symbol
+            for e in blueprint.equations:
+                if oid in _IDENT_RE.findall(f"{e.lhs} {e.rhs} {e.regime_condition}"):
+                    ctx_eqs.add(e.id)
+        elif col == "equations":
+            ctx_eqs.add(oid)
+            if oid not in locked_equation_ids:
+                allowed.add(f"equations:{oid}")
+                allowed.add(f"equations:{oid}.rhs")
+                allowed.add(f"equations:{oid}.lhs")
+                allowed.add(f"equations:{oid}.regime_condition")
+            if d.error_code == "E_UNDEFINED_SYMBOL":
+                m_undef = re.search(
+                    r"(?:Undefined symbol|target symbol)\s+'([A-Za-z][A-Za-z0-9_]*)'",
+                    d.math_explanation,
+                )
+                if m_undef:
+                    allowed.add(f"symbols:{m_undef.group(1)}")
+            eq = eq_by_id.get(oid)
+            if d.error_code in ("E_REGIME_OVERLAP", "E_OVERDETERMINED_SYSTEM") and eq is not None:
+                for other_eq in blueprint.equations:
+                    if other_eq.lhs == eq.lhs:
+                        ctx_eqs.add(other_eq.id)
+                        if other_eq.id not in locked_equation_ids:
+                            allowed.add(f"equations:{other_eq.id}")
+                            allowed.add(f"equations:{other_eq.id}.regime_condition")
+                            allowed.add(f"equations:{other_eq.id}.rhs")
+            if eq is not None:
+                for tok in _IDENT_RE.findall(f"{eq.lhs} {eq.rhs} {eq.regime_condition}"):
+                    if tok in sym_by_name:
+                        ctx_syms.add(tok)
+                        if d.error_code in ("E_DIMENSIONAL_MISMATCH", "E_UNIT_UNKNOWN", "E_AFFINE_UNIT_CALCULUS"):
+                            allowed.add(f"symbols:{tok}.unit")
+        elif col == "intent_items":
+            ctx_claims.add(oid)
+            c = claim_by_id.get(oid)
+            # Section 7.3: HYPOTHESIS_CLAIM allowed ONLY under E_PREDICATE_DRIFT or E_UNGROUNDED_CLAIM
+            if c is not None and c.role == "HYPOTHESIS_CLAIM":
+                if d.error_code == "E_PREDICATE_DRIFT":
+                    allowed.add(f"intent_items:{oid}.predicate_expr")
+                    allowed.add(f"intent_items:{oid}.source_quote")
+                elif d.error_code == "E_UNGROUNDED_CLAIM":
+                    allowed.add(f"intent_items:{oid}.source_quote")
+            elif oid != "root":
+                allowed.add(f"intent_items:{oid}")
+        elif col in (
+            "assumptions_ledger",
+            "conservation_pools",
+            "functionals",
+            "families",
+            "analyses",
+            "builder_overlay",
+            "dataset_bindings",
+            "leaf_extensions",
+            "leaf_outputs",
+        ):
+            allowed.add(f"{col}:{oid}")
+        elif col == "root":
+            allowed.add(f"root:{oid}")
+
+    context_obj: dict[str, Any] = {
+        "symbols": [sym_by_name[n].model_dump(mode="json") for n in sorted(ctx_syms) if n in sym_by_name],
+        "equations": [eq_by_id[i].model_dump(mode="json") for i in sorted(ctx_eqs) if i in eq_by_id],
+        "intent_items": [claim_by_id[i].model_dump(mode="json") for i in sorted(ctx_claims) if i in claim_by_id],
+    }
+    ctx_json = json.dumps(context_obj, separators=(",", ":"), ensure_ascii=True)
+    if len(ctx_json) > _MAX_CONTEXT_CHARS:
+        # Trim descriptions first to stay within the 400-token budget
+        for s in context_obj["symbols"]:
+            s["description"] = ""
+        ctx_json = json.dumps(context_obj, separators=(",", ":"), ensure_ascii=True)[:_MAX_CONTEXT_CHARS]
+
+    return CompilerDiagnosticSlice(
+        diagnostic_fingerprint=fp,
+        attempt_number=attempt_number,
+        diagnostics=list(diagnostics),
+        def_use_context_json=ctx_json,
+        allowed_patch_targets=sorted(allowed),
+    )
+
+
+@dataclass(frozen=True)
+class PatchApplyResult:
+    ok: bool
+    blueprint: IntentBlueprint
+    error: str = ""
+    claim_drift_log: tuple[dict[str, str], ...] = ()
+
+
+def apply_blueprint_patch(
+    blueprint: IntentBlueprint,
+    patch: BlueprintPatch,
+    *,
+    allowed_targets: list[str] | set[str],
+    mode: Literal["research", "builder"],
+    claim_lock_before: str | None = None,
+    drift_allowed_claim_ids: frozenset[str] = frozenset(),
+    locked_equation_ids: frozenset[str] = frozenset(),
+) -> PatchApplyResult:
+    """Apply a `BlueprintPatch` enforcing allow list, claim lock, and vault/upload equation lock."""
+    allow_set = set(allowed_targets)
+    data = blueprint.model_dump(mode="json")
+    claim_before_map = {
+        c.id: c.model_dump(mode="json")
+        for c in blueprint.intent_items
+        if c.role == "HYPOTHESIS_CLAIM"
+    }
+    drift_log: list[dict[str, str]] = []
+
+    for op in patch.operations:
+        col = op.collection
+        tid = op.target_id
+        fld = op.field.strip()
+        target_key = f"{col}:{tid}.{fld}" if fld else f"{col}:{tid}"
+
+        # Parse value_json strictly first so `add` on assumptions_ledger can be scoped by symbol_or_eq_ref
+        parsed_val: Any = None
+        if op.op != "remove":
+            try:
+                parsed_val = json.loads(op.value_json)
+            except json.JSONDecodeError as exc:
+                return PatchApplyResult(
+                    ok=False,
+                    blueprint=blueprint,
+                    error=f"INVALID_VALUE_JSON: {exc}",
+                )
+
+        # Enforce allow list (exact field, whole-item target, or assumptions_ledger add referencing an allowed symbol/eq)
+        ref_allowed = (
+            col == "assumptions_ledger"
+            and op.op == "add"
+            and isinstance(parsed_val, dict)
+            and f"assumptions_ledger:{parsed_val.get('symbol_or_eq_ref', '')}" in allow_set
+        )
+        if target_key not in allow_set and f"{col}:{tid}" not in allow_set and not ref_allowed:
+            return PatchApplyResult(
+                ok=False,
+                blueprint=blueprint,
+                error=f"PATCH_TARGET_FORBIDDEN: {target_key!r} is not in allowed_patch_targets",
+            )
+
+        # Enforce vault/upload equation lock
+        if col == "equations" and tid in locked_equation_ids:
+            return PatchApplyResult(
+                ok=False,
+                blueprint=blueprint,
+                error=f"LOCKED_EQUATION_FORBIDDEN: cannot modify vault/upload equation {tid!r}",
+            )
+
+        # Enforce Claim Lock: never add or remove HYPOTHESIS_CLAIM; only modify under drift exception
+        if col == "intent_items":
+            if op.op in ("add", "remove"):
+                return PatchApplyResult(
+                    ok=False,
+                    blueprint=blueprint,
+                    error="CLAIM_LOCK_VIOLATION: patches may never add or remove intent_items",
+                )
+            if tid in claim_before_map and tid not in drift_allowed_claim_ids:
+                return PatchApplyResult(
+                    ok=False,
+                    blueprint=blueprint,
+                    error=f"CLAIM_LOCK_VIOLATION: HYPOTHESIS_CLAIM {tid!r} is locked",
+                )
+
+        if col == "root":
+            if op.op != "replace" or tid not in data:
+                return PatchApplyResult(ok=False, blueprint=blueprint, error=f"Invalid root field {tid!r}")
+            data[tid] = parsed_val
+            continue
+
+        if col == "builder_overlay":
+            if op.op != "replace" or tid not in data["builder_overlay"]:
+                return PatchApplyResult(ok=False, blueprint=blueprint, error=f"Invalid builder_overlay field {tid!r}")
+            data["builder_overlay"][tid] = parsed_val
+            continue
+
+        if col in ("leaf_extensions", "leaf_outputs", "dataset_bindings"):
+            container = data["builder_overlay"][col]
+        else:
+            container = data[col]
+
+        id_key = _COLLECTION_ID_KEY.get(col, "id")
+        def _coerce_str_fields(obj: Any) -> Any:
+            _STR_FIELDS = {
+                "value_expr", "domain_low", "domain_high", "unit", "description",
+                "lhs", "rhs", "solve_for", "regime_condition", "total_expr",
+                "window_low", "window_high", "predicate_expr", "source_quote",
+                "assumption_text", "justification", "symbol_or_eq_ref",
+            }
+            if isinstance(obj, dict):
+                return {
+                    k: (str(v) if k in _STR_FIELDS and isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+                    for k, v in obj.items()
+                }
+            return obj
+
+        if op.op == "add":
+            if not isinstance(parsed_val, dict):
+                return PatchApplyResult(ok=False, blueprint=blueprint, error="add requires a JSON object")
+            container.append(_coerce_str_fields(parsed_val))
+        elif op.op == "remove":
+            new_c = [item for item in container if item.get(id_key) != tid]
+            if len(new_c) == len(container):
+                return PatchApplyResult(ok=False, blueprint=blueprint, error=f"Item {tid!r} not found in {col}")
+            container[:] = new_c
+        elif op.op == "replace":
+            matched = [item for item in container if item.get(id_key) == tid]
+            if not matched:
+                if col == "assumptions_ledger" and isinstance(parsed_val, dict):
+                    container.append(_coerce_str_fields(parsed_val))
+                    continue
+                return PatchApplyResult(ok=False, blueprint=blueprint, error=f"Item {tid!r} not found in {col}")
+            item = matched[0]
+            if fld:
+                if fld not in item:
+                    return PatchApplyResult(ok=False, blueprint=blueprint, error=f"Unknown field {fld!r} on {col}:{tid}")
+                before_val = item[fld]
+                if isinstance(before_val, str) and isinstance(parsed_val, (int, float)) and not isinstance(parsed_val, bool):
+                    parsed_val = str(parsed_val)
+                item[fld] = parsed_val
+                if col == "intent_items" and tid in claim_before_map:
+                    drift_log.append({
+                        "claim_id": tid,
+                        "field": fld,
+                        "before": str(before_val),
+                        "after": str(parsed_val),
+                    })
+            else:
+                if not isinstance(parsed_val, dict):
+                    return PatchApplyResult(ok=False, blueprint=blueprint, error="Whole-item replace requires a JSON object")
+                idx = container.index(item)
+                container[idx] = _coerce_str_fields(parsed_val)
+
+    try:
+        from invar_agent.nl.contracts import blueprint_from_wire
+
+        new_bp = blueprint_from_wire(data, mode=mode)
+    except (ValidationError, ValueError) as exc:
+        return PatchApplyResult(ok=False, blueprint=blueprint, error=f"PATCH_SCHEMA_INVALID: {exc}")
+
+    # Verify Claim Lock preserved when no drift exception was exercised
+    if claim_lock_before is not None and not drift_allowed_claim_ids:
+        if compute_claim_lock(new_bp) != claim_lock_before:
+            return PatchApplyResult(
+                ok=False,
+                blueprint=blueprint,
+                error="CLAIM_LOCK_VIOLATION: claim_lock digest changed after patch",
+            )
+
+    return PatchApplyResult(ok=True, blueprint=new_bp, claim_drift_log=tuple(drift_log))

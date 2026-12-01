@@ -193,18 +193,23 @@ fn write_jcs_value(val: &JcsValue, out: &mut String) -> Result<(), String> {
         JcsValue::Bool(true) => out.push_str("true"),
         JcsValue::Bool(false) => out.push_str("false"),
         JcsValue::Int(i) => {
-            // Integers within IEEE-754 exact range format as plain decimal; outside use f64 rule
             if (-9_007_199_254_740_991i64..=9_007_199_254_740_991i64).contains(i) {
                 out.push_str(&i.to_string());
             } else {
-                out.push_str(&format_es2015_f64(*i as f64)?);
+                return Err(format!(
+                    "RFC 8785 JCS error: integer {} outside exact IEEE-754 safe range [-(2^53-1), 2^53-1]",
+                    i
+                ));
             }
         }
         JcsValue::Uint(u) => {
             if *u <= 9_007_199_254_740_991u64 {
                 out.push_str(&u.to_string());
             } else {
-                out.push_str(&format_es2015_f64(*u as f64)?);
+                return Err(format!(
+                    "RFC 8785 JCS error: integer {} outside exact IEEE-754 safe range [-(2^53-1), 2^53-1]",
+                    u
+                ));
             }
         }
         JcsValue::Float(f) => {

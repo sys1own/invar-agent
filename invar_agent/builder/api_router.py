@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import zipfile
+from typing import Any
 from pathlib import Path
 from uuid import uuid4
 
@@ -270,7 +271,12 @@ def create_builder_router(state):
             ids = [item.removeprefix('@research:') for item in ids]
             for item in ids:
                 identifier(item)
-            if spec_text and spec_text.strip():
+            from invar_agent.nl.engine import resolve_engine
+            from invar_agent.server import _nl_llm_callable
+
+            nl_caller = _nl_llm_callable(state) if resolve_engine() == "v2" else None
+            use_nl_spec = bool(spec_text and spec_text.strip() and nl_caller is not None)
+            if spec_text and spec_text.strip() and not use_nl_spec:
                 spec_path = stage / 'inline_spec.md'
                 spec_path.write_text(spec_text, encoding='utf-8')
                 paths.append(str(spec_path))
@@ -284,12 +290,21 @@ def create_builder_router(state):
                             raise HTTPException(413, 'Upload exceeds 50 MB')
                         output.write(chunk)
                 paths.append(str(path))
-            if not paths and not ids:
+            if not paths and not ids and not use_nl_spec:
                 raise HTTPException(422, 'Supply uploads, spec_text, or vault_ids')
-            pipeline = CanonicalResearchIngestionPipeline(state.workspace_root,
-                llm_client=service.client() if allow_llm_disambiguation else None)
+            pipeline = CanonicalResearchIngestionPipeline(
+                state.workspace_root,
+                llm_client=service.client() if allow_llm_disambiguation else None,
+                nl_caller=nl_caller,
+            )
             def extract():
-                return pipeline.ingest(IngestionRequest(upload_paths=paths,vault_run_ids=ids))
+                return pipeline.ingest(
+                    IngestionRequest(
+                        upload_paths=paths,
+                        vault_run_ids=ids,
+                        spec_text=spec_text if use_nl_spec else None,
+                    )
+                )
             ir = await run_in_threadpool(extract)
             service.save('ir',ir.ir_id,ir.model_dump(mode='json'))
             service.emit('log','builder.ingest_complete',{'build_id':None,'ir_id':ir.ir_id,'source_mode':ir.source_mode,
@@ -396,7 +411,10 @@ def create_builder_router(state):
         previous = HISCache(state.workspace_root,build_id,old_root/'workspace').load()
         schedule = WavefrontScheduler(old_root/'workspace').plan(uast,previous)
         value['wavefront_schedule'] = schedule.model_dump(mode='json')
-        prior_ir = json.loads((old_root/'canonical_research_ir.json').read_text(encoding="utf-8"))
+        prior_ir_path = old_root/'canonical_research_ir.json'
+        if not prior_ir_path.exists():
+            raise HTTPException(409, 'Build has no persisted canonical_research_ir.json; ingest and plan before rebuilding')
+        prior_ir = json.loads(prior_ir_path.read_text(encoding="utf-8"))
         if service.ir(value['ir_id']).ir_blake3_digest != prior_ir['ir_blake3_digest']:
             value['inherited_fallbacks'] = service.status(build_id).get('fallbacks',[])
             next_id = uuid4().hex

@@ -18,6 +18,7 @@ from invar_agent.core.agent import VerifiedAutonomousAgent
 from invar_agent.copilot.agent import CopilotAgent
 from invar_agent.llm.clients import get_llm_client
 from invar_agent.llm.deepseek import DeepSeekChatClient, complete, validate_api_key
+from invar_agent.llm.telemetry import llm_call_context, run_context_scope
 from invar_agent.server import create_app
 
 
@@ -105,6 +106,38 @@ def test_fast_tier_client_uses_deepseek_flash():
     # Thinking mode rejects sampling params — they must never be sent.
     assert "temperature" not in call
     assert "top_p" not in call
+
+
+def test_capture_deepseek_completion_only_in_opted_in_run(tmp_path, monkeypatch):
+    directory = tmp_path / "capture"
+    fake = _FakeOpenAIClient()
+    client = DeepSeekChatClient(tier=Tier.FAST, api_key="test-private-credential", client=fake)
+    with run_context_scope("first"):
+        client.complete("disabled")
+    monkeypatch.setenv("INVAR_LLM_RESPONSE_CAPTURE_DIR", str(directory))
+    client.complete("unscoped")
+    assert not directory.exists()
+
+    with run_context_scope("second"), llm_call_context("sciir_pass2", attempt=2):
+        client.complete("prompt test-private-credential", thinking=False)
+
+    [capture] = directory.iterdir()
+    assert capture.name == "second.jsonl"
+    [record] = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines()]
+    assert record["phase"] == "sciir_pass2"
+    assert record["attempt"] == 2
+    assert record["request"]["messages"][-1] == {"role": "user", "content": "prompt sk-****"}
+    assert record["request"]["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert record["response"] == "ok"
+
+
+def test_capture_write_failure_does_not_discard_completion(tmp_path, monkeypatch):
+    blocked = tmp_path / "not_a_directory"
+    blocked.touch()
+    monkeypatch.setenv("INVAR_LLM_RESPONSE_CAPTURE_DIR", str(blocked))
+    client = DeepSeekChatClient(tier=Tier.FAST, api_key="sk-test", client=_FakeOpenAIClient())
+    with run_context_scope("first"):
+        assert client.complete("hello").content == "ok"
 
 
 def test_reasoning_tier_client_uses_deepseek_v4_pro():

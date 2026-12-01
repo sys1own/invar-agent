@@ -298,6 +298,19 @@ def test_native_hin_arena_and_healer():
     assert hasattr(native, "GraphPolyglotMaterializer")
 
 
+def test_native_healer_extraction_uses_eclass_root():
+    from invar_agent._native import repair_uast_expression
+
+    x = {"type": "reference", "name": "x"}
+    zero = {"type": "literal", "value": 0}
+    expr = x
+    for _ in range(12):
+        expr = {"type": "binop", "op": "+", "left": expr, "right": zero}
+    assert json.loads(repair_uast_expression(json.dumps(expr))) == x
+    unsupported = json.dumps({"type": "unknown"})
+    assert repair_uast_expression(unsupported) == unsupported
+
+
 @pytest.mark.asyncio
 async def test_heal_and_refine_routes_guard_failures_to_directives(tmp_path, monkeypatch):
     """Guard failures Tier-0 cannot fix escalate to the directive-only LLM."""

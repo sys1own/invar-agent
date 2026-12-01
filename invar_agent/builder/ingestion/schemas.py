@@ -35,6 +35,7 @@ class EquationRole(str, Enum):
     EVOLUTION_LAW = "EVOLUTION_LAW"
     ALGEBRAIC_CLOSURE = "ALGEBRAIC_CLOSURE"
     IMPLICIT_CLOSURE = "IMPLICIT_CLOSURE"
+    DIFFERENCE_LAW = "DIFFERENCE_LAW"
     INVARIANT_CONTRACT = "INVARIANT_CONTRACT"
     BOUNDARY_CONDITION = "BOUNDARY_CONDITION"
     INITIAL_CONDITION = "INITIAL_CONDITION"
@@ -108,6 +109,7 @@ class DisambiguationTriggerKind(str, Enum):
     PROSE_ONLY_CONSTANT = "PROSE_ONLY_CONSTANT"
     AMBIGUOUS_STATE_ORDERING = "AMBIGUOUS_STATE_ORDERING"
     IMPLICIT_BOUNDARY_CONDITION = "IMPLICIT_BOUNDARY_CONDITION"
+    EQUATION_PROPOSAL_REVIEW = "EQUATION_PROPOSAL_REVIEW"
 
 
 class DisambiguationFlag(StrictModel):
@@ -161,18 +163,6 @@ class SymbolResolution(StrictModel):
     bounds: IntervalBoundModel | None = None
 
 
-class IRReviewOverride(StrictModel):
-    equation_patches: list[EquationOverridePatch] = Field(default_factory=list)
-    constant_patches: list[ConstantOverridePatch] = Field(default_factory=list)
-    symbol_resolutions: list[SymbolResolution] = Field(default_factory=list)
-    state_symbol_order: list[str] | None = None
-    time_horizon_si_s: float | None = None
-    default_dt_si_s: float | None = None
-    default_steps: int | None = None
-    proposal_decisions: list[dict[str, Any]] = Field(default_factory=list)
-    approve: bool = True
-
-
 class ProposedSymbol(StrictModel):
     name: str
     role: Literal["STATE", "PARAMETER", "INPUT", "OUTPUT", "DERIVED"]
@@ -189,6 +179,19 @@ class EquationProposal(StrictModel):
 class ProposalDecision(StrictModel):
     flag_id: str
     accept: bool
+    canonical_latex: str | None = None
+
+
+class IRReviewOverride(StrictModel):
+    equation_patches: list[EquationOverridePatch] = Field(default_factory=list)
+    constant_patches: list[ConstantOverridePatch] = Field(default_factory=list)
+    symbol_resolutions: list[SymbolResolution] = Field(default_factory=list)
+    state_symbol_order: list[str] | None = None
+    time_horizon_si_s: float | None = None
+    default_dt_si_s: float | None = None
+    default_steps: int | None = None
+    proposal_decisions: list[ProposalDecision] = Field(default_factory=list)
+    approve: bool = True
 
 
 class RootBracket(StrictModel):
@@ -286,7 +289,7 @@ class SourceCertificateRef(StrictModel):
 class CanonicalResearchIR(StrictModel):
     schema_version: Literal["canonical_research_ir.v1"] = "canonical_research_ir.v1"
     ir_id: str
-    source_mode: Literal["vault", "upload", "hybrid"]
+    source_mode: Literal["vault", "upload", "hybrid", "prose"]
     vault_run_ids: list[str] = Field(default_factory=list)
     uploaded_files: list[str] = Field(default_factory=list)
     macro_domains: list[str] = Field(default_factory=list)
@@ -318,6 +321,8 @@ class CanonicalResearchIR(StrictModel):
     ir_verdict: str | None = None
     override_ledger: list[OverrideEntry] = Field(default_factory=list)
     dataset_schemas: list[DatasetSchema] = Field(default_factory=list)
+    root_brackets: list[RootBracket] = Field(default_factory=list)
+    nl_architecture_hints: dict[str, Any] = Field(default_factory=dict)
 
     @model_serializer(mode="wrap")
     def _omit_empty(self, handler):
@@ -330,6 +335,10 @@ class CanonicalResearchIR(StrictModel):
             data.pop("override_ledger", None)
         if not self.dataset_schemas:
             data.pop("dataset_schemas", None)
+        if not self.root_brackets:
+            data.pop("root_brackets", None)
+        if not self.nl_architecture_hints:
+            data.pop("nl_architecture_hints", None)
         return data
 
     @classmethod
@@ -439,12 +448,12 @@ class CanonicalResearchIR(StrictModel):
             state_variables=states,
             equations=eqs,
             constants=consts,
-            user_approved=True,
+            user_approved=False,
             ir_blake3_digest=sealed.sciir_commitment_blake3,
             sciir_commitment_blake3=sealed.sciir_commitment_blake3,
             blake3_receipt=sealed.ihcg_v1_commitment_blake3,
-            epistemic_verdict="VERIFIED_DISCOVERY",
-            research_import_role="POSITIVE_EVIDENCE",
+            epistemic_verdict=None,
+            research_import_role="LEGACY_UNVERIFIED",
         )
 
 
@@ -473,4 +482,5 @@ class ParsedDocument(StrictModel):
 class IngestionRequest(StrictModel):
     upload_paths: list[str] = Field(default_factory=list)
     vault_run_ids: list[str] = Field(default_factory=list)
+    spec_text: str | None = None
     title: str = "Scientific instrument"

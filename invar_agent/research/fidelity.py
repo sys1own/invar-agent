@@ -106,6 +106,69 @@ def _halton(index: int, base: int) -> float:
 _PRIMES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53)
 
 
+def _ast_to_sympy(node: Any, sp: Any, local_syms: Optional[Mapping[str, Any]] = None) -> Any:
+    """Convert a validated `invar.expr.v1` AST node to a SymPy expression without `sympify(str)`."""
+    from invar_agent.ir.expr_ast import Binary, Call, Cond, Const, Sym, Unary
+
+    if isinstance(node, Const):
+        frac = node.as_fraction()
+        return sp.Rational(frac.numerator, frac.denominator)
+    if isinstance(node, Sym):
+        if node.name == "pi":
+            return sp.pi
+        if node.name == "e":
+            return sp.E
+        if local_syms and node.name in local_syms:
+            return local_syms[node.name]
+        return sp.Symbol(node.name)
+    if isinstance(node, Unary):
+        return -_ast_to_sympy(node.arg, sp, local_syms)
+    if isinstance(node, Binary):
+        lhs = _ast_to_sympy(node.lhs, sp, local_syms)
+        rhs = _ast_to_sympy(node.rhs, sp, local_syms)
+        if node.op == "add":
+            return lhs + rhs
+        if node.op == "sub":
+            return lhs - rhs
+        if node.op == "mul":
+            return lhs * rhs
+        if node.op == "div":
+            return lhs / rhs
+        if node.op == "pow":
+            return lhs ** rhs
+        raise ValueError(f"Unsupported binary op {node.op!r} in SymPy conversion")
+    if isinstance(node, Call):
+        args = [_ast_to_sympy(a, sp, local_syms) for a in node.args]
+        fn_map = {
+            "sin": sp.sin,
+            "cos": sp.cos,
+            "tan": sp.tan,
+            "sinh": sp.sinh,
+            "cosh": sp.cosh,
+            "tanh": sp.tanh,
+            "exp": sp.exp,
+            "log": sp.log,
+            "ln": sp.log,
+            "log10": lambda x: sp.log(x, 10),
+            "sqrt": sp.sqrt,
+            "abs": sp.Abs,
+            "min": sp.Min,
+            "max": sp.Max,
+        }
+        fn = fn_map.get(node.fn)
+        if fn is None:
+            raise ValueError(f"Unsupported function {node.fn!r} in SymPy conversion")
+        return fn(*args)
+    if isinstance(node, Cond):
+        raise ValueError("Conditional expressions cannot be converted directly to smooth SymPy form")
+    raise ValueError(f"Unsupported AST node {type(node).__name__}")
+
+
+def _parse_validated_sympy(expr_text: str, sp: Any, local_syms: Optional[Mapping[str, Any]] = None) -> Any:
+    tree = parse_expr(expr_text, "formal")
+    return _ast_to_sympy(tree, sp, local_syms)
+
+
 def check_expression_equivalence(
     stated_rhs: str,
     compiled_rhs: str,
@@ -128,10 +191,10 @@ def check_expression_equivalence(
     except Exception:
         pass
 
-    # (b) Exact rational normal form via sympy.cancel / trigsimp
+    # (b) Exact rational normal form via sympy.cancel / trigsimp (validated AST only)
     try:
-        sa = sp.sympify(stated_rhs.replace("^", "**"), rational=True)
-        sb = sp.sympify(compiled_rhs.replace("^", "**"), rational=True)
+        sa = _parse_validated_sympy(stated_rhs, sp)
+        sb = _parse_validated_sympy(compiled_rhs, sp)
         diff = sp.cancel(sa - sb)
         if diff == 0 or sp.trigsimp(diff) == 0:
             return "EQUIVALENT", None
@@ -369,7 +432,7 @@ def compute_equilibrium_analytics(
     p_syms = {p: sp.Symbol(p) for p in params}
     all_locals = {s: sp.Symbol(s) for s in state_names}
     all_locals.update(p_syms)
-    f_exprs = [sp.sympify(rhs_exprs[s].replace("^", "**"), locals=all_locals, rational=True) for s in state_names]
+    f_exprs = [_parse_validated_sympy(rhs_exprs[s], sp, all_locals) for s in state_names]
     j_sym = sp.Matrix(f_exprs).jacobian(syms)
 
     # Damped Newton solve for equilibrium F(x*, p) = 0

@@ -7,12 +7,15 @@ import json
 import os
 import re
 import time
+import unicodedata
 from contextvars import ContextVar
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterable, Literal, Optional, Union
 
 from pydantic import Field, create_model, model_validator
+
+from ..ir.schema import ObligationProvenance
 
 from . import meaningfulness as m
 from .blueprint_compiler import BlueprintDiagnostic, compile_and_preflight_blueprint
@@ -162,14 +165,15 @@ class QuantifierBinderInput(m.StrictModel):
 class TypedObligationInput(m.StrictModel):
     id: str = Field(min_length=1)
     predicate: dict[str, Any] = Field(min_length=1)
-    obligation_class: Literal["HYPOTHESIS_TARGET", "CONSERVATION_GUARD", "STAGE_COUPLING"]
+    obligation_class: Literal["HYPOTHESIS_TARGET", "CONSERVATION_GUARD", "STAGE_COUPLING", "AUXILIARY"]
+    provenance: ObligationProvenance | None = None
     prompt_quote: str = ""
     prompt_span: Optional[tuple[int, int]] = None
 
 
 def _evidence_pack_model():
     names = ('slots', 'equations', 'quantifier_mode', 'mechanism_parameters',
-             'control_values', 'perturbation_target', 'mc_difference_bounds', 'assumptions_ledger')
+             'control_values', 'perturbation_target', 'mc_difference_bounds', 'assumptions_ledger', 'claimless')
     fields: dict[str, Any] = {
         name: (m.IhcgGraph.model_fields[name].annotation, copy.deepcopy(m.IhcgGraph.model_fields[name]))
         for name in names
@@ -314,6 +318,7 @@ async def _targeted_field_repair(
     caller,
     *,
     question: str,
+    question_kind: str = "MIXED",
     max_attempts: int = 2,
 ) -> Optional[Any]:
     """Run bounded per-field repair before whole-pack retries.
@@ -403,7 +408,7 @@ async def _targeted_field_repair(
 
         if not guard_failures and applied == len(repairable):
             recheck = compile_and_preflight_blueprint(
-                blueprint, candidate_pack, question=question, run_z3_preflight=True
+                blueprint, candidate_pack, question=question, run_z3_preflight=True, question_kind=question_kind
             )
             if recheck.ok:
                 return recheck
@@ -418,8 +423,9 @@ async def _targeted_field_repair(
     return None
 
 
-async def formalize_blueprint(question, blueprint, complete, *, repair_complete=None):
+async def formalize_blueprint(question, blueprint, complete, *, repair_complete=None, question_kind="MIXED"):
     from ..llm.telemetry import llm_call_context
+    from .claim_ledger import boundary_target_span
     from .planner import _FORMAL_EXAMPLE_PACK, _FORMAL_EXAMPLE_PROMPT, _extract_json, _parse_planned_blueprint, compute_healing_error_fingerprint
     example = copy.deepcopy(_FORMAL_EXAMPLE_PACK)
     example['evidence'].pop('slots')
@@ -464,8 +470,8 @@ async def formalize_blueprint(question, blueprint, complete, *, repair_complete=
         'expressed directly in terms of the governing physical/mathematical variables (e.g. `eta >= 0.65`), NEVER as an unmodeled boolean flag '
         'or sample counter like `feasible_count >= 1`; put governing dynamics/equilibrium equations in equations{}, NEVER duplicate '
         'large nonlinear equations inside implies(...) in obligations[], and NEVER emit duplicate obligations. '
-        'For quantifier_mode="BOUNDARY" problems, put ONLY the single valid-regime inequality as the HYPOTHESIS_TARGET '
-        '(e.g. `R_eff <= 1.0`) — NEVER put both opposing regimes (`x <= c` and `x > c`) into obligations[]; the boundary certifier brackets both sides. '
+        'For quantifier_mode="BOUNDARY", put ONLY the requested observable comparison to its threshold in HYPOTHESIS_TARGET. '
+        'For an equality crossing, use the direct equality, not an absolute-error inequality, optimizer, or expanded governing equation. '
         'Every ODE_RHS / FIXED_POINT_RESIDUAL / FIXED_POINT_MAP equation MUST include explicit state_symbol naming its DYNAMIC_STATE. '
         'Use wide physical domain bounds for DERIVED_OBSERVABLEs (never tight bounds that already imply a HYPOTHESIS_TARGET and cause redundant_conjuncts). '
         'For fixed-point equilibrium problems, set archetype="FIXED_POINT", quantifier_mode="EXISTS", and declare one '
@@ -484,11 +490,14 @@ async def formalize_blueprint(question, blueprint, complete, *, repair_complete=
         'Quantified example: "for all R0 in [2,4], Reff<1" -> `quantifier_mode="BOUNDARY"`, `domain={"R0":[2,4],...}`, '
         '`quantifier_binders=[{"symbol":"R0","lo":2,"hi":4,"lo_open":false,"hi_open":false}]`, '
         'and obligation `{"id":"h0","expression":"Reff < 1","obligation_class":"HYPOTHESIS_TARGET"}` (bare inequality, never "For all ..."). '
-        'Optional provenance: set `prompt_quote` to a brief quote or summary of the user claim (never blocks on paraphrasing). '
+        'Each user claim requires `provenance` with origin USER_PROMPT and a `quote` copied verbatim from the original request, '
+        'including every threshold literal. Do not supply offsets. Never fabricate a claim for a compute-only request. '
         'Preserve strict criteria exactly: x < 1 must not become x < 1 - epsilon.\n'
+        'List swept inputs in mechanism_parameters with their full domain, not in control_values. '
+        'Reserve control_values for fixed inputs.\n'
         'JSON schema derived from the compiler models:\n' + json.dumps(judgment_json_schema()) +
         '\nWorked example (unrelated; blueprint has typed dimensionless x,y):\n' + _FORMAL_EXAMPLE_PROMPT + '\n' + json.dumps(example) +
-        '\nOriginal request:\n' + question + '\nImmutable blueprint:\n' + json.dumps(blueprint)
+        '\nOriginal request:\n' + unicodedata.normalize("NFC", question) + '\nImmutable blueprint:\n' + json.dumps(blueprint)
     )
     base_prompt = prompt
     errors = []
@@ -517,7 +526,9 @@ async def formalize_blueprint(question, blueprint, complete, *, repair_complete=
             if 'extensions' in pack:
                 raise ValueError('ihcg_evidence.extensions: evidence-only formalization cannot add stage extensions')
             # Layer 3 Tier-0 Deterministic Blueprint Compiler & Preflight Gate
-            preflight = compile_and_preflight_blueprint(blueprint, pack, question=question, run_z3_preflight=True)
+            preflight = compile_and_preflight_blueprint(
+                blueprint, pack, question=question, run_z3_preflight=True, question_kind=question_kind
+            )
             if not preflight.ok:
                 # Step 4: targeted per-field repair (max 2 attempts, meaning-locked) before whole-pack retry
                 repaired = await _targeted_field_repair(
@@ -526,6 +537,7 @@ async def formalize_blueprint(question, blueprint, complete, *, repair_complete=
                     preflight.diagnostics,
                     repair_complete or complete,
                     question=question,
+                    question_kind=question_kind,
                     max_attempts=2,
                 )
                 if repaired is not None and repaired.ok:
@@ -536,6 +548,12 @@ async def formalize_blueprint(question, blueprint, complete, *, repair_complete=
                 raise ValueError(preflight.error_summary())
             compiled_bp = preflight.compiled_blueprint
             compiled_pack = preflight.compiled_ihcg_pack
+            if boundary_target_span(question) and (
+                compiled_pack["evidence"].get("claimless") or compiled_pack["evidence"].get("quantifier_mode") != "BOUNDARY"
+            ):
+                raise ValueError("NO_PROMPT_GROUNDED_HYPOTHESIS: copy the boundary request verbatim, "
+                                 "and compare the declared observable directly to the quoted threshold. "
+                                 "Keep domain bounds and model coefficients out of the hypothesis.")
             _evidence_pack_model().model_validate_json(json.dumps(
                 {k: v for k, v in compiled_pack.items() if k != 'execution'}, allow_nan=False
             ))

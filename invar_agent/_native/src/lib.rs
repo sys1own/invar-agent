@@ -114,7 +114,7 @@ fn py_expr_parse(py: Python<'_>, text: &str, dialect: &str) -> PyResult<String> 
 #[pyfunction]
 fn py_expr_canonicalize(py: Python<'_>, expr_json: &str) -> PyResult<String> {
     py.allow_threads(|| {
-        let e: expr_ast::Expr = serde_json::from_str(expr_json).map_err(|e| e.to_string())?;
+        let e: expr_ast::Expr = expr_ast::parse_expr_json_checked(expr_json)?;
         epistemic_json(expr_ast::canonicalize(e))
     })
     .map_err(PyValueError::new_err)
@@ -123,7 +123,7 @@ fn py_expr_canonicalize(py: Python<'_>, expr_json: &str) -> PyResult<String> {
 #[pyfunction]
 fn py_expr_render(py: Python<'_>, expr_json: &str, dialect: &str) -> PyResult<String> {
     py.allow_threads(|| {
-        let e: expr_ast::Expr = serde_json::from_str(expr_json).map_err(|e| e.to_string())?;
+        let e: expr_ast::Expr = expr_ast::parse_expr_json_checked(expr_json)?;
         expr_ast::render_expr(&e, dialect)
     })
     .map_err(PyValueError::new_err)

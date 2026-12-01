@@ -81,9 +81,15 @@ def infer_program_kind(ir):
     """ARCH-005: Derive typed ProgramKind strictly from IR equation roles."""
     from ..uast_models import ProgramKind
     has_evolution = any(eq.role == EquationRole.EVOLUTION_LAW for eq in ir.equations)
+    has_difference = any(eq.role == EquationRole.DIFFERENCE_LAW for eq in ir.equations)
+    has_implicit = any(eq.role == EquationRole.IMPLICIT_CLOSURE for eq in ir.equations)
     has_algebraic = any(eq.role == EquationRole.ALGEBRAIC_CLOSURE and eq.lhs_symbol for eq in ir.equations)
     if has_evolution:
         return ProgramKind.ODE
+    if has_difference:
+        return ProgramKind.DISCRETE_TIME_SYSTEM
+    if has_implicit:
+        return ProgramKind.ROOT_FIND
     if has_algebraic:
         return ProgramKind.ALGEBRAIC_MAP
     raise ValueError("EMPTY_EQUATION_SET: IR contains no governing equations")

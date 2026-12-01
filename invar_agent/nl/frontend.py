@@ -1,0 +1,423 @@
+"""Stage 1 / Stage 2 / Line 3 Repair Orchestrator (`invar_agent/nl/frontend.py`, layer 3).
+
+Callables are injected by the caller (`research/nl_plan.py` or `builder/ingestion/pipeline.py`).
+Never imports `research`, `builder`, `healing`, `server`, or `runtime`.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import importlib.resources
+import inspect
+import json
+import unicodedata
+from typing import Any, Awaitable, Callable, Literal
+
+from pydantic import ValidationError
+
+from invar_agent.ir.evidence import InconclusiveReasonCode
+from invar_agent.ir.json_recovery import recover_json_sap
+from invar_agent.llm.structured import StructuredResult
+from invar_agent.nl import CompileResult, compile_blueprint
+from invar_agent.nl.contracts import (
+    BlueprintPatch,
+    DiagnosticItem,
+    IntentBlueprint,
+    blueprint_from_wire,
+    to_portable_wire_schema,
+)
+from invar_agent.nl.fidelity import compute_claim_lock
+from invar_agent.nl.normalize import pre_normalize_raw_blueprint
+from invar_agent.nl.repair import (
+    MAX_REPAIRS,
+    FingerprintBreaker,
+    apply_blueprint_patch,
+    build_diagnostic_slice,
+)
+
+NLCaller = Callable[
+    [str, list[dict[str, str]], dict[str, Any] | None],
+    StructuredResult | Awaitable[StructuredResult],
+]
+ProgressCallback = Callable[[str, dict[str, Any]], None]
+
+
+def load_prompt_text(filename: str) -> str:
+    """Load a verbatim Block A prompt file via `importlib.resources`."""
+    return (
+        importlib.resources.files("invar_agent.nl.prompts")
+        .joinpath(filename)
+        .read_text(encoding="utf-8")
+    )
+
+
+def sap_recover_for_structured(raw: str, schema: dict[str, Any] | None) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Adapter passed into `llm.structured.call_structured_llm` so `llm` never imports `ir`."""
+    res = recover_json_sap(raw, schema=schema)
+    return res.data, res.recovery_steps
+
+
+def _build_block_b(
+    *,
+    prompt: str,
+    evidence_bundle: str = "",
+    derivation: str = "",
+    diagnostic_slice_json: str = "",
+) -> str:
+    """Fixed-order Block B user message (Section 6.3). Omit empty sections."""
+    sections: list[str] = [f"ORIGINAL USER PROMPT\n{unicodedata.normalize('NFC', prompt)}"]
+    if evidence_bundle.strip():
+        sections.append(f"EVIDENCE BUNDLE\n{evidence_bundle.strip()}")
+    if derivation.strip():
+        sections.append(f"DERIVATION\n{derivation.strip()}")
+    if diagnostic_slice_json.strip():
+        sections.append(f"DIAGNOSTIC SLICE\n{diagnostic_slice_json.strip()}")
+    return "\n\n".join(sections)
+
+
+async def _invoke(
+    caller: NLCaller,
+    stage: str,
+    messages: list[dict[str, str]],
+    schema: dict[str, Any] | None,
+) -> StructuredResult:
+    res = caller(stage, messages, schema)
+    if inspect.isawaitable(res):
+        res = await res
+    return res
+
+
+def _emit(cb: ProgressCallback | None, event: str, payload: dict[str, Any]) -> None:
+    if cb is not None:
+        try:
+            cb(event, payload)
+        except Exception:
+            pass
+
+
+@dataclass(frozen=True)
+class FrontendResult:
+    ok: bool
+    mode: Literal["research", "builder"]
+    compile_result: CompileResult | None = None
+    compile_repair_count: int = 0
+    reason_code: InconclusiveReasonCode = InconclusiveReasonCode.NONE
+    early_verdict: str | None = None
+    refusal_reason: str = ""
+    clarification_questions: tuple[str, ...] = ()
+    diagnostics: tuple[DiagnosticItem, ...] = ()
+    advisories: tuple[str, ...] = ()
+    claim_drift_log: tuple[dict[str, str], ...] = ()
+    stage1_markdown: str = ""
+    tier_used: str = ""
+    recovery_steps: tuple[str, ...] = ()
+
+    def to_report_dict(self) -> dict[str, Any]:
+        cr = self.compile_result
+        return {
+            "ok": self.ok,
+            "mode": self.mode,
+            "compile_repair_count": self.compile_repair_count,
+            "reason_code": self.reason_code.value,
+            "early_verdict": self.early_verdict,
+            "refusal_reason": self.refusal_reason,
+            "clarification_questions": list(self.clarification_questions),
+            "diagnostics": [d.model_dump(mode="json") for d in self.diagnostics],
+            "advisories": list(self.advisories),
+            "claim_drift_log": list(self.claim_drift_log),
+            "claim_lock": cr.claim_lock if cr else "",
+            "blueprint_digest": cr.blueprint_digest if cr else "",
+            "tier_used": self.tier_used,
+            "recovery_steps": list(self.recovery_steps),
+        }
+
+
+def _classify_unresolved_reason(diagnostics: tuple[DiagnosticItem, ...]) -> InconclusiveReasonCode:
+    codes = {d.error_code for d in diagnostics}
+    if "E_UNSUPPORTED_ARCHETYPE" in codes or "E_UNSUPPORTED_FUNCTIONAL" in codes:
+        return InconclusiveReasonCode.NL_UNSUPPORTED_ARCHETYPE
+    if "E_UNGROUNDED_CLAIM" in codes:
+        return InconclusiveReasonCode.NL_UNGROUNDED_CLAIM
+    if "E_SCHEMA" in codes:
+        return InconclusiveReasonCode.NL_SCHEMA_UNRECOVERABLE
+    return InconclusiveReasonCode.NL_FRONTEND_UNRESOLVED
+
+
+async def run_frontend(
+    prompt: str,
+    *,
+    mode: Literal["research", "builder"],
+    llm_caller: NLCaller,
+    evidence_bundle: str = "",
+    literature: str = "",
+    locked_symbols: frozenset[str] = frozenset(),
+    locked_equation_ids: frozenset[str] = frozenset(),
+    skip_stage1: bool = False,
+    progress_cb: ProgressCallback | None = None,
+) -> FrontendResult:
+    """Execute Stage 1 (free Markdown) -> Stage 2 (invar.intent.v1) -> deterministic compile -> Line 3 repair."""
+    prompt_nfc = unicodedata.normalize("NFC", prompt or "")
+    derivation = ""
+    tier_used = ""
+    recovery_steps: list[str] = []
+
+    # ---- Stage 1: Free-form scientific / architecture derivation ----
+    if not skip_stage1:
+        _emit(progress_cb, "nl_stage1_dispatch", {"mode": mode})
+        s1_sys = load_prompt_text("stage1_research.txt" if mode == "research" else "stage1_builder.txt")
+        s1_ev = "\n\n".join(p for p in (evidence_bundle.strip(), literature.strip()) if p)
+        s1_user = _build_block_b(prompt=prompt_nfc, evidence_bundle=s1_ev)
+        s1_res = await _invoke(
+            llm_caller,
+            "nl_stage1",
+            [{"role": "system", "content": s1_sys}, {"role": "user", "content": s1_user}],
+            None,
+        )
+        _emit(progress_cb, "nl_stage1_done", {"ok": s1_res.ok, "refused": s1_res.refused})
+        if s1_res.refused:
+            return FrontendResult(
+                ok=True,
+                mode=mode,
+                early_verdict="REFUSED_UNSUITABLE",
+                refusal_reason=s1_res.refusal_reason or "Provider refused request",
+                tier_used=s1_res.tier_used,
+            )
+        if s1_res.ok:
+            derivation = s1_res.raw_text
+
+    # ---- Stage 2: Constrained blueprint projection (+ at most 1 schema re-ask) ----
+    wire_schema = (
+        to_portable_wire_schema(IntentBlueprint, exclude=("builder_overlay",))
+        if mode == "research"
+        else to_portable_wire_schema(IntentBlueprint)
+    )
+    s2_sys = load_prompt_text("stage2_project.txt")
+    # Never pass literature or SHBT into Stage 2 (Section 3.4); only original prompt, evidence bundle, and derivation
+    s2_user = _build_block_b(
+        prompt=prompt_nfc,
+        evidence_bundle=evidence_bundle if mode == "builder" else "",
+        derivation=derivation,
+    )
+
+    bp: IntentBlueprint | None = None
+    last_schema_err = ""
+    for stage_name in ("nl_stage2", "nl_stage2_reask"):
+        _emit(progress_cb, "nl_stage2_dispatch", {"stage": stage_name})
+        msgs = [{"role": "system", "content": s2_sys}, {"role": "user", "content": s2_user}]
+        if stage_name == "nl_stage2_reask" and last_schema_err:
+            msgs.append({
+                "role": "user",
+                "content": f"Your previous JSON failed schema validation: {last_schema_err}\nOutput a single valid invar.intent.v1 json object.",
+            })
+        s2_res = await _invoke(llm_caller, stage_name, msgs, wire_schema)
+        tier_used = s2_res.tier_used or tier_used
+        recovery_steps.extend(s2_res.recovery_steps)
+        _emit(progress_cb, "nl_stage2_done", {"stage": stage_name, "ok": s2_res.ok, "tier": s2_res.tier_used})
+
+        if s2_res.refused:
+            return FrontendResult(
+                ok=True,
+                mode=mode,
+                early_verdict="REFUSED_UNSUITABLE",
+                refusal_reason=s2_res.refusal_reason or "Provider refused request",
+                stage1_markdown=derivation,
+                tier_used=tier_used,
+                recovery_steps=tuple(recovery_steps),
+            )
+        if not s2_res.ok or s2_res.parsed is None:
+            last_schema_err = s2_res.error or "No valid JSON object returned"
+            continue
+        try:
+            bp = blueprint_from_wire(pre_normalize_raw_blueprint(s2_res.parsed), mode=mode)
+            break
+        except (ValidationError, ValueError) as exc:
+            last_schema_err = str(exc)
+
+    if bp is None:
+        _emit(progress_cb, "nl_unresolved", {"reason": InconclusiveReasonCode.NL_SCHEMA_UNRECOVERABLE.value})
+        return FrontendResult(
+            ok=False,
+            mode=mode,
+            reason_code=InconclusiveReasonCode.NL_SCHEMA_UNRECOVERABLE,
+            diagnostics=(
+                DiagnosticItem(
+                    error_code="E_SCHEMA",
+                    offending_collection="root",
+                    offending_id="root",
+                    math_explanation=f"Stage 2 schema validation failed after re-ask: {last_schema_err}",
+                    valid_options=[],
+                ),
+            ),
+            stage1_markdown=derivation,
+            tier_used=tier_used,
+            recovery_steps=tuple(recovery_steps),
+        )
+
+    # ---- Deterministic compile + Line 3 bounded surgical repair (<= 2) ----
+    breaker = FingerprintBreaker(max_repairs=MAX_REPAIRS)
+    patch_schema = to_portable_wire_schema(BlueprintPatch)
+    repair_sys = load_prompt_text("micro_repair.txt")
+    drift_log: list[dict[str, str]] = []
+    compile_repair_count = 0
+    last_patch_error = ""
+
+    while True:
+        cres = compile_blueprint(
+            bp,
+            mode=mode,
+            user_prompt=prompt_nfc,
+            locked_symbols=locked_symbols,
+        )
+        if cres.ok:
+            if cres.early_verdict is not None:
+                return FrontendResult(
+                    ok=True,
+                    mode=mode,
+                    compile_result=cres,
+                    compile_repair_count=compile_repair_count,
+                    early_verdict=cres.early_verdict,
+                    refusal_reason=bp.problem_summary if cres.early_verdict.startswith("REFUSED") else "",
+                    clarification_questions=cres.clarification_questions,
+                    advisories=cres.advisories,
+                    claim_drift_log=tuple(drift_log),
+                    stage1_markdown=derivation,
+                    tier_used=tier_used,
+                    recovery_steps=tuple(recovery_steps),
+                )
+            _emit(progress_cb, "nl_sealed", {"blueprint_digest": cres.blueprint_digest, "repairs": compile_repair_count})
+            return FrontendResult(
+                ok=True,
+                mode=mode,
+                compile_result=cres,
+                compile_repair_count=compile_repair_count,
+                advisories=cres.advisories,
+                claim_drift_log=tuple(drift_log),
+                stage1_markdown=derivation,
+                tier_used=tier_used,
+                recovery_steps=tuple(recovery_steps),
+            )
+
+        _emit(
+            progress_cb,
+            "nl_diagnostics",
+            {"codes": [d.error_code for d in cres.diagnostics], "attempt": compile_repair_count},
+        )
+        active_bp = cres.blueprint or bp
+        slc = build_diagnostic_slice(
+            active_bp,
+            cres.diagnostics,
+            attempt_number=compile_repair_count + 1,
+            locked_equation_ids=locked_equation_ids,
+        )
+        if last_patch_error and compile_repair_count < MAX_REPAIRS:
+            stop = False
+        else:
+            stop, _stop_reason = breaker.should_stop(slc.diagnostic_fingerprint)
+        if stop or not slc.allowed_patch_targets:
+            if active_bp.clarification_needed:
+                return FrontendResult(
+                    ok=True,
+                    mode=mode,
+                    compile_result=cres,
+                    compile_repair_count=compile_repair_count,
+                    early_verdict="NEEDS_CLARIFICATION",
+                    clarification_questions=tuple(active_bp.clarification_needed[:3]),
+                    diagnostics=cres.diagnostics,
+                    advisories=cres.advisories,
+                    claim_drift_log=tuple(drift_log),
+                    stage1_markdown=derivation,
+                    tier_used=tier_used,
+                    recovery_steps=tuple(recovery_steps),
+                )
+            reason = _classify_unresolved_reason(cres.diagnostics)
+            _emit(progress_cb, "nl_unresolved", {"reason": reason.value, "repairs": compile_repair_count})
+            return FrontendResult(
+                ok=False,
+                mode=mode,
+                compile_result=cres,
+                compile_repair_count=compile_repair_count,
+                reason_code=reason,
+                diagnostics=cres.diagnostics,
+                advisories=cres.advisories,
+                claim_drift_log=tuple(drift_log),
+                stage1_markdown=derivation,
+                tier_used=tier_used,
+                recovery_steps=tuple(recovery_steps),
+            )
+
+        breaker.record_attempt()
+        compile_repair_count += 1
+        repair_stage = "nl_repair_1" if compile_repair_count == 1 else "nl_repair_2"
+        _emit(
+            progress_cb,
+            "nl_repair",
+            {
+                "attempt": compile_repair_count,
+                "fingerprint": slc.diagnostic_fingerprint,
+                "targets": slc.allowed_patch_targets,
+            },
+        )
+        rep_user = _build_block_b(
+            prompt=prompt_nfc,
+            diagnostic_slice_json=slc.model_dump_json(),
+        )
+        if last_patch_error:
+            rep_user += f"\n\nPrevious patch was rejected by the deterministic applier: {last_patch_error}\nFix your patch operations using ONLY allowed_patch_targets."
+            last_patch_error = ""
+        rep_res = await _invoke(
+            llm_caller,
+            repair_stage,
+            [{"role": "system", "content": repair_sys}, {"role": "user", "content": rep_user}],
+            patch_schema,
+        )
+        recovery_steps.extend(rep_res.recovery_steps)
+        if not rep_res.ok or rep_res.parsed is None:
+            last_patch_error = rep_res.error or "No valid JSON patch returned"
+            _emit(progress_cb, "nl_repair_rejected", {"attempt": compile_repair_count, "error": last_patch_error})
+            continue
+
+        try:
+            patch = BlueprintPatch.model_validate(rep_res.parsed)
+        except ValidationError as exc:
+            last_patch_error = f"BlueprintPatch schema error: {exc}"
+            _emit(progress_cb, "nl_repair_rejected", {"attempt": compile_repair_count, "error": last_patch_error})
+            continue
+
+        if not patch.operations and patch.residual_clarification:
+            return FrontendResult(
+                ok=True,
+                mode=mode,
+                compile_result=cres,
+                compile_repair_count=compile_repair_count,
+                early_verdict="NEEDS_CLARIFICATION",
+                clarification_questions=tuple(patch.residual_clarification[:3]),
+                diagnostics=cres.diagnostics,
+                advisories=cres.advisories,
+                claim_drift_log=tuple(drift_log),
+                stage1_markdown=derivation,
+                tier_used=tier_used,
+                recovery_steps=tuple(recovery_steps),
+            )
+
+        drift_claims = frozenset(
+            d.offending_id
+            for d in cres.diagnostics
+            if d.offending_collection == "intent_items"
+            and d.error_code in ("E_PREDICATE_DRIFT", "E_UNGROUNDED_CLAIM")
+        )
+        lock_before = cres.claim_lock or compute_claim_lock(active_bp)
+        applied = apply_blueprint_patch(
+            active_bp,
+            patch,
+            allowed_targets=slc.allowed_patch_targets,
+            mode=mode,
+            claim_lock_before=lock_before,
+            drift_allowed_claim_ids=drift_claims,
+            locked_equation_ids=locked_equation_ids,
+        )
+        if applied.ok:
+            bp = applied.blueprint
+            drift_log.extend(applied.claim_drift_log)
+            last_patch_error = ""
+        else:
+            last_patch_error = applied.error
+            _emit(progress_cb, "nl_repair_rejected", {"attempt": compile_repair_count, "error": applied.error})

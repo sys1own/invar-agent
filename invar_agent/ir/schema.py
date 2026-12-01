@@ -6,7 +6,9 @@ Studio share a single canonical representation and identical BLAKE3 commitment.
 """
 from __future__ import annotations
 
+import ast
 import math
+import re
 from enum import Enum
 from typing import Annotated, Any, Literal, Optional, Union
 
@@ -274,6 +276,25 @@ class EquationSpec(BaseModel):
         return data
 
 
+class ObligationProvenance(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    origin: Literal["USER_PROMPT", "MODEL_DEFAULT"]
+    span: tuple[int, int] | None = None
+    quote: str = ""
+    thresholds: tuple[str, ...] = ()
+
+    @field_validator("span", mode="before")
+    @classmethod
+    def _integer_offsets(cls, value):
+        if value is not None and (
+            not isinstance(value, (tuple, list)) or len(value) != 2
+            or any(type(offset) is not int for offset in value)
+        ):
+            return None
+        return value
+
+
 class ObligationSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -283,15 +304,18 @@ class ObligationSpec(BaseModel):
     comparator: Literal["<=", "<", ">=", ">", "=="]
     rhs_expr: ExprNode
     tolerance: float = 1e-6
-    epistemic_origin: str = "USER_PROMPT"
+    epistemic_origin: str = "MODEL_DEFAULT"
     source_text: str = ""
     claim_ids: list[str] = Field(default_factory=list)
+    provenance: ObligationProvenance | None = None
 
     @model_serializer(mode="wrap")
     def _omit_empty_claim_ids(self, handler):
         data = handler(self)
         if not self.claim_ids:
             data.pop("claim_ids", None)
+        if self.provenance is None:
+            data.pop("provenance", None)
         return data
 
     @field_validator("tolerance")
@@ -450,6 +474,7 @@ class RawEquationDraft(BaseModel):
     target: str
     expr_text: str
     reduction: Optional[Literal["TRAJECTORY_MAX", "TRAJECTORY_MIN", "TRAJECTORY_FINAL"]] = None
+    semantics: EquationSemantics | None = None
 
 
 class RawObligationDraft(BaseModel):
@@ -460,8 +485,9 @@ class RawObligationDraft(BaseModel):
     comparator: Literal["<=", "<", ">=", ">", "=="]
     rhs_text: str
     tolerance: float = 1e-6
-    epistemic_origin: str = "USER_PROMPT"
+    epistemic_origin: str = "MODEL_DEFAULT"
     source_text: str = ""
+    provenance: ObligationProvenance | None = None
 
 
 class ModelBodyDraft(BaseModel):
@@ -561,20 +587,108 @@ def _expr_has_rand(node: Any) -> bool:
     return False
 
 
+def trajectory_reduction_diagnostics(
+    ir: SciIR | FrozenSymbolTable, *, draft: ModelBodyDraft | None = None,
+) -> list[Any]:
+    from .diagnostics import Diagnostic
+
+    body = draft if draft is not None else ir
+    states = {s.name for s in ir.symbols if s.role == SlotRole.STATE}
+    differentiated = {
+        eq.target for eq in body.dynamics_or_residuals if
+        eq.target in states and (
+            eq.semantics == EquationSemantics.DERIVATIVE
+            or (eq.semantics is None and ir.archetype == Archetype.ODE_PDE)
+        )
+    }
+    diagnostics = []
+    for obs in body.observables:
+        if obs.reduction is None:
+            continue
+        if not differentiated:
+            diagnostics.append(Diagnostic(
+                code="TRAJECTORY_REDUCTION_REQUIRES_DIFFERENTIATED_STATE",
+                field="observables",
+                symbol=obs.target,
+                message=f"Observable {obs.target!r} uses {obs.reduction} but the model has no differentiated STATE. "
+                "Omit the reduction and use a plain predicate for an algebraic claim.",
+            ))
+        elif obs.reduction in {"TRAJECTORY_MAX", "TRAJECTORY_MIN"}:
+            source = obs.expr_text.strip() if draft is not None else getattr(obs.expr, "name", None)
+            if source not in differentiated:
+                diagnostics.append(Diagnostic(
+                    code="TRAJECTORY_EXPRESSION_UNSUPPORTED",
+                    field="observables",
+                    symbol=obs.target,
+                    message=f"Observable {obs.target!r} uses {obs.reduction} on a composite expression or "
+                    "an undifferentiated symbol. Certified extrema currently require a direct differentiated STATE. "
+                    "Keep the user's claim unchanged; omit unsupported auxiliary extrema, not the claimed extremum.",
+                ))
+    return diagnostics
+
+
+def algebraic_readout_assignments(ir: FrozenSymbolTable, draft: ModelBodyDraft) -> dict[str, str]:
+    states = {symbol.name for symbol in ir.symbols if symbol.role == SlotRole.STATE}
+    outputs = states | {eq.target for eq in draft.dynamics_or_residuals}
+    for binding in draft.let_bindings:
+        try:
+            expr = ast.parse(binding.expr_text.replace("^", "**"), mode="eval").body
+        except SyntaxError:
+            outputs.add(binding.name)
+            continue
+        if any(isinstance(node, ast.Name) and node.id in outputs for node in ast.walk(expr)):
+            outputs.add(binding.name)
+    assignments = {}
+    for eq in draft.dynamics_or_residuals:
+        if eq.semantics == EquationSemantics.ASSIGN:
+            continue
+        if eq.semantics != EquationSemantics.RESIDUAL:
+            return {}
+        try:
+            expr = ast.parse(eq.expr_text.replace("^", "**"), mode="eval").body
+        except SyntaxError:
+            return {}
+        if not (isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Sub)
+                and isinstance(expr.left, ast.Name) and expr.left.id == eq.target):
+            return {}
+        if any(isinstance(node, ast.Name) and node.id in outputs for node in ast.walk(expr.right)):
+            return {}
+        assignments[eq.target] = ast.unparse(expr.right)
+    return assignments
+
+
+def _state_dependent_draft_names(ir: FrozenSymbolTable, draft: ModelBodyDraft) -> set[str]:
+    dependent = {symbol.name for symbol in ir.symbols if symbol.role == SlotRole.STATE}
+    for binding in draft.let_bindings:
+        if dependent.intersection(re.findall(r"\b[^\W\d]\w*\b", binding.expr_text)):
+            dependent.add(binding.name)
+    return dependent
+
+
 def derive_archetype(
-    ir: SciIR,
+    ir: SciIR | FrozenSymbolTable,
     requested_analysis: Literal["TIME_EVOLUTION", "EQUILIBRIUM", "SWEEP", "MONTE_CARLO", "ALGEBRAIC"] = "TIME_EVOLUTION",
+    *,
+    draft: ModelBodyDraft | None = None,
 ) -> tuple[Archetype, list[Any]]:
     """UPG-004: Structurally derive canonical Archetype from equations & semantics (first match wins)."""
     from .diagnostics import Diagnostic
 
-    diags: list[Diagnostic] = []
-    all_eqs = [*ir.dynamics_or_residuals, *ir.observables]
+    diags = trajectory_reduction_diagnostics(ir, draft=draft)
+    body = draft if draft is not None else ir
+    all_eqs = [*body.dynamics_or_residuals, *body.observables]
+
+    def has_rand(entry):
+        if draft is None:
+            return _expr_has_rand(entry.expr)
+        from .typechecker import parse_sci_expr
+        try:
+            return _expr_has_rand(parse_sci_expr(entry.expr_text))
+        except ValueError:
+            return False
 
     # 1. Any rand node => MONTE_CARLO
-    if any(_expr_has_rand(getattr(eq, "expr", None)) for eq in all_eqs) or any(
-        _expr_has_rand(getattr(lb, "expr", None)) for lb in ir.let_bindings
-    ):
+    if any(has_rand(entry) for entry in [*all_eqs, *body.let_bindings]):
         if ir.archetype != Archetype.MONTE_CARLO:
             diags.append(
                 Diagnostic(
@@ -585,7 +699,7 @@ def derive_archetype(
             )
         return Archetype.MONTE_CARLO, diags
 
-    sems = [getattr(eq, "semantics", None) for eq in ir.dynamics_or_residuals]
+    sems = [eq.semantics for eq in body.dynamics_or_residuals]
     has_deriv = any(s == EquationSemantics.DERIVATIVE for s in sems)
     has_res_or_map = any(s in (EquationSemantics.RESIDUAL, EquationSemantics.MAP) for s in sems)
     all_assign = bool(sems) and all(s == EquationSemantics.ASSIGN for s in sems)
@@ -605,6 +719,23 @@ def derive_archetype(
 
     # 3. Any RESIDUAL or MAP => FIXED_POINT
     if has_res_or_map:
+        if draft is not None and isinstance(ir, FrozenSymbolTable):
+            if algebraic_readout_assignments(ir, draft):
+                return Archetype.ALGEBRAIC_CLOSURE, [*diags, Diagnostic(
+                    code="ARCHETYPE_PROMOTION", field="archetype",
+                    message="Explicit residuals of the form readout - expression define algebraic assignments.",
+                )]
+            dependent = _state_dependent_draft_names(ir, draft)
+            if len(sems) == 1 and sems[0] == EquationSemantics.RESIDUAL:
+                residual = draft.dynamics_or_residuals[0]
+                if not dependent.intersection(re.findall(r"\b[^\W\d]\w*\b", residual.expr_text)):
+                    diags.append(Diagnostic(
+                        code="FIXED_POINT_RESIDUAL_UNBOUND",
+                        field=f"dynamics_or_residuals.{residual.target}",
+                        message=f"The residual does not determine {residual.target!r} or any other state. "
+                                "If this is an algebraic readout, use ASSIGN with its defining expression. "
+                                "Do not encode an optimization condition over controls as a state residual.",
+                    ))
         if ir.archetype != Archetype.FIXED_POINT:
             diags.append(
                 Diagnostic(
@@ -624,7 +755,7 @@ def derive_archetype(
     if ir.archetype in (Archetype.ODE_PDE, Archetype.FIXED_POINT):
         return ir.archetype, diags
     state_names = {s.name for s in ir.symbols if s.role == SlotRole.STATE}
-    if any(eq.target in state_names for eq in ir.dynamics_or_residuals):
+    if any(eq.target in state_names for eq in body.dynamics_or_residuals):
         diags.append(
             Diagnostic(
                 code="EQUATION_SEMANTICS_REQUIRED",

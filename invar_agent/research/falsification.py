@@ -33,6 +33,7 @@ BoundaryDiscoveryCertificate = BoundaryCertificate
 
 class WitnessEvaluation(m.HypothesisEvalResult):
     margin_expression: str | None = None
+    executed_point: dict[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -204,13 +205,19 @@ def _claim_margin(ihcg, *, substitute_model=True):
             a, b = ast.unparse(a), ast.unparse(b)
             if isinstance(op, (ast.Lt, ast.LtE)): parts.append(f"(({b})-({a}))")
             elif isinstance(op, (ast.Gt, ast.GtE)): parts.append(f"(({a})-({b}))")
-            elif isinstance(op, ast.Eq): parts.append(f"-abs(({a})-({b}))")
+            elif isinstance(op, ast.Eq):
+                if equality_boundary:
+                    parts.append(f"(({a})-({b}))")
+                else:
+                    parts.append(f"-abs(({a})-({b}))")
             else: parts.append(f"abs(({a})-({b}))")
         out = parts[0]
         for part in parts[1:]: out = f"min({out},{part})"
         return out
     claims = [o.expression for o in ihcg.obligations if o.obligation_class == "HYPOTHESIS_TARGET"]
-    node = m._parse(margin(m._parse(m._and(claims))))
+    predicate = m._parse(m._and(claims))
+    equality_boundary = is_equality_boundary(ihcg)
+    node = m._parse(margin(predicate))
     if not substitute_model: return node
     substitutions = {k: m._parse(e.expression) for k, e in ihcg.equations.items()
                      if e.kind == "ALGEBRAIC" and k in ihcg.omega and not _is_formula(m._parse(e.expression)) and e.expression.strip() != k}
@@ -229,6 +236,14 @@ def _bound_expression(ihcg, expression):
     result = json.loads(_native.py_check_algebraic_equivalence(m._json(m._csel(derived)), m._json(m._csel(m._parse(expression))), time_limit_ms=50))
     if not result["equivalent"]: raise ValueError("margin expression is not the sealed hypothesis margin")
     return m._parse(expression)
+
+
+def is_equality_boundary(ihcg):
+    claims = [o.expression for o in ihcg.obligations if o.obligation_class == "HYPOTHESIS_TARGET"]
+    if ihcg.quantifier_mode != "BOUNDARY" or len(claims) != 1:
+        return False
+    node = m._parse(claims[0])
+    return isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq)
 
 
 def _point(ihcg, point):
@@ -462,15 +477,31 @@ def certify_phase_boundary(ihcg: IhcgGraph, sandbox_runner: Callable[[Mapping[st
     left, right = {**fixed, parameter: ihcg.omega[parameter][0]}, {**fixed, parameter: ihcg.omega[parameter][1]}
     reason, evaluations, deadline = _gate(ihcg, fidelity), 0, time.monotonic()+budget_seconds
     node = _claim_margin(ihcg)
+    outputs = {eq.state_symbol for eq in ihcg.equations.values() if eq.kind == "ODE_RHS"}
+    outputs.update(s.symbol for s in ihcg.slots if s.role in {"DERIVED_OBSERVABLE", "CONSERVATION_AUX"}
+                   and s.symbol in ihcg.equations)
+    terminal_forcing = (
+        {name: float(Fraction(value)) for name, value in ihcg.forcing_schedule.segments[-1].values.items()}
+        if ihcg.forcing_schedule is not None else {}
+    )
     enclosures = {}
     def evaluate(point):
         nonlocal evaluations
         if evaluations >= 64 or time.monotonic() >= deadline: raise _Unresolved("BUDGET_EXHAUSTED")
-        evaluations += 1; box = _algebraic_witness_box(ihcg, point); result = sandbox_runner(dict(point))
+        evaluations += 1
+        result = sandbox_runner(dict(point))
+        if not isinstance(result, WitnessEvaluation) or result.epsilon_total != fidelity.epsilon_total: raise ValueError("boundary runner must preserve fidelity uncertainty")
+        if result.executed_point is not None:
+            if result.executed_point.keys() != point.keys() or any(
+                terminal_forcing.get(name, point[name]) != value
+                for name, value in result.executed_point.items() if name not in outputs
+            ):
+                raise _Unresolved("BOUNDARY_EXECUTABLE_INPUT_MISMATCH")
+            point.update(result.executed_point)
+        box = _algebraic_witness_box(ihcg, point)
         for name,(lo,hi) in box.items(): point[name] = (lo+hi)/2
         enclosures[point[parameter]] = box
         if _model_feasibility(ihcg, box, deadline) != "SAT": raise _Unresolved("WITNESS_MODEL_NOT_CERTIFIED")
-        if not isinstance(result, WitnessEvaluation) or result.epsilon_total != fidelity.epsilon_total: raise ValueError("boundary runner must preserve fidelity uncertainty")
         expression = _bound_expression(ihcg, result.margin_expression)
         value = m._iv(expression, box)
         if not value.lo-fidelity.epsilon_total <= result.signed_margin <= value.hi+fidelity.epsilon_total: raise _Unresolved("EXECUTABLE_MARGIN_MISMATCH")

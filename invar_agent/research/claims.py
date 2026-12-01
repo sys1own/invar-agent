@@ -1,9 +1,11 @@
 """Typed claim records, span verification, and sound SMT contradiction detection (UPG-002, UPG-003)."""
 from __future__ import annotations
 
+import ast
 from enum import Enum
 from fractions import Fraction
 import re
+import unicodedata
 from typing import Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -294,86 +296,18 @@ import json as _json
 import re as _re
 from typing import Any as _Any, Mapping as _Mapping, Sequence as _Sequence
 
-_QUANT_PHRASE_RE = _re.compile(
-    r"(?:<=|>=|<|>|==|≤|≥|"
-    r"\b(?:never\s+exceeds?|exceeds?|at\s+least|at\s+most|no\s+more\s+than|"
-    r"less\s+than|greater\s+than|below|above|under|over)\b)",
-    _re.IGNORECASE,
+from invar_agent.ir.provenance import (
+    QuantitativeClause,
+    _CLAUSE_BREAK,
+    _NUM_TOKEN_RE,
+    _QUANT_PHRASE_RE,
+    _TEMPORAL_SCOPE,
+    _TRAJECTORY_FUNCTIONALS,
+    _uses_trajectory_functional,
+    check_bound_temporal_scope,
+    enforce_role_admissibility,
+    scan_quantitative_clauses,
 )
-_NUM_TOKEN_RE = _re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
-
-
-class QuantitativeClause(_Strict):
-    start: int
-    end: int
-    comparator: str
-    number_text: str
-    quote: str
-
-
-def scan_quantitative_clauses(prompt: str) -> list[QuantitativeClause]:
-    """UPG-002 step 3: Scan prompt for comparator tokens/phrases within 40 chars of a number.
-
-    The left side may be any arbitrary expression (e.g. `V_c^2 / (V_c^2 + 1.0) <= 1.05`
-    or `never exceeds 1.25 V`). Used strictly for coverage and repair, never to block prose.
-    """
-    if not prompt:
-        return []
-    clauses: list[QuantitativeClause] = []
-    for m_cmp in _QUANT_PHRASE_RE.finditer(prompt):
-        win_start = max(0, m_cmp.start() - 40)
-        win_end = min(len(prompt), m_cmp.end() + 40)
-        after = prompt[m_cmp.end():win_end]
-        m_num = _NUM_TOKEN_RE.search(after)
-        if m_num is not None:
-            num_end = m_cmp.end() + m_num.end()
-            quote_start = max(0, m_cmp.start() - 24)
-            quote_end = min(len(prompt), num_end + 12)
-            clauses.append(
-                QuantitativeClause(
-                    start=m_cmp.start(),
-                    end=num_end,
-                    comparator=m_cmp.group(0),
-                    number_text=m_num.group(0),
-                    quote=prompt[quote_start:quote_end].strip(),
-                )
-            )
-    return clauses
-
-
-def enforce_role_admissibility(
-    claims: ClaimSet,
-    symbol_roles: _Mapping[str, str],
-) -> tuple[ClaimSet, list[dict[str, _Any]]]:
-    """UPG-002 / §2.2 anti-gaming: Out/In/Cfg role admissibility.
-
-    Any ClaimRecord with a comparison (`relation != NONE`) whose bound symbol is an
-    Output (`STATE`, `DYNAMIC_STATE`, `DERIVED_OBSERVABLE`, `OBSERVABLE`) cannot be
-    downgraded to `OPERATING_DOMAIN` or `SIMULATION_SETTING`; escalate it to `HYPOTHESIS`
-    and record `ROLE_ESCALATED`.
-    """
-    out_roles = {"STATE", "DYNAMIC_STATE", "DERIVED_OBSERVABLE", "OBSERVABLE"}
-    updated: list[ClaimRecord] = []
-    ledger: list[dict[str, _Any]] = []
-    for rec in claims.records:
-        sym = rec.symbol or rec.subject
-        srole = symbol_roles.get(sym, "")
-        if (
-            rec.relation != Relation.NONE
-            and srole in out_roles
-            and rec.role in (ClaimRole.OPERATING_DOMAIN, ClaimRole.SIMULATION_SETTING)
-        ):
-            updated.append(rec.model_copy(update={"role": ClaimRole.HYPOTHESIS}))
-            ledger.append({
-                "code": "ROLE_ESCALATED",
-                "claim_id": rec.id,
-                "symbol": sym,
-                "from_role": rec.role.value,
-                "to_role": ClaimRole.HYPOTHESIS.value,
-            })
-        else:
-            updated.append(rec)
-    return claims.model_copy(update={"records": updated}), ledger
 
 
 def _parse_obligation_bound(expr: str) -> Optional[tuple[str, str, Fraction]]:
@@ -404,6 +338,11 @@ def _parse_obligation_bound(expr: str) -> Optional[tuple[str, str, Fraction]]:
     if isinstance(tree.comparators[0], _ast.Name) and _const(tree.left) is not None:
         return (tree.comparators[0].id, flip_map[op_s], _const(tree.left))  # type: ignore[return-value]
     return None
+
+
+# `_TRAJECTORY_FUNCTIONALS`, `_TEMPORAL_SCOPE`, `_CLAUSE_BREAK`,
+# `_uses_trajectory_functional`, and `check_bound_temporal_scope` are imported
+# from `invar_agent.ir.provenance` above.
 
 
 def check_claim_coverage_and_strength(
@@ -467,20 +406,14 @@ def check_claim_coverage_and_strength(
             continue
 
         # Temporal scope binding check
-        if rec.time_scope in ("ALWAYS", "EVENTUALLY"):
-            bound_sym = rec.symbol or ""
-            if bound_sym and bound_sym not in t_reds:
-                # Check if any matched obligation references a symbol with a trajectory reduction
-                has_red = any(
-                    any(ts in str(ob.get("expression", "")) for ts in t_reds)
-                    for ob in matched_obs
-                )
-                if not has_red:
-                    diags.append({
-                        "code": "CLAIM_TEMPORAL_SCOPE_UNBOUND",
-                        "claim_id": rec.id,
-                        "message": f"Claim {rec.id!r} has time_scope={rec.time_scope} without a trajectory reduction observable.",
-                    })
+        if (rec.time_scope in ("ALWAYS", "EVENTUALLY", "WINDOW") or _TEMPORAL_SCOPE.search(rec.span.quote)) and not all(
+            _uses_trajectory_functional(str(ob.get("expression", "")), t_reds) for ob in matched_obs
+        ):
+            diags.append({
+                "code": "CLAIM_TEMPORAL_SCOPE_UNBOUND",
+                "claim_id": rec.id,
+                "message": f"Claim {rec.id!r} requires a trajectory reduction observable.",
+            })
 
         # Exact rational CLAIM_WEAKENED check
         if rec.value is not None and rec.relation in (Relation.LT, Relation.LE, Relation.GT, Relation.GE):
@@ -626,7 +559,8 @@ def classify_obligations(
                     cls = ObligationClass.UNDECIDED
 
         classes[ob_id] = cls.value
-        if not claim_ids:
+        is_hypothesis = bool(claim_ids) or ob.get("obligation_class") == "HYPOTHESIS_TARGET"
+        if not is_hypothesis:
             # Auxiliary obligation
             if cls in (ObligationClass.DEFINITIONAL, ObligationClass.DOMAIN_ENTAILED):
                 pruned.append({

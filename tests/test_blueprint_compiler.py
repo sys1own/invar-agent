@@ -240,7 +240,7 @@ def test_anti_gaming_preserved_post_seal_and_carnot_false_claim_routes_to_falsif
     """After IHCG sealing:
     (a) Weakening a contract below the sealed obligation still fails Phi_lock.
     (b) A genuine false claim (Carnot eta >= 0.65 at 300/600 K) passes preflight and routes to VERIFIED_FALSIFICATION."""
-    carnot_prompt = "Can a reversible heat engine working between a 300 K cold bath and a 600 K hot bath achieve at least 65% thermal efficiency?"
+    carnot_prompt = "Can a reversible heat engine working between a 300 K cold bath and a 600 K hot bath achieve at least 0.65 thermal efficiency (eta >= 0.65)?"
     names = ["Tc", "Th", "Qin", "W", "Qout", "eta"]
     energy = [1, 2, -2, 0, 0, 0, 0]
     temp = [0, 0, 0, 0, 1, 0, 0]
@@ -291,7 +291,9 @@ def test_anti_gaming_preserved_post_seal_and_carnot_false_claim_routes_to_falsif
                     "id": "h_carnot",
                     "expression": "eta >= 0.65",
                     "obligation_class": "HYPOTHESIS_TARGET",
-                    "prompt_quote": "at least 65% thermal efficiency",
+                    "provenance": {"origin": "USER_PROMPT", "quote": "eta >= 0.65",
+                                   "span": [carnot_prompt.index("eta >= 0.65"), carnot_prompt.index("eta >= 0.65") + len("eta >= 0.65")],
+                                   "thresholds": ["0.65"]},
                 }
             ],
             "quantifier_mode": "EXISTS",
@@ -382,6 +384,18 @@ def test_preflight_catches_degenerate_point_domain_on_mechanism_parameter():
     res = compile_and_preflight_blueprint(bp, pack, question=bp["research_prompt"])
     assert not res.ok
     assert any(d.code == "DEGENERATE_MECHANISM_DOMAIN" and d.symbol == "g_unc" for d in res.diagnostics)
+
+
+def test_out_of_range_sweep_default_does_not_lock_a_mechanism_parameter():
+    bp, pack = _oxphos_four_namespace_payload()
+    bp["contracts"][0]["initial_state"][5] = -1.0
+    pack["evidence"]["control_values"] = {"g_unc": -1.0}
+    res = compile_and_preflight_blueprint(bp, pack, question=bp["research_prompt"])
+    assert res.ok, res.error_summary()
+    assert res.compiled_graph.omega["g_unc"] == (0.0, 2.5e-3)
+    assert "g_unc" in res.compiled_graph.mechanism_parameters
+    assert "g_unc" not in res.compiled_graph.control_values
+    assert res.compiled_blueprint["contracts"][0]["initial_state"][5] == 1.25e-3
 
 
 def test_trajectory_max_tag_derived_even_when_slot_had_dummy_semantic_tag():

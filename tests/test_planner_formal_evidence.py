@@ -37,7 +37,8 @@ def repaired_plan(saved):
         ihcg_evidence=dict(archetype="ODE_PDE",domain=dict(zip(names,[[300,300],[600,600],[1,200],[0,200],[0,200],[0,1]])),
             evidence=dict(slots=[dict(symbol=name,slot_idx=i,role="CONTROL_PARAM" if i < 3 else "DERIVED_OBSERVABLE",si_dim=dimensions[i]) for i,name in enumerate(names)],
                 equations={name:dict(expression=value,si_dim=dimensions[names.index(name)] if name in names else [0]*7) for name,value in equations.items()},
-                obligations=[dict(id="h",expression=claim,obligation_class="HYPOTHESIS_TARGET",prompt_quote=claim,prompt_span=[start,start+len(claim)])],
+                obligations=[dict(id="h",expression=claim,obligation_class="HYPOTHESIS_TARGET",prompt_quote=claim,prompt_span=[start,start+len(claim)],
+                    provenance=dict(origin="USER_PROMPT",span=[start,start+len(claim)],quote=claim,thresholds=["0.65"]))],
                 environmental_assumptions=[],quantifier_mode="EXISTS",mechanism_parameters=[])))
 
 
@@ -109,20 +110,22 @@ def test_quote_reanchoring_preserves_original_bytes_and_formula(saved_plan,quote
 @pytest.mark.parametrize("quote",["eta >= 0.64","eta > 0.65","eta can reach at least 0.65"])
 def test_quote_reanchoring_is_nonblocking_provenance_for_paraphrased_quotes(saved_plan,quote):
     payload = repaired_plan(saved_plan)
-    payload["ihcg_evidence"]["evidence"]["obligations"][0]["prompt_quote"] = quote
+    payload["ihcg_evidence"]["evidence"]["obligations"][0]["provenance"]["quote"] = quote
     bp = parse_blueprint(payload)
     anchored = bp.ihcg_evidence["evidence"]["obligations"][0]
     assert anchored.get("prompt_span") is None
+    assert anchored["obligation_class"] == "AUXILIARY"
     assert anchored["expression"] == "eta >= 0.65"
     assert compile_blueprint_ihcg(bp) is not None
 
 
 def test_quote_reanchoring_drops_ambiguous_offsets_nonblockingly(saved_plan):
     payload = repaired_plan(saved_plan)
-    payload["ihcg_evidence"]["evidence"]["obligations"][0].update(prompt_quote="eta≥0.65",prompt_span=[0,1])
+    payload["ihcg_evidence"]["evidence"]["obligations"][0]["provenance"].update(quote="eta≥0.65",span=[0,1])
     bp = parse_blueprint(payload)
     anchored = bp.ihcg_evidence["evidence"]["obligations"][0]
     assert anchored.get("prompt_span") is None
+    assert anchored["obligation_class"] == "AUXILIARY"
     assert compile_blueprint_ihcg(bp) is not None
 
 

@@ -28,6 +28,7 @@ from invar_agent.llm.errors import (
     is_retryable_status,
 )
 from invar_agent.llm.telemetry import current_llm_context, extract_usage_tokens, record_llm_call
+from invar_agent.llm.response_capture import capture_response
 
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEEPSEEK_PROVIDER = "deepseek"
@@ -129,7 +130,7 @@ class DeepSeekChatClient:
 
     def generate(self, messages: List[Dict[str, str]], temperature: float = 0.2,
                  max_tokens: int = 4096, thinking: Optional[bool] = None,
-                 json_object: bool = False) -> str:
+                 json_object: bool = False, *, extra_payload: Optional[Dict[str, Any]] = None) -> str:
         """Multi-turn chat completion; returns the assistant message content.
 
         ``temperature`` is accepted for interface compatibility but deliberately
@@ -147,6 +148,8 @@ class DeepSeekChatClient:
             # reasoning (observed: 1024/1024 tokens, empty content). Planning
             # calls disable it explicitly; the API accepts this on flash.
             extra["extra_body"] = {"thinking": {"type": "disabled"}}
+        if extra_payload:
+            extra.update(extra_payload)
 
         idle_timeout = float(os.environ.get("INVAR_DEEPSEEK_IDLE_TIMEOUT",
             os.environ.get("INVAR_DEEPSEEK_WALL_TIMEOUT", "180.0")))
@@ -243,7 +246,47 @@ class DeepSeekChatClient:
                     raise mapped from exc
                 raise
 
-        response = call_with_retries(lambda: _call_once(max_tokens))
+        wire_attempt = 0
+        last_rec = None
+        last_tok_meta = {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "cache_hit_tokens": 0}
+
+        def _call_and_capture(budget_val, req_extra):
+            nonlocal wire_attempt, last_rec, last_tok_meta
+            wire_attempt += 1
+            req_start = time.perf_counter()
+            response = call_with_retries(lambda: _call_once(budget_val, req_extra))
+            req_latency_s = time.perf_counter() - req_start
+            usage_i = getattr(response, "usage", None)
+            tok_i = extract_usage_tokens(usage_i)
+            if response.choices:
+                choice = response.choices[0]
+                if tok_i["reasoning_tokens"] == 0:
+                    r_text = getattr(choice.message, "reasoning_content", "") or ""
+                    if r_text:
+                        tok_i["reasoning_tokens"] = max(1, len(r_text) // 4)
+                capture_response(
+                    dict(model=self.model, messages=messages, max_tokens=budget_val, **req_extra),
+                    getattr(choice.message, "content", "") or "",
+                    phase=ctx.get("phase") or "deepseek_generate",
+                    attempt=(ctx.get("attempt") or 1) + wire_attempt - 1,
+                    finish_reason=getattr(choice, "finish_reason", None),
+                    api_key=self.api_key,
+                )
+            last_tok_meta = tok_i
+            last_rec = record_llm_call(
+                model=self.model,
+                tier=ctx.get("tier") or tier_val,
+                phase=ctx.get("phase") or "deepseek_generate",
+                prompt_tokens=tok_i["prompt_tokens"],
+                completion_tokens=tok_i["completion_tokens"],
+                reasoning_tokens=tok_i["reasoning_tokens"],
+                cache_hit_tokens=tok_i["cache_hit_tokens"],
+                latency_s=req_latency_s,
+                attempt=(ctx.get("attempt") or 1) + wire_attempt - 1,
+            )
+            return response
+
+        response = _call_and_capture(max_tokens, extra)
         # Thinking models spend completion tokens on reasoning first; when the
         # budget is exhausted the visible content comes back empty with
         # finish_reason="length". Retry at most ONCE with a bounded budget (<=16384),
@@ -271,27 +314,28 @@ class DeepSeekChatClient:
             retry_extra = dict(extra)
             if self.tier == Tier.FAST and not self._injected_client:
                 retry_extra["extra_body"] = {"thinking": {"type": "disabled"}}
-            response = call_with_retries(lambda b=budget, rx=retry_extra: _call_once(b, rx))
+            response = _call_and_capture(budget, retry_extra)
         latency = (time.perf_counter() - start) * 1000.0
-        choice_msg = response.choices[0].message
+        choice0_final = response.choices[0]
+        choice_msg = choice0_final.message
         choice = getattr(choice_msg, "content", "") or ""
-        usage = getattr(response, "usage", None)
-        tok_meta = extract_usage_tokens(usage)
-        if tok_meta["reasoning_tokens"] == 0:
-            r_text = getattr(choice_msg, "reasoning_content", "") or ""
-            if r_text:
-                tok_meta["reasoning_tokens"] = max(1, len(r_text) // 4)
-        rec = record_llm_call(
-            model=self.model,
-            tier=ctx.get("tier") or tier_val,
-            phase=ctx.get("phase") or "deepseek_generate",
-            prompt_tokens=tok_meta["prompt_tokens"],
-            completion_tokens=tok_meta["completion_tokens"],
-            reasoning_tokens=tok_meta["reasoning_tokens"],
-            cache_hit_tokens=tok_meta["cache_hit_tokens"],
-            latency_s=latency / 1000.0,
-            attempt=ctx.get("attempt") or 1,
-        )
+        raw_tc = getattr(choice_msg, "tool_calls", None) or []
+        tc_list = []
+        for tc in raw_tc:
+            if isinstance(tc, dict):
+                tc_list.append(tc)
+            else:
+                fn = getattr(tc, "function", None)
+                tc_list.append({
+                    "id": getattr(tc, "id", ""),
+                    "type": getattr(tc, "type", "function"),
+                    "function": {
+                        "name": getattr(fn, "name", "") if fn else "",
+                        "arguments": getattr(fn, "arguments", "") if fn else "",
+                    },
+                })
+        tok_meta = last_tok_meta
+        rec = last_rec
         self._last_response = _llm_response(
             content=choice,
             input_tokens=tok_meta["prompt_tokens"],
@@ -304,6 +348,9 @@ class DeepSeekChatClient:
             tier=rec.tier,
             phase=rec.phase,
             attempt=rec.attempt,
+            finish_reason=getattr(choice0_final, "finish_reason", None),
+            refusal=getattr(choice_msg, "refusal", None),
+            tool_calls=tc_list,
         )
         return choice
 

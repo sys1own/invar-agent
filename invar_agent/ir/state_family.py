@@ -92,11 +92,78 @@ def expand_state_family(
     env_base = dict(initial_env or {})
     env_base.update({k: float(v) for k, v in length_values.items()})
 
+    from invar_agent.ir.expr_ast import (
+        Binary as _EBin,
+        Call as _ECall,
+        Cond as _ECond,
+        Const as _EConst,
+        Sym as _ESym,
+        Unary as _EUnary,
+        parse_expr as _parse_expr,
+    )
+
+    _SAFE_FUNCS = {
+        "sin": math.sin,
+        "cos": math.cos,
+        "tan": math.tan,
+        "sinh": math.sinh,
+        "cosh": math.cosh,
+        "tanh": math.tanh,
+        "exp": math.exp,
+        "log": math.log,
+        "ln": math.log,
+        "log10": math.log10,
+        "sqrt": math.sqrt,
+        "abs": abs,
+        "min": min,
+        "max": max,
+    }
+
+    def _eval_ast(node: Any, env: Mapping[str, float]) -> float:
+        if isinstance(node, _EConst):
+            return float(node.as_fraction())
+        if isinstance(node, _ESym):
+            if node.name == "pi":
+                return math.pi
+            if node.name == "e":
+                return math.e
+            if node.name not in env:
+                raise ValueError(f"STATE_FAMILY_UNSAFE_EXPR: unknown symbol {node.name!r}")
+            return float(env[node.name])
+        if isinstance(node, _EUnary):
+            return -_eval_ast(node.arg, env)
+        if isinstance(node, _EBin):
+            lv = _eval_ast(node.lhs, env)
+            rv = _eval_ast(node.rhs, env)
+            if node.op == "add":
+                return lv + rv
+            if node.op == "sub":
+                return lv - rv
+            if node.op == "mul":
+                return lv * rv
+            if node.op == "div":
+                return lv / rv
+            if node.op == "pow":
+                return lv ** rv
+            raise ValueError(f"STATE_FAMILY_UNSAFE_EXPR: unsupported binary op {node.op!r}")
+        if isinstance(node, _ECall):
+            fn = _SAFE_FUNCS.get(node.fn)
+            if fn is None:
+                raise ValueError(f"STATE_FAMILY_UNSAFE_EXPR: disallowed function {node.fn!r}")
+            return float(fn(*(_eval_ast(a, env) for a in node.args)))
+        if isinstance(node, _ECond):
+            raise ValueError("STATE_FAMILY_UNSAFE_EXPR: conditionals not supported in numeric initial/BC")
+        raise ValueError(f"STATE_FAMILY_UNSAFE_EXPR: unsupported AST node {type(node).__name__}")
+
     def _eval_numeric(expr_s: str, extra: Mapping[str, float]) -> float:
-        ns = {"__builtins__": {}, "math": math, "sin": math.sin, "cos": math.cos, "exp": math.exp, "pi": math.pi}
+        ns: Dict[str, float] = {}
         ns.update(env_base)
         ns.update(extra)
-        return float(eval(expr_s, ns, {}))
+        try:
+            tree = _parse_expr(expr_s, "formal")
+        except Exception as exc:
+            raise ValueError(f"STATE_FAMILY_UNSAFE_EXPR: invalid expression {expr_s!r}: {exc}") from exc
+        return float(_eval_ast(tree, ns))
 
     slots: List[Dict[str, Any]] = []
     equations: List[Dict[str, Any]] = []

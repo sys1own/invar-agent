@@ -1,8 +1,9 @@
 """Generic IR-driven hybrid numerical library and verification sources."""
 from __future__ import annotations
 
-import shutil
 import ast
+import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from .base import infer_program_kind, model, observations, package_name, selecte
 from ..uast_models import ProgramKind
 from . import calibration, workbench
 from ..ingestion.equation_lowerer import equation_parts
+from ..ingestion.schemas import EquationRole
 
 
 KERNEL_RUNTIME = '''
@@ -68,6 +70,7 @@ def step(state,params,dt,t=0.):
 
 CABI = '''import ctypes
 import _ctypes
+import math
 import os
 import shutil
 import subprocess
@@ -146,7 +149,10 @@ def step(state,params,dt,t=0.):
         return kernel_py.step(state,params,dt,t)
     output=(ctypes.c_double*len(state))()
     lib.invar_step((ctypes.c_double*len(state))(*state),(ctypes.c_double*len(params))(*params),dt,t,output)
-    return list(output)
+    out = list(output)
+    if not all(math.isfinite(v) for v in out):
+        raise getattr(kernel_py, 'InvarDomainError', ValueError)(f"DOMAIN_ERROR: non-finite C++ kernel output {out}")
+    return out
 
 def step_rust(state,params,dt,t=0.):
     lib=rust_library()
@@ -154,7 +160,10 @@ def step_rust(state,params,dt,t=0.):
         return kernel_py.step(state,params,dt,t)
     output=(ctypes.c_double*len(state))()
     lib.invar_step((ctypes.c_double*len(state))(*state),(ctypes.c_double*len(params))(*params),dt,t,output)
-    return list(output)
+    out = list(output)
+    if not all(math.isfinite(v) for v in out):
+        raise getattr(kernel_py, 'InvarDomainError', ValueError)(f"DOMAIN_ERROR: non-finite Rust kernel output {out}")
+    return out
 
 def jacobian(state,params,t=0.):
     lib=library()
@@ -347,9 +356,339 @@ def export(result,path):
 '''
 
 
+def _extract_iir_coeffs(eq, ir):
+    """Extract Direct Form I (b, a) coefficients from a DIFFERENCE_LAW equation."""
+    from ..solvers_ext import parse_discrete_difference_equation
+
+    expr_str = (eq.sympy_expr or eq.canonical_latex or "").strip()
+    parsed_info = parse_discrete_difference_equation(eq.raw_latex or eq.canonical_latex or expr_str)
+    # Build symbol table with constant si_values + evaluated ALGEBRAIC_CLOSURE auxiliaries (e.g. K = tan(pi*f_c/f_s))
+    const_vals: dict[str, float] = {c.symbol: float(c.si_value) for c in ir.constants}
+    alg_eqs = [e for e in ir.equations if e.role == EquationRole.ALGEBRAIC_CLOSURE and e.lhs_symbol]
+    for _ in range(len(alg_eqs) + 1):
+        progressed = False
+        for ae in alg_eqs:
+            if ae.lhs_symbol in const_vals:
+                continue
+            ae_txt = (ae.sympy_expr or ae.canonical_latex or "").strip()
+            if "=" in ae_txt and "==" not in ae_txt:
+                ae_txt = ae_txt.split("=", 1)[1].strip()
+            try:
+                loc = {k: sp.Float(v) for k, v in const_vals.items()}
+                val = sp.sympify(ae_txt, locals=loc).evalf()
+                if val.is_number:
+                    const_vals[ae.lhs_symbol] = float(val)
+                    progressed = True
+            except Exception:
+                pass
+        if not progressed:
+            break
+    lhs_sym = eq.lhs_symbol or "y"
+    # Replace lag terms `sym__lagK` or `sym[n-K]` using SymPy linear extraction
+    rhs_text = expr_str.split("=", 1)[1].strip() if "=" in expr_str and "==" not in expr_str else expr_str
+    rhs_text = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*[a-z]\s*-\s*(\d+)\s*\]", r"\1__lag\2", rhs_text)
+    rhs_text = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*[a-z]\s*\]", r"\1", rhs_text)
+    sym_locals = {k: sp.Float(v) for k, v in const_vals.items()}
+    # Identify input signal symbol (not lhs_sym and not a constant)
+    lag_tokens = set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)__lag(\d+)\b", rhs_text))
+    max_y_lag = max((int(k) for s, k in lag_tokens if s == lhs_sym), default=0)
+    in_syms = sorted({s for s, _ in lag_tokens if s != lhs_sym and s not in const_vals})
+    in_sym = in_syms[0] if in_syms else "x"
+    max_x_lag = max((int(k) for s, k in lag_tokens if s == in_sym), default=0)
+    x_syms = [sp.Symbol(in_sym)] + [sp.Symbol(f"{in_sym}__lag{k}") for k in range(1, max_x_lag + 1)]
+    y_lag_syms = [sp.Symbol(f"{lhs_sym}__lag{k}") for k in range(1, max_y_lag + 1)]
+    for sym_obj in (*x_syms, *y_lag_syms):
+        sym_locals[str(sym_obj)] = sym_obj
+    rhs_sp = sp.expand(sp.sympify(rhs_text, locals=sym_locals))
+    b_coeffs = [float(rhs_sp.coeff(xs).evalf()) for xs in x_syms]
+    # Standard Direct Form I: y[n] + a[1]*y[n-1] + ... = b[0]*x[n] + ... => a[k] = -coeff(y__lagK)
+    a_coeffs = [1.0] + [float(-rhs_sp.coeff(ys).evalf()) for ys in y_lag_syms]
+    if not any(abs(c) > 0 for c in b_coeffs):
+        b_coeffs = [1.0]
+    return b_coeffs, a_coeffs, in_sym, lhs_sym, parsed_info
+
+
+def _build_manifest_text(pkg: str, context) -> str:
+    _uast_profiles = getattr(context.uast, "profiles", None) or getattr(getattr(context.uast, "architecture_spec", None), "profiles", ()) or ()
+    has_calibration = "calibration_inverse_design" in [getattr(p, "value", str(p)) for p in _uast_profiles]
+    deps_list = ['"blake3>=1"', '"fastapi>=0.110"', '"uvicorn>=0.29"', '"numpy>=1.26"']
+    if has_calibration:
+        deps_list.append('"scipy>=1.12"')
+    return f'''[build-system]
+requires=["setuptools>=68"]
+build-backend="setuptools.build_meta"
+[project]
+name="{pkg}"
+version="0.1.0"
+dependencies=[{", ".join(deps_list)}]
+[project.optional-dependencies]
+scientific=["scipy>=1.12", "h5py>=3.10", "pyarrow>=15"]
+test=["pytest>=8", "httpx>=0.27", "z3-solver>=4.12"]
+[tool.pytest.ini_options]
+pythonpath=["src"]
+testpaths=["tests"]
+[tool.setuptools.packages.find]
+where=["src"]
+namespaces=true
+[tool.setuptools.package-data]
+"*"=["native/*", "static/*"]
+'''
+
+
+def _sources_root_find(context, pkg: str, prefix: str):
+    """Emit Python, C++20, and Rust safeguarded-Newton kernels for ProgramKind.ROOT_FIND (Trace 3a)."""
+    from invar_agent.redact import sanitize_tree
+    from ..solvers_ext import (
+        emit_root_find_cpp,
+        emit_root_find_python,
+        emit_root_find_rust,
+        solve_safeguarded_newton,
+    )
+
+    ir = context.ir
+    imp_eq = next(eq for eq in ir.equations if eq.role == EquationRole.IMPLICIT_CLOSURE)
+    solve_sym = imp_eq.lhs_symbol or (ir.state_variables[0].symbol if ir.state_variables else "x")
+    params = [c.symbol for c in ir.constants if c.symbol != solve_sym]
+    res_str = (imp_eq.sympy_expr or imp_eq.canonical_latex or "").strip()
+    if "=" in res_str and "==" not in res_str:
+        lhs_s, rhs_s = res_str.split("=", 1)
+        res_str = f"({lhs_s}) - ({rhs_s})"
+    sym_objs = {name: sp.Symbol(name) for name in [solve_sym, *params]}
+    res_sp = sp.sympify(res_str, locals=sym_objs)
+    deriv_sp = sp.diff(res_sp, sym_objs[solve_sym])
+    res_formal = str(res_sp)
+    deriv_formal = str(deriv_sp)
+
+    # Resolve bracket from ir.root_brackets or symbol domain
+    rb = next((b for b in ir.root_brackets if b.symbol == solve_sym), None)
+    if rb is not None:
+        lo_val, hi_val = float(rb.lo), float(rb.hi)
+    else:
+        st_match = next((s for s in ir.state_variables if s.symbol == solve_sym), None)
+        lo_val = float(st_match.bounds.lower) if (st_match and st_match.bounds and st_match.bounds.lower is not None) else 1e-6
+        hi_val = float(st_match.bounds.upper) if (st_match and st_match.bounds and st_match.bounds.upper is not None) else 1.0
+
+    # Verify solver at default parameters (compile-time sanity + wires solve_safeguarded_newton)
+    default_env = {c.symbol: float(c.si_value) for c in ir.constants}
+    f_num = sp.lambdify([sym_objs[solve_sym]], res_sp.subs({sym_objs[k]: v for k, v in default_env.items() if k in sym_objs}), "math")
+    df_num = sp.lambdify([sym_objs[solve_sym]], deriv_sp.subs({sym_objs[k]: v for k, v in default_env.items() if k in sym_objs}), "math")
+    try:
+        root_cert = solve_safeguarded_newton(
+            lambda u: float(f_num(u)),
+            lambda u: float(df_num(u)),
+            lo_val,
+            hi_val,
+            symbol=solve_sym,
+            equation_id=imp_eq.equation_id,
+        )
+        init_root = float(root_cert.root)
+    except Exception:
+        init_root = 0.5 * (lo_val + hi_val)
+
+    py_rf = emit_root_find_python("solve_root", res_formal, deriv_formal, solve_sym, params)
+    cpp_rf = emit_root_find_cpp("solve_root_native", res_formal, deriv_formal, solve_sym, params)
+    rs_rf = emit_root_find_rust("solve_root_native", res_formal, deriv_formal, solve_sym, params)
+
+    p_args_py = ", ".join(f"params[{i}]" for i in range(len(params)))
+    call_py = f"solve_root({p_args_py}, {lo_val!r}, {hi_val!r})" if p_args_py else f"solve_root({lo_val!r}, {hi_val!r})"
+    kernel = (
+        f"{py_rf}\n"
+        f"PROGRAM_KIND='RootFind'\nINTEGRATION_SCHEME='safeguarded_newton'\n"
+        f"BRACKET=({lo_val!r}, {hi_val!r})\n"
+        f"def rhs(state, params, t=0.):\n    return [{call_py}]\n"
+        f"def step(state, params, dt, t=0.):\n    return [{call_py}]\n"
+        f"def jacobian(state, params, t=0.):\n    return [[0.0] * {1 + len(params)}]\n"
+        f"INVARIANTS={{}}\n"
+    )
+    p_args_cpp = ", ".join(f"p[{i}]" for i in range(len(params)))
+    call_cpp = f"solve_root_native({p_args_cpp}, {lo_val!r}, {hi_val!r}, 100)" if p_args_cpp else f"solve_root_native({lo_val!r}, {hi_val!r}, 100)"
+    native = (
+        '#include "kernel.h"\n'
+        f"{cpp_rf}\n"
+        f'extern "C" void invar_step(const double*x,const double*p,double dt,double t,double*out){{out[0]={call_cpp};}}\n'
+        f'extern "C" void invar_jacobian(const double*x,const double*p,double t,double*out){{for(int i=0;i<{1 + len(params)};++i)out[i]=0.0;}}\n'
+    )
+    header = '#pragma once\nextern "C" {void invar_step(const double*,const double*,double,double,double*);void invar_jacobian(const double*,const double*,double,double*);}\n'
+    p_args_rs = ", ".join(f"unsafe {{ *p.add({i}) }}" for i in range(len(params)))
+    call_rs = f"solve_root_native({p_args_rs}, {lo_val!r}_f64, {hi_val!r}_f64, 100)" if p_args_rs else f"solve_root_native({lo_val!r}_f64, {hi_val!r}_f64, 100)"
+    rust_src = (
+        "#![allow(unused_variables, non_snake_case, unused_parens, clippy::all)]\n"
+        f"{rs_rf}\n"
+        f'#[no_mangle]\npub unsafe extern "C" fn invar_step(x: *const f64, p: *const f64, dt: f64, t: f64, out: *mut f64) {{ *out.add(0) = {call_rs}; }}\n'
+        f'#[no_mangle]\npub unsafe extern "C" fn invar_jacobian(x: *const f64, p: *const f64, t: f64, out: *mut f64) {{ for i in 0..{1 + len(params)} {{ *out.add(i) = 0.0; }} }}\n'
+    )
+    cargo_toml = f'[package]\nname = "{pkg}_native"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\nname = "{pkg}_native"\npath = "lib.rs"\ncrate-type = ["cdylib", "rlib"]\n'
+
+    metadata = sanitize_tree(
+        dict(
+            program_kind="RootFind",
+            states=[solve_sym],
+            parameters=params,
+            defaults={c.symbol: c.si_value for c in ir.constants if c.symbol != solve_sym},
+            initial={solve_sym: init_root},
+            state_definitions={solve_sym: {"symbol": solve_sym, "slot_index": 0, "initial_value": init_root}},
+            parameter_definitions={c.symbol: c.model_dump(mode="json") for c in ir.constants if c.symbol != solve_sym},
+            dt=ir.default_dt_si_s or 1.0,
+            steps=ir.default_steps or 1,
+            derivative_backend="sympy_root_find",
+            observables=[],
+            invariants=[],
+            root_bracket=[lo_val, hi_val],
+            ir=ir.model_dump(mode="json"),
+        ),
+        workspace_root=context.overlay,
+    )
+    result = {
+        "pyproject.toml": _build_manifest_text(pkg, context),
+        f"{prefix}/kernel_py.py": kernel,
+        f"{prefix}/sdk.py": SDK.replace("__MODEL__", repr(metadata)),
+        f"{prefix}/native/kernel.cpp": native,
+        f"{prefix}/native/kernel.h": header,
+        f"{prefix}/native/Cargo.toml": cargo_toml,
+        f"{prefix}/native/lib.rs": rust_src,
+        f"{prefix}/cabi_runtime.py": CABI,
+        f"{prefix}/sweep.py": SWEEP,
+        f"{prefix}/serializers.py": SERIALIZERS,
+        f"{prefix}/cli.py": f"from {pkg}.sdk import simulate\nif __name__=='__main__':\n    print(simulate().to_dict())\n",
+    }
+    result.update(test_sources(pkg, [init_root]))
+    return result
+
+
+def _sources_discrete(context, pkg: str, prefix: str):
+    """Emit Python, C++20, and Rust Direct Form I kernels for ProgramKind.DISCRETE_TIME_SYSTEM (Trace 3b)."""
+    from invar_agent.redact import sanitize_tree
+    from ..solvers_ext import (
+        analyze_discrete_iir,
+        emit_discrete_iir_python,
+        emit_discrete_iir_rust,
+    )
+
+    ir = context.ir
+    diff_eq = next(eq for eq in ir.equations if eq.role == EquationRole.DIFFERENCE_LAW)
+    b_coeffs, a_coeffs, in_sym, lhs_sym, _ = _extract_iir_coeffs(diff_eq, ir)
+    iir_report = analyze_discrete_iir(b_coeffs, a_coeffs)
+    py_iir = emit_discrete_iir_python("filter_signal", b_coeffs, a_coeffs)
+    rs_iir = emit_discrete_iir_rust("filter_signal", b_coeffs, a_coeffs)
+
+    # State layout: [y_curr, y_lag1..y_lagM, x_lag1..x_lagK]
+    n_y = max(1, len(a_coeffs) - 1)
+    n_x = max(1, len(b_coeffs) - 1)
+    state_names = [lhs_sym] + [f"{lhs_sym}_d{i}" for i in range(1, n_y + 1)] + [f"{in_sym}_d{i}" for i in range(1, n_x + 1)]
+    n_st = len(state_names)
+    params = [c.symbol for c in ir.constants]
+    # Drive input with unit step (1.0) during single-step simulation unless overridden
+    b_lit = ", ".join(repr(float(c)) for c in b_coeffs)
+    a_lit = ", ".join(repr(float(c)) for c in a_coeffs)
+    kernel = (
+        f"{py_iir}\n"
+        f"PROGRAM_KIND='DiscreteTimeSystem'\nINTEGRATION_SCHEME='direct_form_1'\n"
+        f"B_COEFFS=[{b_lit}]\nA_COEFFS=[{a_lit}]\n"
+        f"IIR_STABILITY={iir_report!r}\n"
+        f"def rhs(state, params, t=0.):\n"
+        f"    return step(state, params, 1.0, t)\n"
+        f"def step(state, params, dt, t=0.):\n"
+        f"    x_in = 1.0\n"
+        f"    y_hist = list(state[1:{1 + n_y}])\n"
+        f"    x_hist = list(state[{1 + n_y}:{1 + n_y + n_x}])\n"
+        f"    y_val = B_COEFFS[0] * x_in\n"
+        f"    for k in range(1, len(B_COEFFS)):\n"
+        f"        y_val += B_COEFFS[k] * x_hist[k - 1]\n"
+        f"    for k in range(1, len(A_COEFFS)):\n"
+        f"        y_val -= A_COEFFS[k] * y_hist[k - 1]\n"
+        f"    new_y_hist = ([y_val] + y_hist)[:{n_y}]\n"
+        f"    new_x_hist = ([x_in] + x_hist)[:{n_x}]\n"
+        f"    return [y_val] + new_y_hist + new_x_hist\n"
+        f"def jacobian(state, params, t=0.):\n"
+        f"    return [[0.0] * {n_st + len(params)} for _ in range({n_st})]\n"
+        f"INVARIANTS={{}}\n"
+    )
+    nb, na = len(b_coeffs), len(a_coeffs)
+    native = (
+        '#include <cmath>\n#include "kernel.h"\n'
+        f"static const double B_COEFFS[{nb}] = {{{b_lit}}};\n"
+        f"static const double A_COEFFS[{na}] = {{{a_lit}}};\n"
+        f'extern "C" void invar_step(const double*x,const double*p,double dt,double t,double*out){{\n'
+        f"    double x_in = 1.0;\n"
+        f"    double y_val = B_COEFFS[0] * x_in;\n"
+        f"    for(int k=1;k<{nb};++k) y_val += B_COEFFS[k] * x[{1 + n_y} + k - 1];\n"
+        f"    for(int k=1;k<{na};++k) y_val -= A_COEFFS[k] * x[1 + k - 1];\n"
+        f"    out[0] = y_val;\n"
+        f"    out[1] = y_val;\n"
+        f"    for(int k=1;k<{n_y};++k) out[1 + k] = x[1 + k - 1];\n"
+        f"    out[{1 + n_y}] = x_in;\n"
+        f"    for(int k=1;k<{n_x};++k) out[{1 + n_y} + k] = x[{1 + n_y} + k - 1];\n"
+        f"}}\n"
+        f'extern "C" void invar_jacobian(const double*x,const double*p,double t,double*out){{for(int i=0;i<{n_st * (n_st + len(params))};++i)out[i]=0.0;}}\n'
+    )
+    header = '#pragma once\nextern "C" {void invar_step(const double*,const double*,double,double,double*);void invar_jacobian(const double*,const double*,double,double*);}\n'
+    b_rs = ", ".join(f"{float(c)!r}_f64" for c in b_coeffs)
+    a_rs = ", ".join(f"{float(c)!r}_f64" for c in a_coeffs)
+    rust_src = (
+        "#![allow(unused_variables, non_snake_case, unused_parens, clippy::all)]\n"
+        f"{rs_iir}\n"
+        f"const B_COEFFS: [f64; {nb}] = [{b_rs}];\n"
+        f"const A_COEFFS: [f64; {na}] = [{a_rs}];\n"
+        f"#[no_mangle]\npub unsafe extern \"C\" fn invar_step(x: *const f64, p: *const f64, dt: f64, t: f64, out: *mut f64) {{\n"
+        f"    let x_in: f64 = 1.0;\n"
+        f"    let mut y_val: f64 = B_COEFFS[0] * x_in;\n"
+        f"    for k in 1..{nb} {{ y_val += B_COEFFS[k] * *x.add({1 + n_y} + k - 1); }}\n"
+        f"    for k in 1..{na} {{ y_val -= A_COEFFS[k] * *x.add(1 + k - 1); }}\n"
+        f"    *out.add(0) = y_val;\n"
+        f"    *out.add(1) = y_val;\n"
+        f"    for k in 1..{n_y} {{ *out.add(1 + k) = *x.add(1 + k - 1); }}\n"
+        f"    *out.add({1 + n_y}) = x_in;\n"
+        f"    for k in 1..{n_x} {{ *out.add({1 + n_y} + k) = *x.add({1 + n_y} + k - 1); }}\n"
+        f"}}\n"
+        f"#[no_mangle]\npub unsafe extern \"C\" fn invar_jacobian(x: *const f64, p: *const f64, t: f64, out: *mut f64) {{ for i in 0..{n_st * (n_st + len(params))} {{ *out.add(i) = 0.0; }} }}\n"
+    )
+    cargo_toml = f'[package]\nname = "{pkg}_native"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\nname = "{pkg}_native"\npath = "lib.rs"\ncrate-type = ["cdylib", "rlib"]\n'
+    init_state = [0.0] * n_st
+    metadata = sanitize_tree(
+        dict(
+            program_kind="DiscreteTimeSystem",
+            states=state_names,
+            parameters=params,
+            defaults={c.symbol: c.si_value for c in ir.constants},
+            initial={s: 0.0 for s in state_names},
+            state_definitions={s: {"symbol": s, "slot_index": i, "initial_value": 0.0} for i, s in enumerate(state_names)},
+            parameter_definitions={c.symbol: c.model_dump(mode="json") for c in ir.constants},
+            dt=ir.default_dt_si_s or 1.0,
+            steps=ir.default_steps or 32,
+            derivative_backend="discrete_direct_form_1",
+            observables=[],
+            invariants=[],
+            iir_stability=iir_report,
+            ir=ir.model_dump(mode="json"),
+        ),
+        workspace_root=context.overlay,
+    )
+    result = {
+        "pyproject.toml": _build_manifest_text(pkg, context),
+        f"{prefix}/kernel_py.py": kernel,
+        f"{prefix}/sdk.py": SDK.replace("__MODEL__", repr(metadata)),
+        f"{prefix}/native/kernel.cpp": native,
+        f"{prefix}/native/kernel.h": header,
+        f"{prefix}/native/Cargo.toml": cargo_toml,
+        f"{prefix}/native/lib.rs": rust_src,
+        f"{prefix}/cabi_runtime.py": CABI,
+        f"{prefix}/sweep.py": SWEEP,
+        f"{prefix}/serializers.py": SERIALIZERS,
+        f"{prefix}/cli.py": f"from {pkg}.sdk import simulate\nif __name__=='__main__':\n    print(simulate().to_dict())\n",
+    }
+    ref_step0 = [float(b_coeffs[0])] + ([float(b_coeffs[0])] + [0.0] * (n_y - 1))[:n_y] + ([1.0] + [0.0] * (n_x - 1))[:n_x]
+    result.update(test_sources(pkg, ref_step0))
+    return result
+
+
 def sources(context):
     pkg = package_name(context)
     prefix = f"src/{pkg}"
+    _pk = infer_program_kind(context.ir)
+    if _pk == ProgramKind.ROOT_FIND:
+        return _sources_root_find(context, pkg, prefix)
+    if _pk == ProgramKind.DISCRETE_TIME_SYSTEM:
+        return _sources_discrete(context, pkg, prefix)
     states, names, parameters, expressions, jacobian, backend = model(context)
     symbols = [sp.Symbol(name) for name in names + parameters]
     replacement = {symbol: sp.Symbol(f"v{index}") for index, symbol in enumerate(symbols)}
@@ -374,12 +713,18 @@ def sources(context):
                 return 'invar_div(' + self._print(numerator) + ',' + self._print(denominator) + ')'
             return super()._print_Mul(expression)
 
+        def _print_Pi(self, expression):
+            return "std::numbers::pi"
+
         def _print_Pow(self, expression):
             return 'invar_pow(' + self._print(expression.base) + ',' + self._print(expression.exp) + ')'
     printer = Printer()
     def cpp(expression):
         return printer.doprint(expression.xreplace(replacement))
     class RustPrinter(CXX17CodePrinter):
+        def _print_Pi(self, expression):
+            return "std::f64::consts::PI"
+
         def _print_Integer(self, expression):
             return f"({float(expression)!r}_f64)"
         def _print_Float(self, expression):
@@ -469,7 +814,7 @@ def sources(context):
         kernel += f"def invariant_{index}(environment):\n" + "\n".join(f"    {symbol}=environment[{symbol!r}]" for symbol in names + parameters + ["t"]) + f"\n    return {predicate}\nINVARIANTS[{name!r}]=invariant_{index}\n"
     n, width = len(names), len(symbols)
     binding_cpp = "\n".join(f"double v{i}={'x' if i<n else 'p'}[{i if i<n else i-n}];" for i in range(width))
-    native = '#include <cmath>\n#include "kernel.h"\nstatic double invar_exp(double x){return std::exp(x>700.?700.:x<-700.?-700.:x);}\nstatic double invar_log(double x){return std::log(x<1e-300?1e-300:x);}\nstatic double invar_div(double a,double b){double v=b==0.?0.:a/b;return std::isfinite(v)?v:0.;}\nstatic double invar_pow(double a,double b){double v=std::pow(a,b);return std::isfinite(v)?v:0.;}\n'
+    native = '#include <cmath>\n#include <limits>\n#include <numbers>\n#include "kernel.h"\nstatic double invar_exp(double x){return (x>700.||x<-700.||!std::isfinite(x))?std::numeric_limits<double>::quiet_NaN():std::exp(x);}\nstatic double invar_log(double x){return (x<=0.||!std::isfinite(x))?std::numeric_limits<double>::quiet_NaN():std::log(x);}\nstatic double invar_div(double a,double b){if(b==0.||!std::isfinite(a)||!std::isfinite(b))return std::numeric_limits<double>::quiet_NaN();double v=a/b;return std::isfinite(v)?v:std::numeric_limits<double>::quiet_NaN();}\nstatic double invar_pow(double a,double b){double v=std::pow(a,b);return std::isfinite(v)?v:std::numeric_limits<double>::quiet_NaN();}\n'
     native += f"static void rhs(const double*x,const double*p,double t,double*out){{{binding_cpp}" + "".join(f"out[{i}]={cpp(e)};" for i,e in enumerate(expressions)) + "}\n"
     native += f'extern "C" void invar_step(const double*x,const double*p,double dt,double t,double*out){{double a[{n}],b[{n}],c[{n}],d[{n}],q[{n}];rhs(x,p,t,a);'
     if is_algebraic:
@@ -485,7 +830,7 @@ def sources(context):
     native += 'extern "C" void invar_jacobian(const double*x,const double*p,double t,double*out){' + binding_cpp + "".join(f"out[{i*width+j}]={cpp(e)};" for i,row in enumerate(jacobian) for j,e in enumerate(row)) + "}\n"
     header = '#pragma once\nextern "C" {void invar_step(const double*,const double*,double,double,double*);void invar_jacobian(const double*,const double*,double,double*);}\n'
     binding_rs = "\n".join(f"let v{i}: f64 = unsafe {{ *({'x' if i<n else 'p'}.add({i if i<n else i-n})) }};" for i in range(width))
-    rust_src = '#![allow(unused_variables, non_snake_case, unused_parens, clippy::all)]\n#[inline] fn invar_exp(x: f64) -> f64 { x.clamp(-700.0, 700.0).exp() }\n#[inline] fn invar_log(x: f64) -> f64 { x.max(1e-300).ln() }\n#[inline] fn invar_div(a: f64, b: f64) -> f64 { if b == 0.0 { 0.0 } else { let v = a / b; if v.is_finite() { v } else { 0.0 } } }\n#[inline] fn invar_pow(a: f64, b: f64) -> f64 { let v = a.powf(b); if v.is_finite() { v } else { 0.0 } }\n'
+    rust_src = '#![allow(unused_variables, non_snake_case, unused_parens, clippy::all)]\n#[inline] fn invar_exp(x: f64) -> f64 { if !x.is_finite() || x > 700.0 || x < -700.0 { f64::NAN } else { x.exp() } }\n#[inline] fn invar_log(x: f64) -> f64 { if !x.is_finite() || x <= 0.0 { f64::NAN } else { x.ln() } }\n#[inline] fn invar_div(a: f64, b: f64) -> f64 { if b == 0.0 || !a.is_finite() || !b.is_finite() { f64::NAN } else { let v = a / b; if v.is_finite() { v } else { f64::NAN } } }\n#[inline] fn invar_pow(a: f64, b: f64) -> f64 { let v = a.powf(b); if v.is_finite() { v } else { f64::NAN } }\n'
     rust_src += f"unsafe fn rhs(x: *const f64, p: *const f64, t: f64, out: *mut f64) {{\n{binding_rs}\n" + "".join(f"*out.add({i}) = {rust_expr(e)};\n" for i,e in enumerate(expressions)) + "}\n"
     rust_src += f'#[no_mangle]\npub unsafe extern "C" fn invar_step(x: *const f64, p: *const f64, dt: f64, t: f64, out: *mut f64) {{\nlet (mut a, mut b, mut c, mut d, mut q) = ([0.0_f64; {n}], [0.0_f64; {n}], [0.0_f64; {n}], [0.0_f64; {n}], [0.0_f64; {n}]);\nrhs(x, p, t, a.as_mut_ptr());\n'
     if is_algebraic:

@@ -9,10 +9,11 @@ Covers:
 from __future__ import annotations
 
 import asyncio
-import time
+import re
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 
@@ -24,24 +25,28 @@ def test_windows_terminal_cr_executes(tmp_path: Path) -> None:
     """Test 18: sending 'echo <marker>\\r' over /api/v1/terminal/ws executes and outputs the marker."""
     app = create_app(workspace_root=tmp_path)
     marker = "INVAR_TERM_CR_OK_7391"
-    collected = ""
+    escapes = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]")
     with TestClient(app) as client:
         with client.websocket_connect("/api/v1/terminal/ws") as ws:
+            async def collect() -> str:
+                collected = ""
+                with anyio.move_on_after(8):
+                    while True:
+                        message = await ws._send_rx.receive()
+                        if message["type"] == "websocket.close":
+                            break
+                        collected += message["text"]
+                        plain = escapes.sub("", collected)
+                        if marker in (line.strip() for line in plain.splitlines()):
+                            return collected
+                pytest.fail(f"Command did not execute before terminal close or timeout: {collected!r}")
+
             ws.send_text(f"echo {marker}\r")
-            deadline = time.monotonic() + 8.0
-            while time.monotonic() < deadline:
-                try:
-                    chunk = ws.receive_text()
-                except Exception:
-                    break
-                collected += chunk
-                # Require marker on a line after echo (or twice: echoed command + output)
-                lines = [ln.strip() for ln in collected.replace("\r", "\n").splitlines() if ln.strip()]
-                if any(ln == marker for ln in lines):
-                    break
+            collected = ws.portal.call(collect)
     assert marker in collected, f"Expected {marker!r} in terminal output, got: {collected!r}"
-    lines = [ln.strip() for ln in collected.replace("\r", "\n").splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in escapes.sub("", collected).splitlines() if ln.strip()]
     assert any(ln == marker for ln in lines), f"Command did not execute (only echoed?): {lines!r}"
+    assert len(app.state.terminal_manager) == 0
 
 
 def test_plan_clarification_returns_200(tmp_path: Path) -> None:

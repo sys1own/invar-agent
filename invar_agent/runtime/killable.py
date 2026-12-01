@@ -10,6 +10,8 @@ import pickle
 import queue
 import signal
 import sys
+import threading
+import time
 import traceback
 from typing import Any
 
@@ -181,6 +183,7 @@ class StepWorker:
         self._resp_q: Any = None
         self._job_handle: int | None = None
         self.pid: int | None = None
+        self._request_lock = threading.Lock()
 
     def warm(self, timeout_s: float = 30.0) -> None:
         if self._proc is not None and self._proc.is_alive():
@@ -212,16 +215,26 @@ class StepWorker:
             raise RuntimeError(f"StepWorker initialization failed: {detail}")
 
     def run(self, method: str, payload: bytes, timeout_s: float) -> bytes:
-        if timeout_s <= 0.0:
+        deadline = time.monotonic() + timeout_s
+        if timeout_s <= 0.0 or not self._request_lock.acquire(timeout=timeout_s):
             raise StepTimeout("Step budget exhausted before dispatch")
-        self.warm()
-        assert self._req_q is not None and self._resp_q is not None
-        self._req_q.put((method, payload))
         try:
-            status, body = self._resp_q.get(timeout=timeout_s)
-        except queue.Empty as exc:
-            self._kill_tree()
-            raise StepTimeout(f"Step {method!r} exceeded timeout ({timeout_s:.2f}s)") from exc
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise StepTimeout("Step budget exhausted before dispatch")
+            self.warm(timeout_s=min(30.0, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise StepTimeout("Step budget exhausted before dispatch")
+            assert self._req_q is not None and self._resp_q is not None
+            self._req_q.put((method, payload))
+            try:
+                status, body = self._resp_q.get(timeout=remaining)
+            except queue.Empty as exc:
+                self._kill_tree()
+                raise StepTimeout(f"Step {method!r} exceeded timeout ({timeout_s:.2f}s)") from exc
+        finally:
+            self._request_lock.release()
         if status == "ok":
             return body
         exc_name, exc_msg, tb = pickle.loads(body)

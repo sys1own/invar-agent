@@ -33,7 +33,8 @@ def corrected_plan(prompt):
                 equations={'Reff':dict(expression='R0*(1-e*pv)',si_dim=[0]*7)},
                 environmental_assumptions=[],quantifier_mode='BOUNDARY',mechanism_parameters=['pv'],
                 obligations=[dict(id='h',expression=claim,obligation_class='HYPOTHESIS_TARGET',
-                    prompt_quote=claim,prompt_span=[start,start+len(claim)])])))
+                    prompt_quote=claim,prompt_span=[start,start+len(claim)],
+                    provenance=dict(origin="USER_PROMPT", span=[start,start+len(claim)], quote=claim, thresholds=["1"]))])))
 
 
 @pytest.mark.parametrize('index',[0,1])

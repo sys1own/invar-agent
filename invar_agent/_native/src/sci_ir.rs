@@ -286,6 +286,17 @@ pub struct EquationSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ObligationProvenance {
+    pub origin: String,
+    pub span: Option<(i64, i64)>,
+    #[serde(default)]
+    pub quote: String,
+    #[serde(default)]
+    pub thresholds: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObligationSpec {
     pub id: String,
     pub quantifier: String,
@@ -297,6 +308,8 @@ pub struct ObligationSpec {
     pub source_text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub claim_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ObligationProvenance>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

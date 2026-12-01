@@ -27,25 +27,11 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, 
 
 from . import meaningfulness as m
 from .expr_frontend import normalize_expression as _fe_normalize
-from .formal_evidence import _anchor_evidence
+from .formal_evidence import classify_evidence_provenance, reconcile_boundary_obligations
+from .claim_ledger import reconcile_question_kind
 from .ihcg_normalization import normalize_ihcg_evidence
 
-# Unambiguous CODATA 2018 SI physical constants: symbol -> (value, si_unit, si_dim)
-# SI vector order: [kg, m, s, A, K, mol, cd]
-STANDARD_SI_CONSTANTS: Dict[str, Tuple[float, str, List[int]]] = {
-    "R_gas": (8.314462618, "J/(mol*K)", [1, 2, -2, 0, -1, -1, 0]),
-    "F_far": (96485.33212, "C/mol", [0, 0, 1, 1, 0, -1, 0]),
-    "k_B": (1.380649e-23, "J/K", [1, 2, -2, 0, -1, 0, 0]),
-    "c": (299792458.0, "m/s", [0, 1, -1, 0, 0, 0, 0]),
-    "c_light": (299792458.0, "m/s", [0, 1, -1, 0, 0, 0, 0]),
-    "N_A": (6.02214076e23, "1/mol", [0, 0, 0, 0, 0, -1, 0]),
-    "g0": (9.80665, "m/s^2", [0, 1, -2, 0, 0, 0, 0]),
-    "g_0": (9.80665, "m/s^2", [0, 1, -2, 0, 0, 0, 0]),
-    "h": (6.62607015e-34, "J*s", [1, 2, -1, 0, 0, 0, 0]),
-    "h_planck": (6.62607015e-34, "J*s", [1, 2, -1, 0, 0, 0, 0]),
-    "hbar": (1.054571817e-34, "J*s", [1, 2, -1, 0, 0, 0, 0]),
-    "sigma_SB": (5.670374419e-8, "W/(m^2*K^4)", [1, 0, -3, 0, -4, 0, 0]),
-}
+from invar_agent.ir.constants import STANDARD_SI_CONSTANTS
 
 BUILTIN_MATH_AND_RUNTIME: Set[str] = {
     "math", "exp", "log", "log10", "sqrt", "abs", "min", "max",
@@ -953,6 +939,7 @@ def compile_and_preflight_blueprint(
     *,
     question: str = "",
     run_z3_preflight: bool = True,
+    question_kind: str | None = None,
 ) -> BlueprintPreflightResult:
     """Tier-0 deterministic Blueprint AST compiler and pre-seal epistemic preflight gate.
 
@@ -1252,6 +1239,13 @@ def compile_and_preflight_blueprint(
                     )
                     for ed in res.diagnostics
                 ]
+
+    question = question or bp.get("research_prompt") or ""
+    question_kind = reconcile_question_kind(question, question_kind or "MIXED")
+    pack = classify_evidence_provenance(question, pack, question_kind=question_kind)
+    evidence = pack["evidence"]
+    if reconcile_boundary_obligations(question, evidence.get("obligations", [])):
+        q_mode = evidence["quantifier_mode"] = "BOUNDARY"
 
     # Normalize obligations via front end (surfaces rich ExprDiagnostics on failure)
     for ob_idx, ob in enumerate(evidence.get("obligations") or []):
@@ -1763,6 +1757,25 @@ def compile_and_preflight_blueprint(
             assumptions_ledger=assumptions_ledger,
         )
     domain = pack["domain"]
+    evidence = pack["evidence"]
+
+    if evidence.get("quantifier_mode") in {"EXISTS", "BOUNDARY"} and any(
+        ob.get("obligation_class") == "HYPOTHESIS_TARGET" for ob in evidence.get("obligations", ())
+    ):
+        equation_outputs = set(equations) | {eq.get("state_symbol") for eq in equations.values()}
+        free_sweeps = set(evidence.get("mechanism_parameters", ())) - equation_outputs - set(constants)
+        promoted = set()
+        for slot in evidence["slots"]:
+            name = slot["symbol"]
+            bounds = domain.get(name)
+            if (name in free_sweeps and bounds is not None and bounds[0] < bounds[1]
+                    and slot["role"] == "DYNAMIC_STATE" and not slot.get("semantic_tag")
+                    and not slot.get("stochastic_role") and name not in slot_fixed_values):
+                slot["role"] = "CONTROL_PARAM"
+                promoted.add(name)
+        for slot in bp.get("typed_slots") or ():
+            if slot["symbol"] in promoted:
+                slot["role"] = "CONTROL_PARAM"
 
     for sym in sorted(references):
         if sym in domain:
@@ -1814,10 +1827,17 @@ def compile_and_preflight_blueprint(
                 if not math.isfinite(enclosure.lo) or not math.isfinite(enclosure.hi):
                     raise ValueError("unbounded interval")
                 lo_d, hi_d = float(enclosure.lo), float(enclosure.hi)
-                scale = max(1e-30, abs(lo_d), abs(hi_d))
+                scale = max(abs(lo_d), abs(hi_d))
+                if scale == 0.0:
+                    scale = 1e-30
                 if hi_d - lo_d <= 1e-6 * scale:
                     pad = 1e-4 * scale
-                    lo_d, hi_d = lo_d - pad, hi_d + pad
+                    lo_d_new, hi_d_new = lo_d - pad, hi_d + pad
+                    if lo_d > 0.0 and lo_d_new <= 0.0:
+                        lo_d_new = lo_d * (1.0 - 1e-4)
+                    if hi_d < 0.0 and hi_d_new >= 0.0:
+                        hi_d_new = hi_d * (1.0 - 1e-4)
+                    lo_d, hi_d = lo_d_new, hi_d_new
                 domain[name] = [lo_d, hi_d]
                 pending.pop(name)
                 resolved.add(name)
@@ -1855,25 +1875,55 @@ def compile_and_preflight_blueprint(
     sealed_ledger = [e for e in assumptions_ledger if e.get("kind") != "NOTE"]
     if sealed_ledger:
         pack["evidence"]["assumptions_ledger"] = sealed_ledger
-    pack = _anchor_evidence(question or bp.get("research_prompt") or "", pack)
 
     # 7. Compile candidate IhcgGraph (strict structural validation without prose blocking).
     compile_kwargs = {k: v for k, v in pack.items() if k not in {"extensions", "execution", "notes"}}
     # 7. Compile and validate IHCG structure.
     # ARCH-002 (BUG-026): Pin user-fixed prompt literals (e.g. T_hot=600 K, gamma=0.1/day)
     # to exact point domains so the LLM can never silently widen them.
-    from .claim_ledger import extract_claim_ledger, pin_user_literals_in_domain
+    from .claim_ledger import extract_claim_ledger, user_locked_constants
 
     prompt_for_ledger = question or bp.get("research_prompt") or ""
     if prompt_for_ledger and isinstance(compile_kwargs.get("domain"), dict):
-        ledger = extract_claim_ledger(prompt_for_ledger)
-        if ledger.pinned_literals:
-            # Never clobber an explicit non-degenerate sweep/boundary domain when quantifier_mode == 'BOUNDARY'
-            # or when the symbol is a swept mechanism parameter.
-            if str(evidence.get("quantifier_mode") or "").upper() != "BOUNDARY":
-                pinned_dom = pin_user_literals_in_domain(ledger, compile_kwargs["domain"])
-                compile_kwargs["domain"] = pinned_dom
-                pack["domain"] = pinned_dom
+        locked = user_locked_constants(extract_claim_ledger(prompt_for_ledger), (
+            slot["symbol"] for slot in evidence["slots"] if slot["role"] == "CONTROL_PARAM"
+        ))
+        if locked:
+            domain.update({name: [value, value] for name, value in locked.items()})
+            evidence["control_values"] = {**evidence.get("control_values", {}), **locked}
+            evidence["mechanism_parameters"] = [
+                name for name in evidence.get("mechanism_parameters", ()) if name not in locked
+            ]
+            for contract in bp.get("contracts", []):
+                values = contract.get("initial_state")
+                if isinstance(values, list):
+                    for name, value in locked.items():
+                        if name in variable_map and variable_map[name] < len(values):
+                            values[variable_map[name]] = value
+    control_values = evidence.get("control_values")
+    if isinstance(control_values, dict):
+        for name in evidence.get("mechanism_parameters", ()):
+            bounds = domain.get(name)
+            value = control_values.get(name)
+            if (
+                bounds is not None and bounds[0] < bounds[1]
+                and type(value) in (int, float) and math.isfinite(value)
+                and not bounds[0] <= value <= bounds[1]
+                and name not in slot_fixed_values
+            ):
+                del control_values[name]
+                midpoint = bounds[0] / 2 + bounds[1] / 2
+                for contract in bp.get("contracts", ()):
+                    values = contract.get("initial_state")
+                    index = variable_map.get(name)
+                    if isinstance(values, list) and index is not None and index < len(values):
+                        if not bounds[0] <= values[index] <= bounds[1]:
+                            values[index] = midpoint
+                    named = contract.get("initial_values")
+                    if isinstance(named, dict) and name in named and not bounds[0] <= named[name] <= bounds[1]:
+                        named[name] = midpoint
+    if evidence.get("claim_bounds") is not None:
+        evidence["claim_bounds"] = {name: bounds for name, bounds in evidence["claim_bounds"].items() if name in references}
 
     try:
         graph = m.IhcgCompiler().compile_from_spec(
@@ -1881,10 +1931,11 @@ def compile_and_preflight_blueprint(
             compile_kwargs["domain"],
             compile_kwargs["archetype"],
             prompt=question or bp.get("research_prompt") or "",
+            question_kind=question_kind or "MIXED",
         )
     except ValueError as exc:
         diagnostics.append(BlueprintDiagnostic(
-            code="IHCG_STRUCTURAL_ERROR",
+            code="CLAIM_TEMPORAL_SCOPE_UNBOUND" if str(exc).startswith("CLAIM_TEMPORAL_SCOPE_UNBOUND:") else "IHCG_STRUCTURAL_ERROR",
             field="ihcg_evidence",
             message=str(exc),
         ))
@@ -1921,7 +1972,7 @@ def compile_and_preflight_blueprint(
     # 9. Fast Z3 non-vacuity / non-tautology sanity check.
     #    IMPORTANT: Genuine INFEASIBLE / INFEASIBLE_UNDER_MODEL claims (e.g. Carnot eta >= 0.65)
     #    MUST be allowed to seal so they route to VERIFIED_FALSIFICATION!
-    if run_z3_preflight and not diagnostics:
+    if run_z3_preflight and not diagnostics and not graph.claimless:
         vacuity = m.classify_contract_vacuity(graph)
         if vacuity.classification in {"VACUOUS", "TAUTOLOGICAL"}:
             taut_tag = "TAUTOLOGICAL_TARGET (TRIVIAL_DEDUCIBLE_WITHOUT_MODEL): " if vacuity.classification == "TAUTOLOGICAL" else ""
@@ -1971,6 +2022,8 @@ def compile_and_preflight_blueprint(
     bp["variable_map"] = variable_map
     bp["assumptions_ledger"] = assumptions_ledger
     bp["ihcg_evidence"] = pack
+    if graph.claimless:
+        bp["falsifiable_hypothesis"] = question
 
     return BlueprintPreflightResult(
         ok=not diagnostics,

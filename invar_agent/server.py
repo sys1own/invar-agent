@@ -13,7 +13,7 @@ import threading
 import time
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -307,7 +307,8 @@ class ServerState:
                 self.research_manager = ResearchRunManager(
                     self.workspace_root, self.research_broadcaster,
                     llm_planner=_reasoning_planner, llm_fast=_fast_planner,
-                    search_client=search_client)
+                    search_client=search_client,
+                    nl_caller=_nl_llm_callable(self))
             return self.research_manager
 
     def _new_copilot(self, root: Path) -> CopilotAgent:
@@ -540,8 +541,8 @@ def _staged_llm_callable(state: ServerState):
 
     async def _call(messages: List[Dict[str, str]], max_tokens: int, tier: str) -> str:
         use_tier = Tier.FAST
-        phase = "sciir_pass1" if tier == "fast" and max_tokens > 512 else (
-            "sciir_pass3_micro_repair" if max_tokens <= 512 else "sciir_pass2"
+        phase = "sciir_pass1" if tier == "fast" and max_tokens > 1024 else (
+            "sciir_pass3_micro_repair" if tier == "fast" else "sciir_pass2"
         )
         if tier == "reasoning":
             pass2_calls["n"] += 1
@@ -577,6 +578,39 @@ def _staged_llm_callable(state: ServerState):
                 temperature=0.1,
             )
             return resp.content if resp else ""
+
+    return _call
+
+
+def _nl_llm_callable(state: ServerState):
+    """Structured multi-tier LLM callable for `invar_agent/nl/` (`INVAR_NL_ENGINE=v2|shadow`).
+
+    Returns `None` when no API key is configured for a cloud provider so offline
+    LaTeX/Markdown ingestion and offline tests never attempt network calls.
+    """
+    _local_providers = {"ollama", "vllm", "lmstudio", "local", "openai_compat"}
+    if not (state.api_key or "").strip() and (state.provider or "").strip().lower() not in _local_providers:
+        return None
+
+    from invar_agent.config import load_nl_routing_overrides, load_provider_capabilities_overrides
+    from invar_agent.llm.structured import call_structured_llm
+    from invar_agent.nl import sap_recover_for_structured
+
+    async def _call(stage: str, messages: List[Dict[str, str]], schema: Optional[Dict[str, Any]]):
+        schema_name = "invar_patch_v1" if "repair" in stage else "invar_intent_v1"
+        return await asyncio.to_thread(
+            call_structured_llm,
+            stage=stage,
+            messages=messages,
+            schema=schema,
+            schema_name=schema_name,
+            provider=state.provider,
+            api_key=state.api_key or "",
+            tier_overrides=state.effective_tier_overrides(),
+            capability_overrides=load_provider_capabilities_overrides(),
+            routing_overrides=load_nl_routing_overrides(),
+            recover_json_fn=sap_recover_for_structured,
+        )
 
     return _call
 
@@ -629,9 +663,15 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
 
     @app.on_event("shutdown")
     async def _close_terminal_sessions() -> None:  # pragma: no cover - server stop
-        terminal_manager.close_all()
-        if builder_service is not None:
-            builder_service.close()
+        from invar_agent.runtime.isolation import shutdown_z3_executor
+
+        try:
+            terminal_manager.close_all()
+            if builder_service is not None:
+                builder_service.close()
+        finally:
+            if not await asyncio.to_thread(shutdown_z3_executor):
+                logger.warning("Z3 executor did not stop within the shutdown deadline")
 
     async def _terminal_pump(websocket: WebSocket, session: TerminalSession) -> None:
         """Forward PTY output to the client as UTF-8 text frames (xterm-safe)."""
@@ -681,8 +721,13 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
             pass
         finally:
             reader_task.cancel()
-            session.close()
-            terminal_manager.release(session)
+            try:
+                await asyncio.gather(reader_task, return_exceptions=True)
+            finally:
+                try:
+                    session.close()
+                finally:
+                    terminal_manager.release(session)
 
     @app.get("/")
     def index() -> FileResponse:
@@ -923,7 +968,7 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                 if entry.is_dir():
                     node["children"].append(build(entry, depth + 1))
                 elif entry.is_file():
-                    if name in file_skip_names or name.startswith("kernel_") \
+                    if name in file_skip_names or (name.startswith("kernel_") and name != "kernel_py.py") \
                             or name.endswith(file_skip_suffixes):
                         continue
                     node["children"].append({"name": name, "type": "file", "size": entry.stat().st_size})
@@ -1395,6 +1440,7 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
         *,
         detail: Optional[dict[str, Any]] = None,
         feasibility: Any = None,
+        reason: str | None = None,
     ) -> None:
         """UPG-010: Persist planning-stage terminal outcomes (clarification/refusal/no-blueprint) with telemetry."""
         from invar_agent.llm.telemetry import get_llm_telemetry_summary
@@ -1404,7 +1450,8 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
         diag = dict(detail or {})
         if feasibility is not None:
             diag["feasibility"] = feasibility.model_dump() if hasattr(feasibility, "model_dump") else feasibility
-        certificate = incomplete_certificate(run_uid, question, outcome_status, diagnostics=diag)
+        failure_reason = reason or outcome_status
+        certificate = incomplete_certificate(run_uid, question, failure_reason, diagnostics=diag)
         vault_dir = ResearchVaultManager(state.workspace_root).run_dir(run_uid)
         vault_dir.mkdir(parents=True, exist_ok=True)
         (vault_dir / "meaningfulness_certificate.json").write_text(
@@ -1422,9 +1469,10 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
         meta = {
             "run_id": run_uid,
             "kind": "planning",
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "status": outcome_status,
             "epistemic_verdict": outcome_status,
-            "failure_reason": outcome_status,
+            "failure_reason": failure_reason,
             "diagnostics": diag,
             "llm_telemetry": get_llm_telemetry_summary(),
         }
@@ -1482,6 +1530,9 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                     llm_complete=(
                         (lambda q: _plan_llm_callable(state, q)) if has_llm else None),
                     staged_llm_call=(_staged_llm_callable(state) if has_llm else None),
+                    nl_caller=(_nl_llm_callable(state) if has_llm else None),
+                    shadow_workspace=state.workspace_root,
+                    shadow_run_uid=diag_run_uid,
                     fallback=not has_llm,
                     literature=lit_items,
                     literature_digest=lit_digest,
@@ -1546,9 +1597,17 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                     "diagnostics": detail,
                 }
             except Exception as exc:  # noqa: BLE001
+                from invar_agent.ir.total_fsm import TotalBoundaryAdapter
+                from invar_agent.llm.errors import redact_secrets
+                safe_error = redact_secrets(str(exc), api_key=state.api_key or None)
+                lifted = TotalBoundaryAdapter.lift_sync_error(exc, diagnostic_message=safe_error)
+                persist_planning_terminal(
+                    diag_run_uid, req.question, "INCONCLUSIVE_UNVERIFIED",
+                    reason=lifted["reason_code"], detail={"receipt": lifted},
+                )
                 raise HTTPException(
                     status_code=502,
-                    detail=f"research plan synthesis failed: {str(exc)}")
+                    detail=f"research plan synthesis failed: {safe_error}")
             finally:
                 _FORMALIZATION_ATTEMPT_SINK.reset(sink_token)
                 if attempt_sink and diag_dir is None:
@@ -1709,6 +1768,9 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                         llm_complete=(
                             (lambda q: _plan_llm_callable(state, q)) if has_llm else None),
                         staged_llm_call=(_staged_llm_callable(state) if has_llm else None),
+                        nl_caller=(_nl_llm_callable(state) if has_llm else None),
+                        shadow_workspace=state.workspace_root,
+                        shadow_run_uid=diag_run_uid,
                         fallback=not has_llm,
                         literature=lit_items,
                         literature_digest=lit_digest,
@@ -1764,6 +1826,7 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                     (vault_dir / "metadata.json").write_text(
                         json.dumps(dict(
                             run_id=diag_run_uid,
+                            created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                             status="INCONCLUSIVE_UNVERIFIED",
                             epistemic_verdict="INCONCLUSIVE_UNVERIFIED",
                             failure_reason="PLANNING_VALIDATION_FAILED",
@@ -1800,13 +1863,19 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                     }
                 except Exception as exc:  # noqa: BLE001
                     from invar_agent.ir.total_fsm import TotalBoundaryAdapter
-                    lifted = TotalBoundaryAdapter.lift_sync_error(exc)
+                    from invar_agent.llm.errors import redact_secrets
+                    safe_error = redact_secrets(str(exc), api_key=state.api_key or None)
+                    lifted = TotalBoundaryAdapter.lift_sync_error(exc, diagnostic_message=safe_error)
+                    persist_planning_terminal(
+                        diag_run_uid, req.question, "INCONCLUSIVE_UNVERIFIED",
+                        reason=lifted["reason_code"], detail={"receipt": lifted},
+                    )
                     state.research_broadcaster.publish_terminal(
                         diag_run_uid,
                         status="FAILED",
-                        epistemic_verdict=lifted.get("terminal_state", "INCONCLUSIVE_UNVERIFIED"),
+                        epistemic_verdict="INCONCLUSIVE_UNVERIFIED",
                         stage="Planning",
-                        error=str(exc),
+                        error=safe_error,
                         receipt=lifted,
                     )
                     if background:
@@ -1815,11 +1884,12 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                             "status": "inconclusive",
                             "started": False,
                             "run_uid": diag_run_uid,
-                            "diagnostics_summary": str(exc),
+                            "code": lifted["reason_code"],
+                            "diagnostics_summary": safe_error,
                         }
                     raise HTTPException(
                         status_code=502,
-                        detail=f"research plan synthesis failed: {str(exc)}")
+                        detail=f"research plan synthesis failed: {safe_error}")
                 finally:
                     _FORMALIZATION_ATTEMPT_SINK.reset(sink_token)
                     if attempt_sink and diag_dir is None:

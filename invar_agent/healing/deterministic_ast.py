@@ -328,10 +328,10 @@ def _defined_names(tree: ast.Module) -> set[str]:
 def sanitize_builder_module(code: str) -> SanitizerResult:
     """Totalize scalar arithmetic without applying research kernel shape pruning."""
     helpers = {
-        "_invar_sdiv": "def _invar_sdiv(a, b):\n    if not isinstance(a, (int, float)) or not isinstance(b, (int, float)):\n        return a / b\n    if not math.isfinite(a) or not math.isfinite(b) or b == 0:\n        return 0.0\n    value = a / b\n    return value if math.isfinite(value) else 0.0\n",
-        "safe_sqrt": "def safe_sqrt(x):\n    return math.sqrt(max(0.0, x))\n",
-        "safe_log": "def safe_log(x):\n    return math.log(max(1e-300, x))\n",
-        "safe_exp": "def safe_exp(x):\n    return math.exp(max(-700.0, min(700.0, x)))\n",
+        "_invar_sdiv": "def _invar_sdiv(a, b):\n    if not isinstance(a, (int, float)) or not isinstance(b, (int, float)):\n        return a / b\n    if not math.isfinite(a) or not math.isfinite(b) or b == 0:\n        raise ValueError(f'DOMAIN_ERROR: division by zero or non-finite operand ({a}, {b})')\n    value = a / b\n    if not math.isfinite(value):\n        raise ValueError(f'DOMAIN_ERROR: non-finite division result ({a}, {b})')\n    return value\n",
+        "safe_sqrt": "def safe_sqrt(x):\n    if not math.isfinite(x) or x < 0.0:\n        raise ValueError(f'DOMAIN_ERROR: sqrt of negative or non-finite value ({x})')\n    return math.sqrt(x)\n",
+        "safe_log": "def safe_log(x):\n    if not math.isfinite(x) or x <= 0.0:\n        raise ValueError(f'DOMAIN_ERROR: log of non-positive or non-finite value ({x})')\n    return math.log(x)\n",
+        "safe_exp": "def safe_exp(x):\n    if not math.isfinite(x) or x > 700.0 or x < -700.0:\n        raise ValueError(f'DOMAIN_ERROR: exp overflow or non-finite value ({x})')\n    return math.exp(x)\n",
         "smooth_clamp": "def smooth_clamp(x, lo, hi):\n    return min(hi, max(lo, x))\n",
     }
     needed = set()

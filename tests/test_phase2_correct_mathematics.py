@@ -264,7 +264,7 @@ def test_prompt_vocabulary_equals_gate_vocabulary():
     """Test 11: Prompt advertised function vocabulary equals the formal gate allow-list."""
     prompt_vocab = set(prompt_function_vocabulary())
     gate_vocab = set(formal_gate_vocabulary())
-    assert prompt_vocab == gate_vocab
+    assert prompt_vocab == gate_vocab - {"implies"}
     for fn in prompt_vocab:
         assert f"`{fn}`" in PASS2_SYSTEM_BLOCK_A
         assert fn in formal_gate_arities()

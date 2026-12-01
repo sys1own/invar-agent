@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
 from .patch import unified_diff
@@ -149,6 +150,7 @@ class ThreeWayASTMerger:
         return MergeResult(merged_source=merged, conflicts=conflicts, merged_symbols=merged_symbols)
 
     def merge_file_triple(self, base_path: str, ours: str, theirs: str) -> MergeResult:
+        base = Path(base_path).read_text(encoding="utf-8")
         return self.merge_ast_branches(base, ours, theirs, file_path=base_path)
 
     def diff_summary(self, before: str, after: str, path: str) -> str:

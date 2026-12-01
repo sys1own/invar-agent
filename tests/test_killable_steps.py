@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pickle
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -16,6 +17,20 @@ def test_default_emitters_is_picklable_and_has_factory():
     blob = pickle.dumps(reg)
     unpickled = pickle.loads(blob)
     assert set(unpickled.emitters.keys()) == set(reg.emitters.keys())
+
+
+def test_step_worker_returns_each_concurrent_call_its_own_response():
+    worker = StepWorker("tests._slow_emitters:EchoWorker")
+    try:
+        worker.warm()
+        with ThreadPoolExecutor(max_workers=8) as callers:
+            futures = [
+                callers.submit(worker.run, "echo", pickle.dumps(((i, 0.01), {})), 10.0)
+                for i in range(32)
+            ]
+            assert [pickle.loads(future.result()) for future in futures] == list(range(32))
+    finally:
+        worker.close()
 
 
 @pytest.mark.serial

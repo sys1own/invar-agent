@@ -7,7 +7,7 @@ from .error_taxonomy import BuildFault
 
 
 FORBIDDEN_IMPORTS = frozenset({"os", "sys", "ctypes", "subprocess", "socket", "importlib", "inspect", "builtins"})
-LEAF_SYSTEM_PROMPT = (
+_DEFAULT_LEAF_SYSTEM_PROMPT = (
     "Return only a complete, compact Python leaf module, without Markdown fences or prose. "
     "Preserve the exact frozen function name, ordered parameters, and output dict keys/types. "
     "Do not modify scientific kernels or other modules. Keep the extension self-contained. "
@@ -21,6 +21,22 @@ LEAF_SYSTEM_PROMPT = (
     "For in-memory CSV/JSON adapters use io.StringIO, csv and json, not files. "
     "Return visualization markup as a string from an auxiliary pure function; never launch a server/browser."
 )
+
+
+def get_leaf_system_prompt() -> str:
+    """Load the immutable Block A `builder_leaf.txt` prompt (Section 6.6)."""
+    try:
+        from invar_agent.nl.frontend import load_prompt_text
+
+        txt = load_prompt_text("builder_leaf").strip()
+        if txt:
+            return txt
+    except Exception:
+        pass
+    return _DEFAULT_LEAF_SYSTEM_PROMPT
+
+
+LEAF_SYSTEM_PROMPT = get_leaf_system_prompt()
 
 
 def validate_source_capabilities(tree, *, leaf: bool, relpath: str):

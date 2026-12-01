@@ -49,7 +49,7 @@ def disambiguate_ir(ir: CanonicalResearchIR, llm_client, *, failure_capture_dir:
             json.dump(payload,stream,ensure_ascii=True,indent=2)
         for flag in result.disambiguation_flags:
             if not flag.resolved:
-                flag.resolution_note = (flag.resolution_note or 'DISAMBIGUATION_UNRESOLVED')+f'; response_capture={path}'
+                flag.resolution_note = (flag.resolution_note or 'DISAMBIGUATION_UNRESOLVED')+f'; response_capture={path.name}'
     try:
         content = response.content.strip()
         fenced = re.fullmatch(r'```(?:json)?\s*\n(.*?)\n```', content, re.DOTALL)
@@ -129,6 +129,23 @@ def disambiguate_ir(ir: CanonicalResearchIR, llm_client, *, failure_capture_dir:
                 elif not proposal.latex_expression:
                     raise FormalGateError("DISAMBIGUATION_SCHEMA_REJECTED", "Missing equation")
                 if proposal.latex_expression:
+                    from ..solvers_ext import validate_equation_proposal
+                    from .schemas import EquationProposal
+
+                    decl_syms = {
+                        **{s.symbol: s.dimension.canonical_unit for s in candidate.state_variables},
+                        **{c.symbol: c.dimension.canonical_unit for c in candidate.constants},
+                    }
+                    ok_prop, err_prop = validate_equation_proposal(
+                        EquationProposal(latex=proposal.latex_expression, quote_span=span.quote),
+                        [flag.context_excerpt[:1500]],
+                        declared_symbols=decl_syms,
+                    )
+                    if not ok_prop:
+                        raise FormalGateError(
+                            "DISAMBIGUATION_PROVENANCE_REJECTED",
+                            f"Equation patch failed validation: {err_prop or 'invalid'}",
+                        )
                     target.canonical_latex = proposal.latex_expression
                 target.disambiguated_by_llm = True
             else:

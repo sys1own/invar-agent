@@ -9,7 +9,7 @@ import pytest
 from invar_agent import _native
 from invar_agent.research import meaningfulness as m
 from invar_agent.research.epistemic import compile_blueprint_ihcg, formal_contracts, incomplete_certificate, parse_run_certificate
-from invar_agent.research.formal_evidence import _anchor_evidence
+from invar_agent.research.formal_evidence import bind_obligation_provenance, classify_evidence_provenance
 from invar_agent.research.formalization import evidence_json_schema, formalize_blueprint
 from invar_agent.research.ihcg_normalization import normalize_ihcg_evidence
 from invar_agent.research.planner import _FORMAL_EXAMPLE_PACK, _FORMAL_EXAMPLE_PROMPT, _extract_json, _parse_planned_blueprint, generate_plan_with_feasibility
@@ -113,7 +113,9 @@ def test_schema_tracks_actual_models_and_rejects_unlisted_roles():
     schema = evidence_json_schema()
     assert schema['$defs']['SlotSpec'] == m.SlotSpec.model_json_schema()
     assert schema['$defs']['EquationSpec'] == m.EquationSpec.model_json_schema()
-    assert schema['$defs']['Obligation'] == m.Obligation.model_json_schema()
+    obligation_schema = m.Obligation.model_json_schema()
+    assert schema['$defs']['ObligationProvenance'] == obligation_schema.pop('$defs')['ObligationProvenance']
+    assert schema['$defs']['Obligation'] == obligation_schema
     assert schema['additionalProperties'] is False
 
 
@@ -194,10 +196,12 @@ def replay_cases():
 def test_all_saved_raw_replies_normalize_or_fail_precisely(run,name,index,prompt,response):
     raw = _extract_json(response)['blueprint']; before = copy.deepcopy(raw)
     expected = {(2,'seir'):r'ihcg_evidence.evidence.', (2,'carnot'):'missing typed slots',
-        (2,'shbt'):'missing si_dim' if index == 0 else 'mechanism_parameters',
-        (3,'seir'):'sealed symbolic binding' if index == 0 else "redundant_conjuncts=\\('4', '5'\\)",
-        (3,'carnot'):'sealed symbolic binding', (3,'shbt'):'redundant_conjuncts='}
-    with pytest.raises(ValueError,match=expected[run,name]): _parse_planned_blueprint(raw,prompt,require_evidence=True)
+        (2,'shbt'):'missing si_dim' if index == 0 else 'mechanism_parameters'}
+    if run == 3:
+        blueprint = _parse_planned_blueprint(raw,prompt,require_evidence=True)
+        assert compile_blueprint_ihcg(blueprint).claimless
+    else:
+        with pytest.raises(ValueError,match=expected[run,name]): _parse_planned_blueprint(raw,prompt,require_evidence=True)
     assert raw == before
 
 
@@ -267,6 +271,14 @@ async def test_run4_replay_persists_each_exact_error_and_all_encoding_feedback(n
         # Without brittle prose-unit rejection, run4 carnot seals cleanly and runs downstream!
         assert len(prompts) >= 2
         return
+    if name == 'seir' and state.blueprint is not None:
+        assert state.ihcg.claimless
+        assert state.epistemic_verdict == 'INCONCLUSIVE_UNVERIFIED'
+        classified = classify_evidence_provenance(case['prompt'], _extract_json(case['responses'][1]), question_kind="MIXED")
+        obligation = classified['evidence']['obligations'][9]
+        assert obligation['obligation_class'] == 'AUXILIARY' and obligation['prompt_span'] is None
+        assert any('MISSING_DOMAIN' in prompt for prompt in prompts[2:])
+        return
     # BUG-030: identical-fingerprint breaker stops on attempt 2 (3 prompts total); distinct errors run all 3 attempts (4 prompts).
     assert len(prompts) in (3, 4)
     assert state.epistemic_verdict == 'INCONCLUSIVE_UNVERIFIED'
@@ -280,10 +292,9 @@ async def test_run4_replay_persists_each_exact_error_and_all_encoding_feedback(n
         if name == 'seir' and index in (0, 1):
             assert 'MISSING_DOMAIN' in record['error'] or record['error'].startswith('missing finite domains for free symbols:')
             if index == 0:
-                anchored = _anchor_evidence(case['prompt'],_extract_json(case['responses'][1]))
-                obligation = anchored['evidence']['obligations'][9]
-                start, end = obligation['prompt_span']
-                assert case['prompt'][start:end] == obligation['prompt_quote'] == 'vaccination coverage pv between 0 and 1'
+                classified = classify_evidence_provenance(case['prompt'], _extract_json(case['responses'][1]), question_kind="MIXED")
+                obligation = classified['evidence']['obligations'][9]
+                assert obligation['obligation_class'] == 'AUXILIARY' and obligation['prompt_span'] is None
         elif name == 'shbt' and index > 0: assert 'DEGENERATE_MECHANISM_DOMAIN' in record['error'] or record['error'].startswith('compiled contract has no sealed symbolic binding:')
         else: assert any(tok in record['error'] for tok in ('DEGENERATE_MECHANISM_DOMAIN', 'PREFLIGHT_REDUNDANT_CONJUNCTS', 'IHCG_INGEST_REJECTED:'))
         assert record['error_type'] == 'ValueError'
@@ -297,15 +308,16 @@ async def test_run4_replay_persists_each_exact_error_and_all_encoding_feedback(n
 
 
 @pytest.mark.parametrize('suffix',['. Next sentence.','? Next sentence.','! Next sentence.'])
-def test_exact_quote_reanchoring_preserves_integer_and_sentence_boundaries(suffix):
+def test_exact_quote_binding_preserves_integer_and_sentence_boundaries(suffix):
     quote = 'x between 0 and 1'
     prompt = 'Use '+quote+suffix
-    pack = copy.deepcopy(_FORMAL_EXAMPLE_PACK)
-    pack['evidence']['obligations'][0].update(prompt_quote=quote,prompt_span=[0,1])
-    anchored = _anchor_evidence(prompt,pack)['evidence']['obligations'][0]
+    obligation = {"expression": "x >= 0 and x <= 1", "provenance": {
+        "origin": "USER_PROMPT", "quote": quote, "span": [4, 4 + len(quote)], "thresholds": ["0", "1"],
+    }}
+    anchored = bind_obligation_provenance(prompt, obligation, question_kind="MIXED")
     assert anchored['prompt_quote'] == quote
     assert prompt[slice(*anchored['prompt_span'])] == quote
     # Non-blocking provenance: changed numbers drop prompt_span cleanly without raising.
     for changed in ['x between 0 and 10','x between 0 and 1.0','x between 0 and 1e0']:
-        unanchored = _anchor_evidence('Use '+changed+suffix, pack)['evidence']['obligations'][0]
+        unanchored = bind_obligation_provenance('Use '+changed+suffix, obligation, question_kind="MIXED")
         assert unanchored.get('prompt_span') is None

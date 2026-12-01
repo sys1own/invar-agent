@@ -22,6 +22,7 @@ import z3
 from invar_agent import _native
 from . import meaningfulness as m
 from .accretion import code_hash
+from .forcing import apply_forcing, forcing_grid, merge_segment_result
 from .epistemic import ExecutionEvidence
 from .evolution import _SymbolicKernel
 from .falsification import MarginSpec, WitnessEvaluation, _claim_margin, _model_constraints, _is_formula, _ExactTranslator
@@ -733,32 +734,15 @@ class _Kernel:
             initial.append(0.0)
         self._compile(code,already_instrumented=True)
         cpp = self.compiled[code]
-        if self.graph.forcing_schedule is not None and self.graph.forcing_schedule.segments:
-            from fractions import Fraction
-            sched = self.graph.forcing_schedule
-            dt_frac = Fraction(str(dt))
-            seg_steps_list: list[tuple[int, dict[str, float]]] = []
-            total_seg_steps = 0
-            for seg in sched.segments:
-                dur = Fraction(seg.t_end) - Fraction(seg.t_start)
-                ratio = dur / dt_frac
-                if ratio.denominator != 1 or ratio.numerator <= 0 or (ratio.numerator % 2 != 0):
-                    raise UnsupportedVerification(
-                        f"SEGMENT_GRID_UNALIGNED: segment [{seg.t_start}, {seg.t_end}] has {ratio} steps at dt={dt}"
-                    )
-                n_seg = int(ratio.numerator)
-                total_seg_steps += n_seg
-                seg_vals = {sym: float(Fraction(val_s)) for sym, val_s in seg.values.items()}
-                seg_steps_list.append((n_seg, seg_vals))
-            if total_seg_steps > 65536:
-                raise UnsupportedVerification("VERIFICATION_GRID_BUDGET_EXCEEDED")
+        if self.graph.forcing_schedule is not None:
+            try:
+                seg_steps_list = list(forcing_grid(self.graph.forcing_schedule, self.slots, dt, steps))
+            except ValueError as error:
+                raise UnsupportedVerification(str(error)) from error
             cur_state = list(initial)
-            all_trace_vals: list[list[float]] = []
-            last_diag = {"projected_steps": 0, "stabilized_steps": 0}
+            result = None
             for n_seg, seg_vals in seg_steps_list:
-                for sym, fv in seg_vals.items():
-                    if sym in self.slots:
-                        cur_state[self.slots[sym]] = fv
+                cur_state = apply_forcing(cur_state, seg_vals)
                 try:
                     seg_res = (
                         self.machine.bridge.run(
@@ -784,13 +768,7 @@ class _Kernel:
                 if not seg_res.get("finite"):
                     raise UnsupportedVerification("NONFINITE_EXECUTABLE_RESULT")
                 cur_state = list(seg_res["state"])
-                if trace and seg_res.get("trace_values"):
-                    all_trace_vals.extend(seg_res["trace_values"])
-                d = seg_res.get("diag") or {}
-                last_diag["projected_steps"] = int(last_diag.get("projected_steps", 0)) + int(d.get("projected_steps", 0))
-                last_diag["stabilized_steps"] = int(last_diag.get("stabilized_steps", 0)) + int(d.get("stabilized_steps", 0))
-            result = {"finite": True, "state": cur_state, "trace_values": all_trace_vals, "diag": last_diag}
-            steps = total_seg_steps
+                result = merge_segment_result(result, seg_res)
         else:
             try:
                 result = self.machine.bridge.run(cpp, initial, dt, steps, timeout_seconds=min(2.0,self.contract.timeout_seconds),trace_slots=(index,*[self.slots[e.state_symbol] for e in self.temporal.values()]) if trace else ()) if cpp else self.machine.bridge.run_python(code, initial, dt, steps, timeout_seconds=2.0,trace_slots=(index,*[self.slots[e.state_symbol] for e in self.temporal.values()]) if trace else ())
@@ -1011,26 +989,40 @@ class DefaultVerificationRunner:
             for node in conjuncts(m._parse(obligation.expression)):
                 local = graph.model_copy(update={"obligations":(obligation.model_copy(update={"expression":ast.unparse(node)}),)})
                 functionals.append(ast.unparse(_claim_margin(local,substitute_model=False)))
-        rows = []
-        for fraction in (0.25,0.5,0.75):
-            anchor = {p:graph.omega[p][0]+fraction*(graph.omega[p][1]-graph.omega[p][0]) for p in parameters}
-            columns = []
-            for parameter in parameters:
-                lo,hi = graph.omega[parameter]
-                step = min(sys.float_info.epsilon**(1/3)*max(1,abs(anchor[parameter])),(hi-lo)/8)
-                if step <= 0: raise UnsupportedVerification("DEGENERATE_MECHANISM_DOMAIN")
-                plus,_ = kernel.run({**anchor,parameter:anchor[parameter]+step})
-                minus,_ = kernel.run({**anchor,parameter:anchor[parameter]-step})
-                columns.append([(_point_value(f,{**plus,**kernel.formal["functional_controls"]})-
-                    _point_value(f,{**minus,**kernel.formal["functional_controls"]}))/(2*step)*
-                    max(1,abs(anchor[parameter]))/max(1,abs(_point_value(f,point))) for f in functionals])
-            rows.extend([list(row) for row in zip(*columns)])
-        if not rows: raise UnsupportedVerification("MECHANISM_NOT_DECLARED")
-        svd = json.loads(_native.py_compute_sensitivity_svd(rows))
-        dead = tuple(parameters[i] for i in svd["dead_parameters"])
-        active = m.IdentifiabilityAudit(coupling_passed=not dead and svd["rank"] == len(parameters), dead_parameters=dead,
-            column_norms=dict(zip(parameters,svd["column_norms"])), singular_values=tuple(svd["singular_values"]),
-            brun_collinearity_gamma_k=svd["brun_gamma_k"],fim_condition_number=svd["fim_condition_number"],excluded_certified_invariants=kernel.invariants)
+        if not parameters:
+            has_dynamics = any(eq.kind == "ODE_RHS" for eq in graph.equations.values()) or bool(graph.control_values)
+            if not has_dynamics:
+                raise UnsupportedVerification("MECHANISM_NOT_DECLARED")
+            active = m.IdentifiabilityAudit(
+                coupling_passed=True,
+                dead_parameters=(),
+                column_norms={},
+                singular_values=(),
+                brun_collinearity_gamma_k=1.0,
+                fim_condition_number=1.0,
+                excluded_certified_invariants=kernel.invariants,
+            )
+        else:
+            rows = []
+            for fraction in (0.25,0.5,0.75):
+                anchor = {p:graph.omega[p][0]+fraction*(graph.omega[p][1]-graph.omega[p][0]) for p in parameters}
+                columns = []
+                for parameter in parameters:
+                    lo,hi = graph.omega[parameter]
+                    step = min(sys.float_info.epsilon**(1/3)*max(1,abs(anchor[parameter])),(hi-lo)/8)
+                    if step <= 0: raise UnsupportedVerification("DEGENERATE_MECHANISM_DOMAIN")
+                    plus,_ = kernel.run({**anchor,parameter:anchor[parameter]+step})
+                    minus,_ = kernel.run({**anchor,parameter:anchor[parameter]-step})
+                    columns.append([(_point_value(f,{**plus,**kernel.formal["functional_controls"]})-
+                        _point_value(f,{**minus,**kernel.formal["functional_controls"]}))/(2*step)*
+                        max(1,abs(anchor[parameter]))/max(1,abs(_point_value(f,point))) for f in functionals])
+                rows.extend([list(row) for row in zip(*columns)])
+            if not rows: raise UnsupportedVerification("MECHANISM_NOT_DECLARED")
+            svd = json.loads(_native.py_compute_sensitivity_svd(rows))
+            dead = tuple(parameters[i] for i in svd["dead_parameters"])
+            active = m.IdentifiabilityAudit(coupling_passed=not dead and svd["rank"] == len(parameters), dead_parameters=dead,
+                column_norms=dict(zip(parameters,svd["column_norms"])), singular_values=tuple(svd["singular_values"]),
+                brun_collinearity_gamma_k=svd["brun_gamma_k"],fim_condition_number=svd["fim_condition_number"],excluded_certified_invariants=kernel.invariants)
         if not active.coupling_passed:
             return ExecutionEvidence(executable_digest=code_hash(code),formal_uast=kernel.formal,purity=purity,
                 identifiability=active,evaluation=evaluation,fidelity=fidelity)
@@ -1149,8 +1141,10 @@ class DefaultVerificationRunner:
                 if m.solve_query(query,graph.omega).status != "UNSAT":
                     raise UnsupportedVerification("UNIVERSAL_DOMAIN_UNVERIFIED")
         def boundary_runner(theta):
-            executed,_ = kernel.run({p:theta[p] for p in kernel.controls})
-            return WitnessEvaluation(signed_margin=_point_value(ast.unparse(kernel.raw_margin),executed),epsilon_total=fidelity.epsilon_total)
+            forcing = set(graph.forcing_schedule.symbols) if graph.forcing_schedule is not None else set()
+            executed,_ = kernel.run({p:theta[p] for p in kernel.controls if p not in forcing})
+            return WitnessEvaluation(signed_margin=_point_value(ast.unparse(kernel.raw_margin),executed),
+                epsilon_total=fidelity.epsilon_total, executed_point=executed)
         varying = [p for p in graph.mechanism_parameters if graph.omega[p][0] < graph.omega[p][1]]
         return ExecutionEvidence(executable_digest=code_hash(code),formal_uast=kernel.formal,purity=purity,identifiability=active,
             evaluation=evaluation,fidelity=fidelity,comparison=comparison,theta_star=point,

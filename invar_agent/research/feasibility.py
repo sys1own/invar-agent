@@ -346,10 +346,12 @@ def override_refusal_for_computational_benchmark(
     return assessment
 
 
-def compile_ingest_ihcg(prompt, evidence, domain, archetype):
+def compile_ingest_ihcg(prompt, evidence, domain, archetype, *, question_kind="MIXED"):
     from .meaningfulness import IhcgCompiler, classify_contract_vacuity, verify_entailment_lock
-    graph = IhcgCompiler().compile_from_prompt(prompt, evidence, domain, archetype)
-    obligations = [o.expression for o in graph.obligations]
+    graph = IhcgCompiler().compile_from_prompt(prompt, evidence, domain, archetype, question_kind=question_kind)
+    if graph.claimless:
+        return graph
+    obligations = [o.expression for o in graph.obligations if o.obligation_class != "AUXILIARY"]
     lock = verify_entailment_lock(graph, obligations)
     vacuity = classify_contract_vacuity(graph)
     # ARCH-008: Separate claim truth from model admissibility.
@@ -372,8 +374,8 @@ def compile_ingest_ihcg(prompt, evidence, domain, archetype):
                 new_obs.append(o)
         ev_copy = dict(evidence)
         ev_copy["obligations"] = [o.model_dump(mode="json") for o in new_obs]
-        graph = IhcgCompiler().compile_from_prompt(prompt, ev_copy, domain, archetype)
-        obligations = [o.expression for o in graph.obligations]
+        graph = IhcgCompiler().compile_from_prompt(prompt, ev_copy, domain, archetype, question_kind=question_kind)
+        obligations = [o.expression for o in graph.obligations if o.obligation_class != "AUXILIARY"]
         lock = verify_entailment_lock(graph, obligations)
         vacuity = classify_contract_vacuity(graph)
 

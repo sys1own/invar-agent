@@ -1,6 +1,7 @@
 """Deterministic PyO3 bridge to Rust `expr_parser.rs` and `scope_check.rs`."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 from dataclasses import dataclass
@@ -30,10 +31,41 @@ def _get_native():
     return _native
 
 
+def _normalize_conditional(expr: str) -> str:
+    if "else" not in expr:
+        return expr
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return expr
+
+    class Normalize(ast.NodeTransformer):
+        def visit_IfExp(self, node):
+            node = self.generic_visit(node)
+            test = node.test
+            if not isinstance(test, ast.Compare) or not all(
+                isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq)) for op in test.ops
+            ):
+                return node
+            out = node.body
+            lefts = [test.left, *test.comparators[:-1]]
+            for left, op, right in reversed(list(zip(lefts, test.ops, test.comparators))):
+                out = ast.Call(
+                    func=ast.Name(id="if_then_else", ctx=ast.Load()),
+                    args=[ast.Compare(left=left, ops=[op], comparators=[right]), out, node.orelse],
+                    keywords=[],
+                )
+            return out
+
+    if not any(isinstance(node, ast.IfExp) for node in ast.walk(tree)):
+        return expr
+    return ast.unparse(Normalize().visit(tree))
+
+
 def parse_sci_expr(expr: str) -> dict[str, Any]:
     """Parse a mathematical expression string into a canonical AST dict via Rust."""
     native = _get_native()
-    raw = native.py_parse_sci_expr(expr)
+    raw = native.py_parse_sci_expr(_normalize_conditional(expr))
     return json.loads(raw)
 
 
@@ -48,15 +80,22 @@ def scope_check_and_lower(
     alias resolution, `Chk-ODE-RHS`, and bidirectional `Q^7` SI checking,
     returning a lowered `SciIR` when `ok=True`."""
     canonical_table = frozen_table.assign_canonical_slot_indices()
+
+    def expression_payload(item, *fields):
+        data = item.model_dump(mode="json")
+        for field in fields:
+            data[field] = _normalize_conditional(data[field])
+        return data
+
     req_payload = {
         "archetype": canonical_table.archetype.value,
         "symbols": [s.model_dump(mode="json") for s in canonical_table.symbols],
-        "let_bindings": [lb.model_dump(mode="json") for lb in body.let_bindings],
+        "let_bindings": [expression_payload(lb, "expr_text") for lb in body.let_bindings],
         "dynamics_or_residuals": [
-            eq.model_dump(mode="json") for eq in body.dynamics_or_residuals
+            expression_payload(eq, "expr_text") for eq in body.dynamics_or_residuals
         ],
-        "observables": [obs.model_dump(mode="json") for obs in body.observables],
-        "obligations": [ob.model_dump(mode="json") for ob in body.obligations],
+        "observables": [expression_payload(obs, "expr_text") for obs in body.observables],
+        "obligations": [expression_payload(ob, "lhs_text", "rhs_text") for ob in body.obligations],
         "check_dimensions": bool(check_dimensions),
     }
 

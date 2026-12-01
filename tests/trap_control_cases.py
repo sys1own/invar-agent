@@ -18,7 +18,8 @@ def blueprint(identifier, equations, bounds, initial, claims, *, controls=(), me
     for i,claim in enumerate(claims):
         start = prompt.index("Claim: "+claim)+7
         obligations.append(dict(id=f"h{i}",expression=claim,obligation_class="HYPOTHESIS_TARGET",
-            prompt_quote=claim,prompt_span=[start,start+len(claim)]))
+            prompt_quote=claim,prompt_span=[start,start+len(claim)],
+            provenance=dict(origin="USER_PROMPT",span=[start,start+len(claim)],quote=claim)))
     class Bind(ast.NodeTransformer):
         def visit_Name(self,node):
             return ast.parse(f"state[{names.index(node.id)}]",mode="eval").body if node.id in names else node

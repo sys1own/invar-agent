@@ -32,6 +32,7 @@ from scipy.stats import beta
 
 from invar_agent import _native
 from invar_agent.algorithms.prng import invar_rand_u01, invar_splitmix64_stateless
+from invar_agent.ir.schema import ObligationProvenance
 
 
 TRUST_BOUNDARY_VERSION = "invar.tcb.phase2a.native-libm16.v1"
@@ -113,6 +114,7 @@ class FormalizationAssumptionRecord(StrictModel):
         "REFERENCE_REGISTRY",
         "SHBT_REGISTRY",
         "LLM_DOMAIN_DEFAULT",
+        "COMPILER_PILOT",
     ] = "LLM_DOMAIN_DEFAULT"
     rationale: str = ""
 
@@ -120,7 +122,8 @@ class FormalizationAssumptionRecord(StrictModel):
 class Obligation(StrictModel):
     id: str = Field(min_length=1)
     expression: str = Field(min_length=1)
-    obligation_class: Literal["HYPOTHESIS_TARGET", "CONSERVATION_GUARD", "STAGE_COUPLING"]
+    obligation_class: Literal["HYPOTHESIS_TARGET", "CONSERVATION_GUARD", "STAGE_COUPLING", "AUXILIARY"]
+    provenance: ObligationProvenance | None = None
     prompt_quote: str = ""
     prompt_span: tuple[int, int] | None = None
 
@@ -129,6 +132,8 @@ class Obligation(StrictModel):
         data = handler(self)
         if self.prompt_span is None:
             data.pop("prompt_span", None)
+        if self.provenance is None:
+            data.pop("provenance", None)
         return data
 
 
@@ -165,6 +170,22 @@ class ForcingSchedule(StrictModel):
     symbols: tuple[str, ...]
     segments: tuple[ForcingSegment, ...]
 
+    @model_validator(mode="after")
+    def validate_segments(self):
+        names = set(self.symbols)
+        if not names or len(names) != len(self.symbols) or not self.segments:
+            raise ValueError("forcing schedule requires unique symbols and nonempty segments")
+        end = None
+        for segment in self.segments:
+            start, stop = Fraction(segment.t_start), Fraction(segment.t_end)
+            if (end is not None and start != end) or start >= stop or set(segment.values) != names:
+                raise ValueError("forcing segments must be contiguous and bind every forcing symbol")
+            for value in segment.values.values():
+                if not math.isfinite(float(Fraction(value))):
+                    raise ValueError("forcing values must be finite")
+            end = stop
+        return self
+
 
 class IhcgGraph(StrictModel):
     slots: tuple[SlotSpec, ...]
@@ -200,12 +221,8 @@ class IhcgGraph(StrictModel):
         return data
 
     def effective_claim_bounds(self) -> Bounds:
-        """NF-09: Return Ω_claim (claim_bounds overrides omega per-symbol when set)."""
-        if not self.claim_bounds:
-            return dict(self.omega)
-        merged = dict(self.omega)
-        merged.update(self.claim_bounds)
-        return merged
+        """Use only explicit claim bounds; None denotes a legacy unsplit graph."""
+        return dict(self.omega if self.claim_bounds is None else self.claim_bounds)
 
     def assert_sealed(self) -> None:
         if not hmac.compare_digest(self.h_ihcg, _native.py_compute_ihcg_digest(self.model_dump_json())):
@@ -677,49 +694,36 @@ def _json(value: Any) -> str:
 class IhcgCompiler:
     """Compile a typed Blueprint AST (FormalResearchSpec / evidence) into a sealed IHCG.
 
-    The deterministic compiler NEVER parses raw natural-language user prompts or rejects
-    obligations for paraphrasing/missing literal quote spans. Raw prompt text is retained
-    strictly as provenance metadata; every formalization assumption is surfaced in
-    ``assumptions_ledger``.
+    The compiler uses the prompt only to bind verbatim claim provenance.
     """
 
-    def compile_from_spec(self, evidence: Mapping[str, Any], domain: Mapping[str, Sequence[float]], archetype: Archetype, *, prompt: str = "") -> IhcgGraph:
-        return self.compile_from_prompt(prompt, evidence, domain, archetype)
+    def compile_from_spec(self, evidence: Mapping[str, Any], domain: Mapping[str, Sequence[float]], archetype: Archetype, *, prompt: str = "", question_kind: str = "MIXED") -> IhcgGraph:
+        return self.compile_from_prompt(prompt, evidence, domain, archetype, question_kind=question_kind)
 
-    def compile_from_prompt(self, prompt: str, evidence: Mapping[str, Any], domain: Mapping[str, Sequence[float]], archetype: Archetype) -> IhcgGraph:
+    def compile_from_prompt(self, prompt: str, evidence: Mapping[str, Any], domain: Mapping[str, Sequence[float]], archetype: Archetype, *, question_kind: str = "MIXED") -> IhcgGraph:
+        from .claims import check_bound_temporal_scope
+        from .formal_evidence import classify_obligation_evidence
+
         data = copy.deepcopy(dict(evidence))
         data.update(omega=_bounds(domain), archetype=archetype)
-        # Normalize optional provenance spans: keep valid spans, drop invalid/unmatched spans non-blockingly.
-        raw_obligations = data.get("obligations")
-        if isinstance(raw_obligations, (list, tuple)):
-            cleaned_obs = []
-            for ob in raw_obligations:
-                if isinstance(ob, dict):
-                    ob_copy = dict(ob)
-                    span = ob_copy.get("prompt_span")
-                    quote = ob_copy.get("prompt_quote", "")
-                    if span is not None:
-                        if not (
-                            isinstance(span, (list, tuple))
-                            and len(span) == 2
-                            and all(type(v) is int for v in span)
-                            and isinstance(prompt, str)
-                            and 0 <= span[0] < span[1] <= len(prompt)
-                            and isinstance(quote, str)
-                            and prompt[span[0]:span[1]] == quote
-                        ):
-                            ob_copy["prompt_span"] = None
-                    if not ob_copy.get("prompt_quote") and isinstance(ob_copy.get("expression"), str):
-                        ob_copy["prompt_quote"] = ob_copy["expression"]
-                    cleaned_obs.append(ob_copy)
-                else:
-                    cleaned_obs.append(ob)
-            data["obligations"] = cleaned_obs
+        classify_obligation_evidence(prompt, data, question_kind=question_kind)
+        temporal = check_bound_temporal_scope(prompt, data.get("obligations", ()), {
+            name: eq.get("kind") for name, eq in data.get("equations", {}).items() if isinstance(eq, Mapping)
+        })
+        if temporal:
+            raise ValueError(f"{temporal[0]['code']}: {temporal[0]['message']}")
+        if data.get("claim_bounds") is not None:
+            data["claim_bounds"] = _bounds(data["claim_bounds"])
         graph = IhcgGraph.model_validate_json(_json(data))
         names = {s.symbol for s in graph.slots}
+        if graph.claim_bounds is not None and not graph.claim_bounds.keys() <= names:
+            raise ValueError("claim_bounds contains undeclared symbols")
         if names != set(graph.omega) or len(names) != len(graph.slots) or len({s.slot_idx for s in graph.slots}) != len(names):
             raise ValueError(f"IHCG slots and Omega must be one-to-one; missing_domain={sorted(names-set(graph.omega))}; undeclared_domain={sorted(set(graph.omega)-names)}; symbols={[s.symbol for s in graph.slots]}; indices={[s.slot_idx for s in graph.slots]}")
-        if not graph.obligations or not any(o.obligation_class == "HYPOTHESIS_TARGET" for o in graph.obligations):
+        has_hypothesis = any(o.obligation_class == "HYPOTHESIS_TARGET" for o in graph.obligations)
+        if graph.claimless and has_hypothesis:
+            raise ValueError("claimless IHCG cannot contain HYPOTHESIS_TARGET obligations")
+        if not graph.claimless and not has_hypothesis:
             raise ValueError("at least one primary HYPOTHESIS_TARGET obligation is required")
         if len({o.id for o in graph.obligations}) != len(graph.obligations):
             raise ValueError("duplicate obligation identifiers")
@@ -734,6 +738,17 @@ class IhcgCompiler:
             if not variables <= names:
                 raise ValueError(f"ihcg_evidence.evidence.{path}: undeclared IHCG symbol: {sorted(variables-names)}")
         controls = {s.symbol for s in graph.slots if s.role == "CONTROL_PARAM"}
+        if graph.forcing_schedule:
+            schedule = graph.forcing_schedule
+            scheduled = set(schedule.symbols)
+            if (graph.archetype != "ODE_PDE" or not scheduled <= controls
+                    or scheduled & (set(graph.control_values) | set(graph.mechanism_parameters))):
+                raise ValueError("time forcing must bind independent, unswept ODE control slots")
+            for segment in schedule.segments:
+                for name, value in segment.values.items():
+                    lo, hi = graph.omega[name]
+                    if not lo <= float(Fraction(value)) <= hi:
+                        raise ValueError(f"forcing value outside Omega for {name!r}")
         states = {s.symbol for s in graph.slots if s.role == "DYNAMIC_STATE"}
         evolved = [e.state_symbol for e in graph.equations.values() if e.kind == "ODE_RHS"]
         if len(evolved) != len(set(evolved)):
@@ -788,6 +803,10 @@ class IhcgCompiler:
             raise ValueError("stage extension may not change the foundation's quantifier or archetype")
         if not set(parent.slots) <= set(child.slots) or any(child.omega.get(s) != bounds for s, bounds in parent.omega.items()):
             raise ValueError("stage extension may not change foundation slots or domains")
+        if parent.claim_bounds is not None and (child.claim_bounds is None or any(
+            parent.claim_bounds.get(s) != child.claim_bounds.get(s) for s in parent.omega
+        )):
+            raise ValueError("stage extension may not change foundation claim bounds")
         if any(child.equations.get(name) != equation for name,equation in parent.equations.items()) or not set(parent.mechanism_parameters) <= set(child.mechanism_parameters):
             raise ValueError("stage extension may not remove foundation equations or mechanisms")
         if not all(o in child.obligations for o in parent.obligations) or not set(parent.environmental_assumptions) <= set(child.environmental_assumptions):
@@ -1353,7 +1372,7 @@ def _witness_probe(node, box, deadline):
 
 def _solve_query(expression: str, domain: Mapping[str, Sequence[float]], *, witness: bool = False,
                 timeout_ms: int = SMT_TIMEOUT_MS, max_boxes: int = MAX_BOXES, _deadline: float | None = None,
-                prefer_linear_outer: bool = False) -> QueryResult:
+                prefer_linear_outer: bool = False, audit: dict | None = None) -> QueryResult:
     """Four-tier solver; outer-relaxation SAT is never an exact SAT result."""
     if not 0 < timeout_ms <= SMT_TIMEOUT_MS or not 0 < max_boxes <= MAX_BOXES: raise ValueError("SMT budget outside deterministic caps")
     deadline = min(_deadline or math.inf, time.monotonic() + timeout_ms/1000)
@@ -1387,7 +1406,7 @@ def _solve_query(expression: str, domain: Mapping[str, Sequence[float]], *, witn
         reduced = _and([ast.unparse(part) for part in clauses])
         remaining = int((deadline-time.monotonic())*1000)
         if remaining <= 0: return QueryResult(status="UNKNOWN",z3_tier_used="UNKNOWN",reason="TIME_BUDGET_EXHAUSTED")
-        result = _solve_query(reduced,box,witness=witness,timeout_ms=min(timeout_ms,remaining),max_boxes=max_boxes,_deadline=deadline,prefer_linear_outer=prefer_linear_outer)
+        result = _solve_query(reduced,box,witness=witness,timeout_ms=min(timeout_ms,remaining),max_boxes=max_boxes,_deadline=deadline,prefer_linear_outer=prefer_linear_outer,audit=audit)
         return result.model_copy(update={"witness":None,"exact_model":"; ".join(eliminated)+"; "+(result.exact_model or "")})
     # Propagate exact top-level constant equalities (name == literal) into box before Fixed()
     # so constant-bound nonlinear systems collapse to their true active dimension & degree.
@@ -1422,12 +1441,20 @@ def _solve_query(expression: str, domain: Mapping[str, Sequence[float]], *, witn
     if degree <= 1 or not prefer_linear_outer and degree <= 6 and len(_variables(node)) <= 8:
         tier = "QF_LRA" if degree <= 1 else "QF_NRA"
         tr = _Translator(box, False)
-        formula = tr.formula(node)
+        try:
+            formula = tr.formula(node)
+        except (ValueError, OverflowError, ZeroDivisionError) as exc:
+            if audit is None:
+                raise
+            audit["translation_error"] = str(exc)
+            formula = None
         solver = z3.SolverFor(tier)
         remaining = max(0, int((deadline-time.monotonic())*1000))
-        if remaining:
+        if remaining and formula is not None:
             solver.set(timeout=min(500 if tier == "QF_LRA" else 1200, remaining), rlimit=1_000_000 if tier == "QF_LRA" else 5_000_000)
             solver.add(*tr.constraints, formula)
+            if audit is not None:
+                audit["z3_queries"].append(solver.to_smt2())
             answer = solver.check()
             if answer == z3.unsat: return QueryResult(status="UNSAT", z3_tier_used=tier)
             if answer == z3.sat:
@@ -1438,11 +1465,20 @@ def _solve_query(expression: str, domain: Mapping[str, Sequence[float]], *, witn
     while queue and evaluated < max_boxes and time.monotonic() < outer_deadline:
         current = queue.pop(); evaluated += 1
         candidate = None
+        if audit is not None:
+            try:
+                if _truth(node, current) is False:
+                    continue
+            except (ValueError, KeyError, OverflowError, ZeroDivisionError):
+                pass
         try:
             tr = _Translator(current, True); formula = tr.formula(node)
             solver = z3.SolverFor("QF_LRA")
             solver.set(timeout=max(1, min(100, int((outer_deadline-time.monotonic())*1000))), rlimit=1_000_000)
-            solver.add(*tr.constraints, formula); answer = solver.check()
+            solver.add(*tr.constraints, formula)
+            if audit is not None:
+                audit["z3_queries"].append(solver.to_smt2())
+            answer = solver.check()
             if answer == z3.unsat: continue
             if answer == z3.sat:
                 candidate = _model_point(solver.model(), tr.vars)
@@ -1468,7 +1504,7 @@ def _solve_query(expression: str, domain: Mapping[str, Sequence[float]], *, witn
 
 def solve_query(expression: str, domain: Mapping[str, Sequence[float]], *, witness: bool = False,
                 timeout_ms: int = SMT_TIMEOUT_MS, max_boxes: int = MAX_BOXES, _deadline: float | None = None,
-                prefer_linear_outer: bool = False) -> QueryResult:
+                prefer_linear_outer: bool = False, audit: dict | None = None) -> QueryResult:
     from ..runtime.isolation import run_on_z3_thread
 
     return run_on_z3_thread(
@@ -1480,12 +1516,13 @@ def solve_query(expression: str, domain: Mapping[str, Sequence[float]], *, witne
         max_boxes=max_boxes,
         _deadline=_deadline,
         prefer_linear_outer=prefer_linear_outer,
+        audit=audit,
     )
 
 
 def _solve_query_entry(expression: str, domain: Mapping[str, Sequence[float]], *, witness: bool = False,
                        timeout_ms: int = SMT_TIMEOUT_MS, max_boxes: int = MAX_BOXES, _deadline: float | None = None,
-                       prefer_linear_outer: bool = False) -> QueryResult:
+                       prefer_linear_outer: bool = False, audit: dict | None = None) -> QueryResult:
     """Run a shared 1500 ms cooperative budget, including native witness work.
 
     Parsing, one native call, solver teardown and OS scheduling are not preemptible.
@@ -1495,7 +1532,7 @@ def _solve_query_entry(expression: str, domain: Mapping[str, Sequence[float]], *
     try:
         if not 0 < timeout_ms <= SMT_TIMEOUT_MS or not 0 < max_boxes <= MAX_BOXES: raise ValueError("SMT budget outside deterministic caps")
         _check_query_deadline()
-        return _solve_query(expression, domain, witness=witness, timeout_ms=timeout_ms, max_boxes=max_boxes, _deadline=deadline,prefer_linear_outer=prefer_linear_outer)
+        return _solve_query(expression, domain, witness=witness, timeout_ms=timeout_ms, max_boxes=max_boxes, _deadline=deadline,prefer_linear_outer=prefer_linear_outer,audit=audit)
     except _DeadlineExceeded:
         return QueryResult(status="UNKNOWN", z3_tier_used="UNKNOWN", reason="TOTAL_TIME_BUDGET_EXHAUSTED")
     finally:
@@ -1504,6 +1541,83 @@ def _solve_query_entry(expression: str, domain: Mapping[str, Sequence[float]], *
 
 def _and(expressions: Sequence[str]) -> str:
     return " and ".join(f"({e})" for e in expressions) or "True"
+
+
+class _UnboundedClaimTranslator(_Translator):
+    def __init__(self, box):
+        super().__init__(box, False)
+        self.divisions = []
+
+    def term(self, node):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) and _fraction(node.right) in (None, 0):
+            _check_query_deadline()
+            numerator, divisor = self.term(node.left), self.term(node.right)
+            quotient = z3.FreshReal("claim_quotient")
+            self.divisions.append((divisor, quotient * divisor == numerator))
+            return quotient
+        return super().term(node)
+
+
+def solve_claim_query(expression, domain, *, timeout_ms=800, _deadline=None, audit=None):
+    """Do not invent bounds for symbols not restricted by the claim."""
+    if audit is not None:
+        audit.update(query=expression, claim_bounds=dict(domain), z3_queries=[])
+    node = _parse(expression)
+    names = _variables(node)
+    if names <= domain.keys():
+        return solve_query(expression, domain, witness=True, timeout_ms=timeout_ms, _deadline=_deadline, audit=audit)
+    from ..runtime.isolation import run_on_z3_thread
+
+    def exact():
+        deadline = min(_deadline or math.inf, time.monotonic() + timeout_ms / 1000)
+        token = _QUERY_DEADLINE.set(deadline)
+        try:
+            degree = _degree(node)
+            if degree <= 6:
+                tier = "QF_LRA" if degree <= 1 else "QF_NRA"
+                tr = _UnboundedClaimTranslator(_bounds(domain))
+                tr.vars.update({s: z3.Real(s) for s in names - domain.keys()})
+                formula = tr.formula(node)
+                solver = z3.SolverFor(tier)
+                solver.add(*tr.constraints)
+                for divisor, definition in tr.divisions:
+                    remaining = int((deadline - time.monotonic()) * 1000)
+                    if remaining <= 0:
+                        raise _DeadlineExceeded()
+                    solver.set(timeout=remaining, rlimit=1_000_000)
+                    solver.push()
+                    solver.add(divisor == 0)
+                    if audit is not None:
+                        audit["z3_queries"].append(solver.to_smt2())
+                    answer = solver.check()
+                    solver.pop()
+                    if answer != z3.unsat:
+                        raise _DomainError("Could not exclude a zero divisor over the claim domain")
+                    solver.add(definition)
+                remaining = int((deadline - time.monotonic()) * 1000)
+                if remaining > 0:
+                    solver.set(timeout=remaining, rlimit=1_000_000)
+                    solver.add(formula)
+                    if audit is not None:
+                        audit["z3_queries"].append(solver.to_smt2())
+                    answer = solver.check()
+                    if answer == z3.unsat:
+                        return QueryResult(status="UNSAT", z3_tier_used=tier)
+                    if answer == z3.sat:
+                        model = solver.model()
+                        return QueryResult(status="SAT", z3_tier_used=tier, witness=_model_point(model, tr.vars))
+                    if audit is not None:
+                        audit["z3_reason"] = solver.reason_unknown()
+            elif audit is not None:
+                audit["translation_error"] = "Non-polynomial expression over an unbounded claim domain"
+        except (ValueError, KeyError, _DeadlineExceeded, z3.Z3Exception) as exc:
+            if audit is not None:
+                audit["translation_error"] = str(exc) or type(exc).__name__
+        finally:
+            _QUERY_DEADLINE.reset(token)
+        return QueryResult(status="UNKNOWN", z3_tier_used="UNKNOWN", reason="UNBOUNDED_CLAIM_QUERY_UNDECIDED")
+
+    return run_on_z3_thread(exact)
 
 
 def _worst_tier(results: Sequence[QueryResult]) -> Tier:
@@ -1530,7 +1644,11 @@ def _classify(
     claim_box = ihcg.effective_claim_bounds()
     queries = {}
     def query(name, clauses, witness=True):
-        queries[name] = solve_query(_and(clauses), claim_box, witness=witness, _deadline=deadline)
+        expression = _and(clauses)
+        if ihcg.claim_bounds is None:
+            queries[name] = solve_query(expression, claim_box, witness=witness, _deadline=deadline)
+        else:
+            queries[name] = solve_claim_query(expression, claim_box, _deadline=deadline)
     query("Q1", [base]); query("Q2", [base, hypothesis]); query("Q3", [base, f"not ({hypothesis})"])
     redundant = []
     for i, claim in enumerate(claims):
@@ -1737,6 +1855,8 @@ def verify_entailment_lock(ihcg: IhcgGraph, compiled_contracts: Sequence[str]) -
     compiled_ast_dumps = {ast.dump(_parse(c)) for c in compiled_contracts}
     queries = {}
     for o in ihcg.obligations:
+        if o.obligation_class == "AUXILIARY":
+            continue
         if ast.dump(_parse(o.expression)) in compiled_ast_dumps:
             queries[o.id] = QueryResult(status="UNSAT", z3_tier_used="QF_LRA")
         else:
@@ -2351,6 +2471,8 @@ def build_meaningfulness_certificate(*, run_id: str, verdict: EpistemicVerdict, 
                                       certified_valid_domain: Bounds | None = None,
                                       preserved_vs_enforced: Mapping[str, PurityAudit] | None = None) -> MeaningfulnessCertificate:
     ihcg.assert_sealed()
+    if ihcg.claimless and verdict != EpistemicVerdict.INCONCLUSIVE_UNVERIFIED:
+        raise ValueError("claimless computation cannot produce a verified certificate")
     # Re-run the eighth gate against the actual sealed environment; callers
     # cannot substitute an audit from an unrelated claim or easier domain.
     checked = verify_claim_nontriviality(ihcg, nontriviality_audit.claim)

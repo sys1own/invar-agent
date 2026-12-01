@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 
 TIME_UNIT_TO_SECONDS: Dict[str, float] = {
@@ -96,6 +96,10 @@ _NUM_RE = r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?"
 _INTERVAL_RE = re.compile(
     rf"\b([A-Za-z][A-Za-z0-9_]{{0,24}})\s*(?:in|∈)\s*\[\s*({_NUM_RE})\s*,\s*({_NUM_RE})\s*\]"
 )
+_PROSE_INTERVAL_RE = re.compile(
+    rf"\b([A-Za-z][A-Za-z0-9_]{{0,24}})\s+(?:between\s+({_NUM_RE})\s+and\s+({_NUM_RE})|"
+    rf"from\s+({_NUM_RE})\s+to\s+({_NUM_RE}))\b"
+)
 
 _PINNED_ASSIGN_RE = re.compile(
     rf"\b([A-Za-z][A-Za-z0-9_]{{0,24}})\s*=\s*({_NUM_RE})\s*(?:/\s*(day|days|hr|hour|hours|min|s|sec|yr|year|years)\b|(K|kg|m|s|W|J|Pa|Hz|V|mV|mol|F/m\^?2|W/\(m\^?2\*?K\)|GtC|%))?"
@@ -105,6 +109,16 @@ _CLAIM_CMP_RE = re.compile(
     rf"\b([A-Za-z][A-Za-z0-9_]{{0,24}})\s*(<=|>=|<|>)\s*({_NUM_RE})\s*(%|K|W|nW|mV|V)?"
 )
 
+_EXPLICIT_CLAIM_PREFIX_RE = re.compile(
+    r"\b(?:claim|hypothesis)\s*(?:is(?:\s+that)?\s+|:\s*)$",
+    re.I,
+)
+_BOUNDARY_TARGET_RE = re.compile(
+    rf"\b(?:find|determine|identify)\s+(?:the\s+)?[\w -]+?"
+    rf"\s+at\s+which\s+\w+(?:\(\s*{_NUM_RE}\s*\))?\s*"
+    rf"(?:==?|equals\s+|reaches\s+)\s*{_NUM_RE}",
+    re.I,
+)
 _PCT_CLAIM_RE = re.compile(
     rf"\b(?:at\s+least|exceed\w*|>=?|above|greater\s+than|reach\w*|achieve\w*)\s+({_NUM_RE})\s*%",
     re.I,
@@ -140,6 +154,11 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
                 ledger.intervals[sym] = (lo, hi)
         except ValueError:
             pass
+    for match in _PROSE_INTERVAL_RE.finditer(text):
+        name, lower, upper, from_value, to_value = match.groups()
+        lo, hi = float(lower or from_value), float(upper or to_value)
+        if math.isfinite(lo) and math.isfinite(hi) and lo < hi:
+            ledger.intervals.setdefault(name, (lo, hi))
 
     for m_as in _PINNED_ASSIGN_RE.finditer(text):
         sym = m_as.group(1)
@@ -172,7 +191,12 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
 
     for m_cmp in _CLAIM_CMP_RE.finditer(text):
         sym, op, num_s, unit = m_cmp.group(1), m_cmp.group(2), m_cmp.group(3), m_cmp.group(4)
-        if sym.lower() in {"if", "and", "or", "for", "over", "t"}:
+        if sym.lower() in {
+            "if", "and", "or", "for", "over", "t",
+            "n_steps", "steps", "max_steps", "min_steps",
+            "dt", "step_size", "atol", "rtol", "tol", "tolerance",
+            "horizon", "t_end", "t_max",
+        }:
             continue
         try:
             val = float(num_s)
@@ -206,10 +230,10 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
                 )
             )
 
-    # Extract explicit time horizon (prefer matches preceded by "over/for/during/horizon/t")
+    # Prefer an explicit duration to a time marker; multiple time markers include integration stops.
     best_dur: Optional[Tuple[int, float, str]] = None
     for m_dur in _DURATION_RE.finditer(text):
-        prefix = m_dur.group(0).lower()
+        prefix = text[m_dur.start():m_dur.start(1)].strip().lower()
         unit = m_dur.group(2).lower()
         if unit not in TIME_UNIT_TO_SECONDS:
             continue
@@ -223,8 +247,8 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
         if num <= 0:
             continue
         si_s = num * TIME_UNIT_TO_SECONDS[unit]
-        priority = 2 if any(k in prefix for k in ("over", "for", "during", "horizon", "t ")) else 1
-        if best_dur is None or priority > best_dur[0]:
+        priority = 2 if prefix and not re.match(r"t\s*=", prefix) else 1
+        if best_dur is None or (priority, si_s) > best_dur[:2]:
             best_dur = (priority, si_s, m_dur.group(0).strip())
     if best_dur is not None:
         ledger.duration_si_s = best_dur[1]
@@ -233,22 +257,33 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
     return ledger
 
 
-def pin_user_literals_in_domain(
-    ledger: ClaimLedger,
-    domain: Mapping[str, Sequence[float]],
-) -> Dict[str, List[float]]:
-    """Pin user-fixed prompt values to immutable point domains `[v, v]` (BUG-026).
+def boundary_target_span(prompt: str) -> tuple[int, int] | None:
+    match = _BOUNDARY_TARGET_RE.search(prompt)
+    return match.span() if match else None
 
-    Never widens a user-fixed value (like `T_hot = 600 K` or `gamma = 0.1/day`)
-    into an arbitrary interval.
-    """
-    out: Dict[str, List[float]] = {k: [float(v[0]), float(v[1])] for k, v in domain.items()}
+
+def reconcile_question_kind(prompt: str, question_kind: str) -> str:
+    if boundary_target_span(prompt):
+        return "DESIGN"
+    if question_kind != "COMPUTE":
+        return question_kind
+    if any(
+        _EXPLICIT_CLAIM_PREFIX_RE.search(prompt[:match.start()])
+        for match in _CLAIM_CMP_RE.finditer(prompt)
+    ):
+        return "MIXED"
+    return question_kind
+
+
+def user_locked_constants(ledger: ClaimLedger, symbols: Iterable[str]) -> Dict[str, float]:
+    """Resolve only user-fixed scalar inputs, without consulting a candidate box."""
     pinned_by_sym: Dict[str, PinnedLiteral] = {}
     for lit in ledger.pinned_literals:
         pinned_by_sym.setdefault(lit.symbol, lit)
         pinned_by_sym.setdefault(lit.symbol.lower(), lit)
 
-    for sym, bounds in list(out.items()):
+    locked = {}
+    for sym in symbols:
         if sym in ledger.intervals:
             continue
         lit = pinned_by_sym.get(sym) or pinned_by_sym.get(sym.lower())
@@ -258,13 +293,16 @@ def pin_user_literals_in_domain(
             lit = pinned_by_sym.get(base) or pinned_by_sym.get(base.lower())
         if lit is None:
             continue
-        lo, hi = bounds[0], bounds[1]
-        # Pin if the LLM widened around either the raw value or the SI-converted value
-        for candidate in (lit.si_value, lit.value):
-            if lo <= candidate <= hi and hi > lo:
-                out[sym] = [candidate, candidate]
-                break
-    return out
+        locked[sym] = lit.si_value
+    return locked
+
+
+def pin_user_literals_in_domain(
+    ledger: ClaimLedger, domain: Mapping[str, Sequence[float]],
+) -> Dict[str, List[float]]:
+    locked = user_locked_constants(ledger, domain)
+    return {name: [locked[name], locked[name]] if name in locked else list(bounds)
+            for name, bounds in domain.items()}
 
 
 def _inline_static_algebraic_observables(
@@ -341,6 +379,7 @@ def verify_claim_fidelity(
     domain: Mapping[str, Sequence[float]],
     *,
     equations: Optional[Mapping[str, Any]] = None,
+    locked_constants: Optional[Mapping[str, float]] = None,
 ) -> List[ClaimFidelityViolation]:
     """Verify obligations against the prompt's ClaimLedger (ARCH-008 / BUG-012).
 
@@ -350,7 +389,7 @@ def verify_claim_fidelity(
     3. Checks that explicit numeric claim thresholds from the prompt are covered
        by at least one HYPOTHESIS_TARGET obligation.
     """
-    from .meaningfulness import _and, solve_query
+    from .meaningfulness import _and, _parse, _variables, solve_claim_query
 
     violations: List[ClaimFidelityViolation] = []
     hyp_obs = [
@@ -378,19 +417,37 @@ def verify_claim_fidelity(
                 detail={"obligation_id": ob.get("id"), "expression": expr, "inlined": inlined_expr},
             ))
             continue
+        audit = {}
+        detail = {"obligation_id": ob.get("id"), "expression": expr, "inlined": inlined_expr, "query_audit": audit}
         try:
-            q_neg = solve_query(_and([*env_list, f"not ({expr})"]), box, witness=True, timeout_ms=800)
+            query = _and([*env_list, f"not ({inlined_expr})"])
+            q_neg = solve_claim_query(query, box, timeout_ms=800, audit=audit)
+            if q_neg.status == "UNKNOWN" and locked_constants:
+                missing = _variables(_parse(query)) - box.keys()
+                fixed = {name: (value, value) for name, value in locked_constants.items() if name in missing}
+                if fixed:
+                    fixed_audit: dict[str, Any] = {}
+                    detail["locked_constant_query_audit"] = fixed_audit
+                    fixed_neg = solve_claim_query(query, {**box, **fixed}, timeout_ms=800, audit=fixed_audit)
+                    if fixed_neg.status == "UNSAT":
+                        q_neg = fixed_neg
             if q_neg.status == "UNSAT":
                 violations.append(ClaimFidelityViolation(
                     code="TAUTOLOGICAL_TARGET",
                     message=f"HYPOTHESIS_TARGET {expr!r} is already entailed by domain/environment alone (tautology).",
-                    detail={"obligation_id": ob.get("id"), "expression": expr},
+                    detail=detail,
+                ))
+            elif q_neg.status != "SAT":
+                violations.append(ClaimFidelityViolation(
+                    code="NONTRIVIALITY_UNDECIDED",
+                    message=f"Nontriviality solver returned {q_neg.status}: {q_neg.reason}",
+                    detail=detail,
                 ))
         except Exception as exc:
             violations.append(ClaimFidelityViolation(
                 code="NONTRIVIALITY_UNDECIDED",
                 message=f"Nontriviality check raised {type(exc).__name__}: {exc}",
-                detail={"obligation_id": ob.get("id"), "expression": expr},
+                detail=detail,
             ))
 
     # Check threshold coverage for explicit prompt claim clauses
@@ -418,15 +475,17 @@ def reconcile_si_horizon(
     rate_constants_si: Sequence[float] = (),
     min_timescales: float = 10.0,
     max_steps: int = 20000,
+    time_unit_scale_s: float = 1.0,
 ) -> Tuple[float, int]:
-    """Ensure SI simulation horizon covers explicit user duration or >= 10x slowest rate timescale (BUG-006)."""
+    """Ensure simulation horizon (in model time units) covers explicit user duration or >= 10x slowest rate timescale."""
     cur_dt = max(1e-12, float(dt))
     cur_steps = max(1, int(steps))
     cur_horizon = cur_dt * cur_steps
+    scale_s = float(time_unit_scale_s) if float(time_unit_scale_s) > 0 else 1.0
 
     target_horizon = cur_horizon
     if ledger.duration_si_s is not None and ledger.duration_si_s > 0:
-        target_horizon = ledger.duration_si_s
+        target_horizon = ledger.duration_si_s / scale_s
     else:
         positive_rates = [abs(float(r)) for r in rate_constants_si if abs(float(r)) > 0]
         if positive_rates:

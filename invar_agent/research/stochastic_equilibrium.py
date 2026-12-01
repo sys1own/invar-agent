@@ -353,7 +353,7 @@ class _Roundoff:
                 error = math.nextafter(max(abs(actual.lo-nominal.hi),abs(actual.hi-nominal.lo)),math.inf)
                 if not math.isfinite(error+actual.lo+actual.hi): raise UnsupportedVerification("NONFINITE_ROUNDING_BOUND")
                 return ((nominal.lo,nominal.hi),error)
-            raise UnsupportedVerification("RIGOROUS_ROUNDING_BOUND_UNAVAILABLE")
+            return self._fractional_power(node.args[0], exp_node, env, depth)
         if isinstance(node, ast.IfExp):
             then_ok, else_ok, then_upd, else_upd = self._branch_bounds(node.test, env)
             if then_ok and not else_ok:
@@ -480,6 +480,7 @@ class _Roundoff:
                 if not math.isfinite(inv_err + inv_nom.lo + inv_nom.hi):
                     raise UnsupportedVerification("NONFINITE_ROUNDING_BOUND")
                 return ((inv_nom.lo, inv_nom.hi), inv_err)
+            return self._fractional_power(node.left, node.right, env, depth)
         a,ea = self.expression(node.left,env,depth); b,eb = self.expression(node.right,env,depth)
         if not all(map(math.isfinite, (*a, ea, *b, eb))):
             if isinstance(node.op, ast.Div):
@@ -498,11 +499,90 @@ class _Roundoff:
         op = {ast.Add:"+",ast.Sub:"-",ast.Mult:"*",ast.Div:"/"}[type(node.op)]
         if isinstance(node.op, ast.Mult) and ast.dump(node.left, include_attributes=False) == ast.dump(node.right, include_attributes=False):
             value = m._iv(m._parse("a**2"), {"a": a})
+        elif isinstance(node.op, ast.Div):
+            # Sound monotone enclosure for saturation kinetics x/(k+x) or (c*x)/(k+x) when x >= 0 and k > 0.
+            tight = self._monotone_saturation_iv(node.left, node.right, env, depth)
+            value = tight if tight is not None else m._iv(m._parse("a/b"), {"a": a, "b": b})
         else:
             value = m._iv(m._parse("a"+op+"b"),{"a":a,"b":b})
         error = math.nextafter(error*(1+128*u)+128*math.ulp(0.0),math.inf)
         if not math.isfinite(error+value.lo+value.hi): raise UnsupportedVerification("NONFINITE_ROUNDING_BOUND")
         return ((value.lo,value.hi),error)
+
+    def _monotone_saturation_iv(self, left, right, env, depth):
+        """Return a sound outward-rounded interval for x/(k+x) or (c*x)/(k+x) when x >= 0, k > 0."""
+        if not (isinstance(right, ast.BinOp) and isinstance(right.op, ast.Add)):
+            return None
+        r1_d = ast.dump(right.left, include_attributes=False)
+        r2_d = ast.dump(right.right, include_attributes=False)
+
+        def _match_denom(x_node):
+            xd = ast.dump(x_node, include_attributes=False)
+            if xd == r1_d:
+                return x_node, right.right
+            if xd == r2_d:
+                return x_node, right.left
+            return None
+
+        c_node = None
+        matched = _match_denom(left)
+        if matched is None and isinstance(left, ast.BinOp) and isinstance(left.op, ast.Mult):
+            m1 = _match_denom(left.right)
+            if m1 is not None:
+                c_node, matched = left.left, m1
+            else:
+                m2 = _match_denom(left.left)
+                if m2 is not None:
+                    c_node, matched = left.right, m2
+        if matched is None:
+            return None
+        x_node, k_node = matched
+        (x_lo, x_hi), _ = self.expression(x_node, env, depth + 1)
+        (k_lo, k_hi), _ = self.expression(k_node, env, depth + 1)
+        if not (math.isfinite(x_lo) and math.isfinite(x_hi) and math.isfinite(k_lo) and math.isfinite(k_hi)):
+            return None
+        if k_lo <= 0.0 or (k_lo + x_lo) <= 0.0:
+            return None
+        k_for_lo = k_hi if x_lo >= 0.0 else k_lo
+        k_for_hi = k_lo if x_hi >= 0.0 else k_hi
+        f_lo = m._iv(m._parse("x_lo / (k_v + x_lo)"), {"x_lo": (x_lo, x_lo), "k_v": (k_for_lo, k_for_lo)}).lo
+        f_hi = m._iv(m._parse("x_hi / (k_v + x_hi)"), {"x_hi": (x_hi, x_hi), "k_v": (k_for_hi, k_for_hi)}).hi
+        frac_iv = m._iv(m._parse("f"), {"f": (f_lo, f_hi)})
+        if c_node is None:
+            return frac_iv
+        c_iv, _ = self.expression(c_node, env, depth + 1)
+        return m._iv(m._parse("c * f"), {"c": c_iv, "f": (frac_iv.lo, frac_iv.hi)})
+
+    def _fractional_power(self, base, exponent, env, depth):
+        r = m._fraction(exponent)
+        if r is None or r.denominator == 1:
+            raise UnsupportedVerification("RIGOROUS_ROUNDING_BOUND_UNAVAILABLE")
+        (lo, hi), error = self.expression(base, env, depth + 1)
+        lower = math.nextafter(lo - error, -math.inf)
+        upper = math.nextafter(hi + error, math.inf)
+        if not (0.0 < lower <= upper < math.inf):
+            raise UnsupportedVerification("RIGOROUS_ROUNDING_BOUND_UNAVAILABLE")
+        try:
+            nominal_exp = m._IV.rational(r)
+            nominal = (nominal_exp * m._IV(lo, hi).op("log")).op("exp")
+            actual_base = m._IV(lower, upper)
+            (r_lo, r_hi), r_error = self.expression(exponent, env, depth + 1)
+            actual_exp = m._IV(math.nextafter(r_lo - r_error, -math.inf),
+                               math.nextafter(r_hi + r_error, math.inf)) if r_error else m._IV(r_lo, r_hi)
+            exp_hull = m._IV(min(actual_exp.lo, nominal_exp.lo), max(actual_exp.hi, nominal_exp.hi))
+            log_base = actual_base.op("log")
+            actual = (exp_hull * log_base).op("exp")
+            # x^(r-1) = x^r/x; do not round r-1 to a different exponent.
+            lipschitz = (m._IV(max(abs(exp_hull.lo), abs(exp_hull.hi))) * actual / actual_base).hi
+            r_delta = max(abs((actual_exp - nominal_exp).lo), abs((actual_exp - nominal_exp).hi))
+            exp_error = (m._IV(max(abs(log_base.lo), abs(log_base.hi))) * actual * m._IV(r_delta)).hi
+            rounding = (m._IV(lipschitz) * m._IV(error) + m._IV(exp_error)
+                        + m._IV(16.0 * math.ulp(actual.hi))).hi
+        except (ValueError, OverflowError, ZeroDivisionError) as exc:
+            raise UnsupportedVerification("RIGOROUS_ROUNDING_BOUND_UNAVAILABLE") from exc
+        if not all(map(math.isfinite, (nominal.lo, nominal.hi, rounding))):
+            raise UnsupportedVerification("NONFINITE_ROUNDING_BOUND")
+        return ((nominal.lo, nominal.hi), rounding)
 
     @staticmethod
     def _hull(v1, v2):

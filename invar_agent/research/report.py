@@ -9,7 +9,7 @@ report can never invent values.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..latex_normalizer import format_contract_constraint_math, normalize_report_latex
 from ..schemas.research import ResearchBlueprint, SimulationResult
@@ -160,6 +160,24 @@ def _fallback_variable_map(bp: ResearchBlueprint) -> Dict[str, int]:
 def render_meaningfulness_certificate(certificate, preserved=None) -> str:
     from .epistemic import TRUST_BOUNDARY, parse_run_certificate
     certificate = parse_run_certificate(certificate)
+    if getattr(certificate, "schema_version", "") in ("computation_certificate.v1", "computation_no_claim.v1"):
+        _v = getattr(certificate, "epistemic_verdict", None) or getattr(certificate, "verdict", None)
+        _v_str = _v.value if hasattr(_v, "value") else str(_v)
+        lines = [
+            "## Computation Certificate (Compute-Only)",
+            "",
+            f"**Verdict:** `{_v_str}`",
+            f"**BLAKE3 receipt:** `{certificate.blake3_receipt}`",
+            "",
+        ]
+        if getattr(certificate, "quantities", ()):
+            lines += ["| Quantity | Value | Interval [lo, hi] | Epsilon | Unit | Method |", "|---|---:|---|---:|---|---|"]
+            for q in certificate.quantities:
+                lines.append(
+                    f"| `{q.name}` | {q.value:.6g} | [{q.lo:.6g}, {q.hi:.6g}] | {q.epsilon_total:.3g} | `{q.unit}` | `{q.method}` |"
+                )
+        lines += ["", "**Trust Boundary (TCB):** " + "; ".join(TRUST_BOUNDARY) + "."]
+        return "\n".join(lines)
     lines = ["## Epistemic Meaningfulness Certificate", "", f"**Epistemic verdict:** `{certificate.epistemic_verdict.value}`",
              f"**BLAKE3 receipt:** `{certificate.blake3_receipt}`", ""]
     if hasattr(certificate, "ihcg_anchor"):

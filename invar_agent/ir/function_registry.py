@@ -608,7 +608,7 @@ register(FunctionSpec(
     parse_name="implies", arity=(2, 2), eval=lambda a, b: float((not bool(a)) or bool(b)),
     interval_ext=None, roundoff_bound=None, symbolic_derivative=None, dimension_rule=None,
     py_name="implies", cpp_name="implies", rust_name="implies", csel_name=None,
-    domain=None, formal_supported=True, prompt_advertised=True, alias_of="bool_implies",
+    domain=None, formal_supported=True, prompt_advertised=False, alias_of="bool_implies",
 ))
 # Seeded stochastic primitives (allowed in MONTE_CARLO / StochasticSimulation)
 for _st_name, _py_fn, _c_fn in (

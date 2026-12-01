@@ -78,11 +78,6 @@ def classify_exception_to_reason(exc: BaseException) -> tuple[AbsorbingVerdictSt
             AbsorbingVerdictState.INCONCLUSIVE_ILL_POSED,
             InconclusiveReasonCode.SOLVER_STIFFNESS_BLOWUP,
         )
-    if isinstance(exc, OSError):
-        return (
-            AbsorbingVerdictState.INCONCLUSIVE_BUDGET,
-            InconclusiveReasonCode.UNHANDLED_BOUNDARY_EXCEPTION,
-        )
 
     # 2. Structured error-code attribute dispatch
     code = getattr(exc, "code", None)
@@ -117,8 +112,8 @@ def classify_exception_to_reason(exc: BaseException) -> tuple[AbsorbingVerdictSt
             InconclusiveReasonCode.KERNEL_COMPILATION_FAULT,
         )
     return (
-        AbsorbingVerdictState.INCONCLUSIVE_BUDGET,
-        InconclusiveReasonCode.UNHANDLED_BOUNDARY_EXCEPTION,
+        AbsorbingVerdictState.INTERNAL_FAULT,
+        InconclusiveReasonCode.INTERNAL_FAULT,
     )
 
 
@@ -164,21 +159,23 @@ class TotalBoundaryAdapter:
         *,
         sciir_commitment_blake3: str = "",
         ihcg_v1_commitment_blake3: str = "",
+        diagnostic_message: str | None = None,
     ) -> dict[str, Any]:
         """Synchronously lift an exception into a JSON-serializable HTTP 200 terminal envelope."""
         state, reason = classify_exception_to_reason(exc)
+        message = str(exc) if diagnostic_message is None else diagnostic_message
         receipt = VerdictReceipt(
             terminal_state=state,
             reason_code=reason,
             sciir_commitment_blake3=sciir_commitment_blake3,
             ihcg_v1_commitment_blake3=ihcg_v1_commitment_blake3,
-            summary=f"Boundary fault lifted cleanly: {type(exc).__name__}: {exc}",
+            summary=f"Boundary fault lifted cleanly: {type(exc).__name__}: {message}",
             diagnostics=[
                 {
                     "stage": "TOTAL_BOUNDARY_ADAPTER",
                     "code": reason.value,
                     "exception_type": type(exc).__name__,
-                    "message": str(exc),
+                    "message": message,
                 }
             ],
         ).finalize_commitment()
