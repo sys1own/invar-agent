@@ -1,23 +1,29 @@
 """Pytest configuration for xdist worker isolation and optional Z3 thread-confinement probing."""
 from __future__ import annotations
 
+import faulthandler
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
+import sys
 import tempfile
 import threading
 import time
 from typing import Any
+
+import pytest
 
 WORKER = os.environ.get("PYTEST_XDIST_WORKER")
 _SCRATCH: list[Path] = []
 _Z3_PROBE_ORIGINALS: dict[type, Any] = {}
 _Z3_FOREIGN_RELEASES: list[tuple[str, int, str]] = []
 _Z3_INTENTIONAL_RACE_DEFERRED = 0
+_TRACE_FILE = None
 
 
-def _write_progress_event(event: str, nodeid: str) -> None:
+def _write_progress_event(event: str, nodeid: str, **detail) -> None:
     base = os.environ.get("INVAR_TEST_PROGRESS", "").strip()
     if not base:
         return
@@ -26,7 +32,7 @@ def _write_progress_event(event: str, nodeid: str) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"event": event, "nodeid": nodeid, "t": time.time()}) + "\n")
+            fh.write(json.dumps({"event": event, "nodeid": nodeid, "t": time.time(), **detail}) + "\n")
     except OSError:
         pass
 
@@ -37,6 +43,13 @@ def pytest_runtest_logstart(nodeid, location):
 
 def pytest_runtest_logfinish(nodeid, location):
     _write_progress_event("finish", str(nodeid))
+
+
+def pytest_runtest_logreport(report):
+    _write_progress_event(
+        "report", report.nodeid, phase=report.when, outcome=report.outcome,
+        detail=report.longreprtext if report.failed else "",
+    )
 
 
 def record_intentional_z3_race_deferred(delta: int) -> None:
@@ -75,6 +88,14 @@ def _install_z3_probe() -> None:
 
 
 def pytest_configure(config):
+    global _TRACE_FILE
+    progress = os.environ.get("INVAR_TEST_PROGRESS")
+    if progress:
+        trace = Path(f"{progress}.trace.{os.getpid()}")
+        _TRACE_FILE = trace.open("w", encoding="utf-8")
+        if hasattr(signal, "SIGUSR2"):
+            faulthandler.register(signal.SIGUSR2, file=_TRACE_FILE, all_threads=True)
+            trace.with_suffix(f"{trace.suffix}.ready").touch()
     if os.environ.get("INVAR_Z3_THREAD_PROBE") == "1":
         _install_z3_probe()
 
@@ -97,7 +118,16 @@ def pytest_configure(config):
     settings.load_profile(f"invar_{WORKER}")
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_sessionfinish(session, exitstatus):
+    trace = _TRACE_FILE or sys.__stderr__
+    if trace is not None:
+        delay = float(os.environ.get("INVAR_TEST_SHUTDOWN_TRACE_DELAY", "15"))
+        faulthandler.dump_traceback_later(delay, file=trace)
+    isolation = sys.modules.get("invar_agent.runtime.isolation")
+    if isolation is not None and not isolation.shutdown_z3_executor():
+        print("\n[INVAR_Z3_SHUTDOWN] Executor did not stop within the shutdown deadline")
+        session.exitstatus = 1
     if os.environ.get("INVAR_Z3_THREAD_PROBE") == "1":
         from invar_agent.runtime.isolation import get_z3_deferred_release_count
 

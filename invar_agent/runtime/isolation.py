@@ -72,7 +72,9 @@ class _TrackedZ3Lock:
 Z3_GLOBAL_LOCK = _TrackedZ3Lock()
 _Z3_THREAD_NAME = "invar-z3-worker"
 _Z3_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix=_Z3_THREAD_NAME)
-_Z3_WORKER_TID: Optional[int] = None
+_Z3_EXECUTOR_LOCK = threading.Lock()
+_Z3_SHUTDOWN_THREAD: Optional[threading.Thread] = None
+_Z3_WORKER_THREAD: Optional[threading.Thread] = None
 _Z3_CALL_DEPTH = threading.local()
 _Z3_DEFERRED_RELEASES: deque[tuple[Callable[[Any], Any], Any]] = deque()
 _Z3_DEFERRED_COUNT = 0
@@ -100,15 +102,13 @@ def get_z3_solver_status() -> Dict[str, Any]:
 
 def get_z3_worker_tid() -> Optional[int]:
     """Return the OS thread ident of the dedicated Z3 worker, or None if not yet started."""
-    return _Z3_WORKER_TID
+    worker = _Z3_WORKER_THREAD
+    return worker.ident if worker is not None and worker.is_alive() else None
 
 
 def is_on_z3_thread() -> bool:
     """Return True if the caller is currently executing on the dedicated Z3 worker thread."""
-    tid = _Z3_WORKER_TID
-    if tid is not None:
-        return threading.get_ident() == tid
-    return threading.current_thread().name.startswith(_Z3_THREAD_NAME)
+    return threading.current_thread() is _Z3_WORKER_THREAD
 
 
 def get_z3_deferred_release_count() -> int:
@@ -159,10 +159,10 @@ def _install_z3_finalizer_confinement() -> None:
             def _make_confined_del(orig: Callable[[Any], Any]) -> Callable[[Any], None]:
                 def _confined_del(self: Any) -> None:
                     global _Z3_DEFERRED_COUNT
-                    worker_tid = _Z3_WORKER_TID
+                    worker = _Z3_WORKER_THREAD
                     if (
-                        worker_tid is None
-                        or threading.get_ident() == worker_tid
+                        worker is None
+                        or threading.current_thread() is worker
                         or sys.is_finalizing()
                     ):
                         orig(self)
@@ -198,9 +198,8 @@ def _clear_exception_frames(exc: BaseException) -> None:
 
 
 def _run_confined(fn: Callable[..., _T], args: tuple[Any, ...], kwargs: dict[str, Any]) -> _T:
-    global _Z3_WORKER_TID
-    if _Z3_WORKER_TID is None:
-        _Z3_WORKER_TID = threading.get_ident()
+    global _Z3_WORKER_THREAD
+    _Z3_WORKER_THREAD = threading.current_thread()
     _install_z3_finalizer_confinement()
 
     depth = getattr(_Z3_CALL_DEPTH, "depth", 0)
@@ -221,6 +220,25 @@ def _run_confined(fn: Callable[..., _T], args: tuple[Any, ...], kwargs: dict[str
             _drain_z3_deferred_releases()
 
 
+def shutdown_z3_executor(timeout: float = 2.0) -> bool:
+    """Wait at most timeout seconds for the actor to finish and release its thread."""
+    global _Z3_SHUTDOWN_THREAD
+    if is_on_z3_thread():
+        raise RuntimeError("Z3 actor cannot wait for its own shutdown")
+    with _Z3_EXECUTOR_LOCK:
+        if _Z3_SHUTDOWN_THREAD is None:
+            executor = _Z3_EXECUTOR
+            if get_z3_worker_tid() is not None:
+                executor.submit(_run_confined, _drain_z3_deferred_releases, (), {})
+            _Z3_SHUTDOWN_THREAD = threading.Thread(
+                target=executor.shutdown, name="invar-z3-shutdown", daemon=True,
+            )
+            _Z3_SHUTDOWN_THREAD.start()
+        shutdown_thread = _Z3_SHUTDOWN_THREAD
+    shutdown_thread.join(timeout=timeout)
+    return not shutdown_thread.is_alive()
+
+
 def run_on_z3_thread(
     fn: Callable[..., _T],
     *args: Any,
@@ -229,12 +247,12 @@ def run_on_z3_thread(
 ) -> _T:
     """Execute a Z3 computation on the dedicated single-threaded Z3 OS actor.
 
-    ARCH-003: Lock-free actor submission. Raises RuntimeError if called from a
+    Raises RuntimeError if called from a
     non-Z3 thread while holding the legacy ``Z3_GLOBAL_LOCK``, and raises
     ``SolverTimeoutError`` (SOLVER_TIMEOUT) if ``deadline`` (monotonic seconds)
     expires.
     """
-    global _Z3_TASK_SEQ
+    global _Z3_EXECUTOR, _Z3_SHUTDOWN_THREAD, _Z3_TASK_SEQ
     if is_on_z3_thread():
         return _run_confined(fn, args, kwargs)
     if getattr(_Z3_LOCK_DEPTH, "depth", 0) > 0:
@@ -253,14 +271,27 @@ def run_on_z3_thread(
             with _Z3_PENDING_LOCK:
                 _Z3_PENDING_TIMESTAMPS.pop(task_id, None)
 
-    future = _Z3_EXECUTOR.submit(_tracked_run)
+    try:
+        with _Z3_EXECUTOR_LOCK:
+            if _Z3_SHUTDOWN_THREAD is not None:
+                if _Z3_SHUTDOWN_THREAD.is_alive():
+                    raise RuntimeError("Z3 actor is shutting down")
+                _Z3_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix=_Z3_THREAD_NAME)
+                _Z3_SHUTDOWN_THREAD = None
+            future = _Z3_EXECUTOR.submit(_tracked_run)
+    except BaseException:
+        with _Z3_PENDING_LOCK:
+            _Z3_PENDING_TIMESTAMPS.pop(task_id, None)
+        raise
     timeout: Optional[float] = None
     if deadline is not None:
         timeout = max(0.0, float(deadline) - time.monotonic())
     try:
         return future.result(timeout=timeout)
     except FutureTimeoutError as exc:
-        future.cancel()
+        if future.cancel():
+            with _Z3_PENDING_LOCK:
+                _Z3_PENDING_TIMESTAMPS.pop(task_id, None)
         raise SolverTimeoutError("SOLVER_TIMEOUT: Z3 actor deadline exceeded") from exc
 
 

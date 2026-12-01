@@ -629,9 +629,15 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
 
     @app.on_event("shutdown")
     async def _close_terminal_sessions() -> None:  # pragma: no cover - server stop
-        terminal_manager.close_all()
-        if builder_service is not None:
-            builder_service.close()
+        from invar_agent.runtime.isolation import shutdown_z3_executor
+
+        try:
+            terminal_manager.close_all()
+            if builder_service is not None:
+                builder_service.close()
+        finally:
+            if not await asyncio.to_thread(shutdown_z3_executor):
+                logger.warning("Z3 executor did not stop within the shutdown deadline")
 
     async def _terminal_pump(websocket: WebSocket, session: TerminalSession) -> None:
         """Forward PTY output to the client as UTF-8 text frames (xterm-safe)."""
@@ -681,8 +687,13 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
             pass
         finally:
             reader_task.cancel()
-            session.close()
-            terminal_manager.release(session)
+            try:
+                await asyncio.gather(reader_task, return_exceptions=True)
+            finally:
+                try:
+                    session.close()
+                finally:
+                    terminal_manager.release(session)
 
     @app.get("/")
     def index() -> FileResponse:

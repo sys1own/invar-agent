@@ -75,30 +75,100 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
+def _progress_records(progress_base: Path):
+    for path in sorted(progress_base.parent.glob(f"{progress_base.name}.*.jsonl")):
+        try:
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    yield json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+        except OSError:
+            continue
+
+
 def _read_progress_files(progress_base: Path) -> tuple[set[str], set[str]]:
     started: set[str] = set()
     finished: set[str] = set()
-    parent = progress_base.parent
-    prefix = progress_base.name + "."
-    if not parent.is_dir():
-        return started, finished
-    for p in parent.iterdir():
-        if p.name.startswith(prefix) and p.name.endswith(".jsonl"):
-            try:
-                for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if not line.strip():
-                        continue
-                    rec = json.loads(line)
-                    nid = rec.get("nodeid")
-                    ev = rec.get("event")
-                    if nid:
-                        if ev == "start":
-                            started.add(nid)
-                        elif ev == "finish":
-                            finished.add(nid)
-            except (OSError, json.JSONDecodeError):
-                continue
+    for rec in _progress_records(progress_base):
+        if rec["event"] == "start":
+            started.add(rec["nodeid"])
+        elif rec["event"] == "finish":
+            finished.add(rec["nodeid"])
     return started, finished
+
+
+def _interrupted_summary(progress_base: Path) -> int:
+    _, finished = _read_progress_files(progress_base)
+    passed, failed = set(), set()
+    shown = set()
+    for rec in _progress_records(progress_base):
+        if rec["event"] != "report":
+            continue
+        nodeid = rec["nodeid"]
+        if rec["outcome"] == "failed":
+            failed.add(nodeid)
+            key = (nodeid, rec["phase"])
+            if key not in shown:
+                shown.add(key)
+                print(f"\n[FAILED {rec['phase']}] {nodeid}\n{rec['detail']}", flush=True)
+        elif rec["outcome"] == "passed" and rec["phase"] == "call":
+            passed.add(nodeid)
+    return len((passed & finished) - failed)
+
+
+def _watchdog_diagnostics(pid: int, progress_base: Path | None) -> None:
+    print("[WATCHDOG] Process tree (PID PPID COMMAND):", file=sys.stderr, flush=True)
+    seen = set()
+    if os.name == "nt":
+        cmd = ["powershell.exe", "-NoProfile", "-Command",
+               "Get-CimInstance Win32_Process | ForEach-Object {"
+               " '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, $_.Name }"]
+    else:
+        cmd = ["ps", "-A", "-o", "pid=,ppid=,comm="]
+    try:
+        output = subprocess.check_output(cmd, text=True, errors="replace", timeout=3)
+        children: dict[int, list[tuple[int, str]]] = {}
+        rows: dict[int, str] = {}
+        for line in output.splitlines():
+            fields = line.split(maxsplit=2)
+            if len(fields) != 3 or not (fields[0].isdigit() and fields[1].isdigit()):
+                continue
+            child, parent = int(fields[0]), int(fields[1])
+            rows[child] = line.strip()
+            children.setdefault(parent, []).append((child, line.strip()))
+        pending = [(pid, rows.get(pid, str(pid)), 0)]
+        while pending:
+            child, row, depth = pending.pop()
+            if child in seen:
+                continue
+            seen.add(child)
+            print("  " * depth + row, file=sys.stderr)
+            pending.extend((c, r, depth + 1) for c, r in reversed(children.get(child, [])))
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[WATCHDOG] Process tree unavailable: {exc}", file=sys.stderr)
+
+    if progress_base is None:
+        return
+    traces = sorted(p for p in progress_base.parent.glob(f"{progress_base.name}.trace.*")
+                    if p.suffix[1:].isdigit())
+    if hasattr(signal, "SIGUSR2"):
+        for path in traces:
+            worker_pid = int(path.suffix[1:])
+            if worker_pid in seen and path.with_suffix(f"{path.suffix}.ready").exists():
+                try:
+                    os.kill(worker_pid, signal.SIGUSR2)
+                except OSError:
+                    pass
+        if traces:
+            time.sleep(0.25)
+    for path in traces:
+        try:
+            dump = path.read_text(encoding="utf-8", errors="replace")
+            if dump:
+                print(f"[WATCHDOG] Python stacks for PID {path.suffix[1:]}:\n{dump}", file=sys.stderr)
+        except OSError as exc:
+            print(f"[WATCHDOG] Could not read {path}: {exc}", file=sys.stderr)
 
 
 def _run_step(
@@ -115,6 +185,7 @@ def _run_step(
     step_env["PYTHONUNBUFFERED"] = "1"
     if progress_base is not None:
         step_env["INVAR_TEST_PROGRESS"] = str(progress_base)
+        step_env["INVAR_TEST_SHUTDOWN_TRACE_DELAY"] = str(min(15.0, idle_timeout_s / 2))
 
     popen_kwargs: dict = dict(
         cwd=str(REPO_ROOT),
@@ -167,7 +238,10 @@ def _run_step(
                     file=sys.stderr,
                     flush=True,
                 )
-            _kill_process_tree(proc)
+            try:
+                _watchdog_diagnostics(proc.pid, progress_base)
+            finally:
+                _kill_process_tree(proc)
             break
 
     reader_t.join(timeout=5.0)
@@ -267,13 +341,15 @@ def main(argv: list[str] | None = None) -> int:
             print("[FAIL] Test partition mismatch!", file=sys.stderr)
             return 2
 
-    prog_dir = Path(tempfile.mkdtemp(prefix="invar_test_progress_"))
+    prog_dir = Path(tempfile.mkdtemp(prefix=".invar_test_progress_", dir=Path.home()))
+    keep_reports = True
     try:
         par_prog = prog_dir / "par"
         ser_prog = prog_dir / "ser"
 
         par_cmd = [
             *pytest_prefix,
+            "-rfE",
             "-m",
             "not live and not serial",
             "-n",
@@ -293,6 +369,7 @@ def main(argv: list[str] | None = None) -> int:
 
         ser_cmd = [
             *pytest_prefix,
+            "-rfE",
             "-m",
             "serial and not live",
             "-n",
@@ -315,8 +392,8 @@ def main(argv: list[str] | None = None) -> int:
             unreported = sorted(set(collected_total) - all_finished)
 
         total_s = time.perf_counter() - total_start
-        par_passed = _parse_passed(par_out)
-        ser_passed = _parse_passed(ser_out)
+        par_passed = _interrupted_summary(par_prog) if par_to or (par_rc and not _SUMMARY_RE.search(par_out)) else _parse_passed(par_out)
+        ser_passed = _interrupted_summary(ser_prog) if ser_to or (ser_rc and not _SUMMARY_RE.search(ser_out)) else _parse_passed(ser_out)
 
         print("\n================ OFFLINE TEST SUMMARY ================")
         if cargo_s is not None:
@@ -337,9 +414,13 @@ def main(argv: list[str] | None = None) -> int:
             return par_rc
         if ser_rc != 0:
             return ser_rc
+        keep_reports = False
         return 0
     finally:
-        shutil.rmtree(prog_dir, ignore_errors=True)
+        if keep_reports:
+            print(f"[REPORT] Test reports and traceback dumps: {prog_dir}", flush=True)
+        else:
+            shutil.rmtree(prog_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

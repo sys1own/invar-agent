@@ -12,8 +12,8 @@ import z3
 
 from invar_agent.research.meaningfulness import solve_query
 from invar_agent.research.smt import check_invariants_consistent
+from invar_agent.runtime import isolation
 from invar_agent.runtime.isolation import (
-    _Z3_EXECUTOR,
     get_z3_deferred_release_count,
     get_z3_worker_tid,
     run_on_z3_thread,
@@ -23,6 +23,38 @@ from invar_agent.verification.smt_solver import SMTStatus, SMTSolverBridge
 
 
 _PROBED_Z3_CLASSES = (z3.AstRef, z3.Solver, z3.ModelRef, z3.AstVector)
+
+
+def test_z3_executor_shutdown_and_restart():
+    worker = run_on_z3_thread(threading.current_thread)
+    assert isolation.shutdown_z3_executor()
+    assert not worker.is_alive()
+    assert isolation.shutdown_z3_executor()
+    assert get_z3_worker_tid() is None
+    replacement = run_on_z3_thread(threading.current_thread)
+    assert replacement is not worker
+    assert solve_query("x == 1", {"x": (0, 2)}).status == "SAT"
+
+
+def test_z3_executor_shutdown_is_bounded():
+    started, release = threading.Event(), threading.Event()
+
+    def hold():
+        started.set()
+        release.wait(5)
+
+    caller = threading.Thread(target=run_on_z3_thread, args=(hold,))
+    caller.start()
+    try:
+        assert started.wait(2)
+        assert not isolation.shutdown_z3_executor(timeout=0.01)
+        with pytest.raises(RuntimeError, match="shutting down"):
+            run_on_z3_thread(lambda: None)
+    finally:
+        release.set()
+        caller.join(timeout=2)
+        assert isolation.shutdown_z3_executor()
+    assert isolation.get_z3_solver_status()["pending"] == 0
 
 
 @contextmanager
@@ -105,7 +137,7 @@ def test_z3_cyclic_gc_concurrency_stress(monkeypatch):
                 if stop.is_set():
                     break
                 run_on_z3_thread(make_cycles, 400)
-                pending = _Z3_EXECUTOR.submit(make_cycles, 1500)
+                pending = isolation._Z3_EXECUTOR.submit(make_cycles, 1500)
                 gc.collect()
                 pending.result()
         except BaseException as exc:  # noqa: BLE001

@@ -246,6 +246,7 @@ class TerminalSession:
                 return
             self.closed = True
         self._stop.set()
+        self._out.put(None)
 
         if IS_POSIX:
             pid = self.pid
@@ -259,6 +260,12 @@ class TerminalSession:
                     pass
                 self._master_fd = -1  # type: ignore[attr-defined]
         else:
+            winpty = getattr(self, "_winpty", None)
+            if winpty is not None:
+                try:
+                    winpty.close(force=True)
+                except (OSError, ValueError, EOFError):
+                    pass
             proc = getattr(self, "_proc", None)
             if proc is not None:
                 try:
@@ -273,11 +280,6 @@ class TerminalSession:
 
         if self._reader is not None:
             self._reader.join(timeout=_CLOSE_GRACE_SECONDS)
-        # Drain one sentinel so a pending read_chunks() consumer unblocks.
-        try:
-            self._out.get_nowait()
-        except queue.Empty:
-            pass
 
     def _terminate_posix(self, pid: int) -> None:  # pragma: no cover - POSIX path
         for sig in (signal.SIGTERM, signal.SIGKILL):
