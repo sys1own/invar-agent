@@ -26,6 +26,7 @@ from invar_agent.nl.contracts import (
     to_portable_wire_schema,
 )
 from invar_agent.nl.fidelity import compute_claim_lock
+from invar_agent.nl.normalize import pre_normalize_raw_blueprint
 from invar_agent.nl.repair import (
     MAX_REPAIRS,
     FingerprintBreaker,
@@ -226,7 +227,7 @@ async def run_frontend(
             last_schema_err = s2_res.error or "No valid JSON object returned"
             continue
         try:
-            bp = blueprint_from_wire(s2_res.parsed, mode=mode)
+            bp = blueprint_from_wire(pre_normalize_raw_blueprint(s2_res.parsed), mode=mode)
             break
         except (ValidationError, ValueError) as exc:
             last_schema_err = str(exc)
@@ -257,6 +258,7 @@ async def run_frontend(
     repair_sys = load_prompt_text("micro_repair.txt")
     drift_log: list[dict[str, str]] = []
     compile_repair_count = 0
+    last_patch_error = ""
 
     while True:
         cres = compile_blueprint(
@@ -306,7 +308,10 @@ async def run_frontend(
             attempt_number=compile_repair_count + 1,
             locked_equation_ids=locked_equation_ids,
         )
-        stop, _stop_reason = breaker.should_stop(slc.diagnostic_fingerprint)
+        if last_patch_error and compile_repair_count < MAX_REPAIRS:
+            stop = False
+        else:
+            stop, _stop_reason = breaker.should_stop(slc.diagnostic_fingerprint)
         if stop or not slc.allowed_patch_targets:
             if active_bp.clarification_needed:
                 return FrontendResult(
@@ -355,6 +360,9 @@ async def run_frontend(
             prompt=prompt_nfc,
             diagnostic_slice_json=slc.model_dump_json(),
         )
+        if last_patch_error:
+            rep_user += f"\n\nPrevious patch was rejected by the deterministic applier: {last_patch_error}\nFix your patch operations using ONLY allowed_patch_targets."
+            last_patch_error = ""
         rep_res = await _invoke(
             llm_caller,
             repair_stage,
@@ -363,11 +371,15 @@ async def run_frontend(
         )
         recovery_steps.extend(rep_res.recovery_steps)
         if not rep_res.ok or rep_res.parsed is None:
+            last_patch_error = rep_res.error or "No valid JSON patch returned"
+            _emit(progress_cb, "nl_repair_rejected", {"attempt": compile_repair_count, "error": last_patch_error})
             continue
 
         try:
             patch = BlueprintPatch.model_validate(rep_res.parsed)
-        except ValidationError:
+        except ValidationError as exc:
+            last_patch_error = f"BlueprintPatch schema error: {exc}"
+            _emit(progress_cb, "nl_repair_rejected", {"attempt": compile_repair_count, "error": last_patch_error})
             continue
 
         if not patch.operations and patch.residual_clarification:
@@ -405,3 +417,7 @@ async def run_frontend(
         if applied.ok:
             bp = applied.blueprint
             drift_log.extend(applied.claim_drift_log)
+            last_patch_error = ""
+        else:
+            last_patch_error = applied.error
+            _emit(progress_cb, "nl_repair_rejected", {"attempt": compile_repair_count, "error": applied.error})

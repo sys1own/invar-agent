@@ -4,6 +4,32 @@ An **8-Gate Formal Epistemic Meaningfulness, Uniqueness & Justified Falsificatio
 
 The Rust/PyO3 core, Python/Z3 substrate, restricted-Python-to-C++20 compiler and isolated execution bridge connect declared scientific hypotheses to executable evidence. Results carry BLAKE3 commitments and auditable certificates. **Verification is conditional on the sealed model, domain, numerical reliability and trust boundary—not a guarantee of physical truth or universal implementation correctness.** Missing evidence and unsupported obligations fail closed.
 
+## Unified Natural-Language Compiler (`invar_agent/nl/`)
+
+`invar-agent` defaults to **`INVAR_NL_ENGINE=v2`**, a single deterministic natural-language frontend shared by both **Research Mode** and **Builder Studio**. Set `INVAR_NL_ENGINE=legacy` to roll back to the legacy Research/Builder planners, or `INVAR_NL_ENGINE=shadow` to run `v2` side-by-side in redacted shadow mode (`.invar/nl_shadow/<run_uid>.json`) without Vault side effects.
+
+### Two-Stage Flow & `invar.intent.v1` Blueprint Contract
+
+1. **Stage 1 (Free-Form Reasoning Derivation)**: Runs on the configured `reasoning` tier (`nl_stage1`) to analyze physics, governing equations, units, assumptions, and refusals in unconstrained markdown.
+2. **Stage 2 (Structured Projection to `invar.intent.v1`)**: Projects Stage 1 into a portable, depth-3, zero-union, zero-`$ref` JSON wire schema (`<= 100` properties; `builder_overlay` omitted in Research Mode) via `invar_agent/llm/structured.py`'s 4-tier decoding ladder (`Tier A` native constrained decoding → `Tier B` tool/function calling → `Tier C` JSON mode → `Tier D` `ir/json_recovery.py` repair).
+3. **Deterministic Compiler Core (`invar_agent/nl/`, zero LLM calls)**:
+   - **Line 1 (`normalize.py`)**: NFC normalization, CODATA 2018 constant auto-binding, temporal functional auto-synthesis, conservation-pool completion, and Builder overlay hygiene without mutating user claim literals.
+   - **Passes 1–5 (`expressions.py`, `structure.py`, `ir/unit_algebra.py`)**: Strict ASCII `invar.expr.v1` parsing (`ln`/`log10`/`tan`/`sinh`/`cosh`/`heaviside`/`kl_term`), exact rational unit algebra (`[M, L, T, I, Θ, N, J]` in `ir/` & `nl/`, affine `degC`/`degF` vs `delta_degC`/`delta_degF`), Tarjan SCC algebraic DAG check, bipartite matching, piecewise regime tiling, conservation-pool verification, and archetype/ProgramKind routing.
+   - **Line 2 (`fidelity.py`)**: Prompt-to-model fidelity check (dropped branch / lost literal / predicate drift / ungrounded claim / gamed claim demotion) + domain-separated BLAKE3 Claim Lock (`0x07 || JCS(claims)`).
+   - **Line 3 (`repair.py`, `frontend.py`)**: Bounded surgical repair (`<= 2` attempts, 1-hop def-use diagnostic slice, strict target allow-list, BLAKE3 fingerprint circuit breaker, Claim Lock and vault/upload equation immutability).
+   - **Lowering (`lower_sciir.py`, `builder_payload.py`)**: Research Mode computes in the user's declared units (inserting exact rational conversion factors, never rewriting user thresholds) and seals through Rust `scope_check_and_lower` + `seal_sciir_ihcg` with Vault sidecars (`intent_blueprint.json`, `nl_compile_report.json`). Builder Mode converts dimensions to Builder's `[m, kg, s, A, K, mol, cd]` SI order exclusively in `builder/ingestion/nl_adapter.py`.
+
+### Claim, Compute-Only, Refusal & Builder Semantics
+
+- **Claim & Compute-Only Semantics**: Explicit user hypotheses are verified under the 8 formal gates (`VERIFIED_DISCOVERY`, `VERIFIED_FALSIFICATION`, `VERIFIED_BOUNDARY_DISCOVERY`, or `INCONCLUSIVE_UNVERIFIED`). Requests without a falsifiable hypothesis emit a sealed `ComputationCertificate` (`computation_no_claim.v1`, `COMPUTED_NO_CLAIM`), never a `VERIFIED_*` verdict, and are rejected by Builder evidence admission (`COMPUTED_NO_CLAIM_NOT_EVIDENCE`).
+- **Supported Archetypes & Refusals**: Research Mode supports `ODE_PDE`, `MONTE_CARLO`, `FIXED_POINT`, `PARAM_SWEEP`, and `ALGEBRAIC_CLOSURE` (discrete recurrences are refused with `E_UNSUPPORTED_ARCHETYPE`). Builder Mode supports `AlgebraicMap`, `ODE`, `RootFind` (implicit Colebrook-White / fixed-point solvers in Python/C++20/Rust via hardened AST emitter `builder/solvers_ext.py`), and `DiscreteTimeSystem` (IIR/FIR recurrence filters in Python/C++20/Rust); `StochasticSimulation` is refused cleanly until a Builder emitter exists. Impossible or non-scientific requests short-circuit to `REFUSED_IMPOSSIBLE` / `REFUSED_UNSUITABLE`.
+- **Prose/Hybrid Builder Ingestion & Proposal Approval**: Builder accepts pure prose (`invar-agent builder ingest --prompt "..."` or `/api/v1/builder/ingest` `spec_text`) and hybrid prose + Vault/file inputs. Proposed equations require explicit researcher approval (`EQUATION_PROPOSAL_REVIEW` / `ProposalDecision` in UI & CLI); empty extractions refuse with `NO_EQUATIONS_FOUND`.
+- **Leaf Contracts & Kernel Immutability Lock**: LLM leaf extensions are bounded by per-slot typed contracts (`builder/leaf_contracts.py`, `builder/leaf_policy.py`), runtime contract wrappers (`degraded_fallback: True` on violation), and a BLAKE3 kernel immutability lock (`KERNEL_IMMUTABILITY_VIOLATION` if any leaf mutates deterministic physics kernels).
+- **Provider Tiers, Capabilities & Environment Variables**: Models resolve exclusively through `invar_agent.config.resolve_tier_model` (`reasoning` / `fast`), `invar_agent/llm/capabilities.py` (fail-closed for unknown providers), and `invar_agent/llm/nl_routing.py`. New environment variables:
+  - `INVAR_NL_ENGINE` (`v2` default | `legacy` | `shadow`)
+  - `INVAR_NL_MAX_TOKENS_<STAGE>` (`NL_STAGE1`, `NL_STAGE2`, `NL_STAGE2_REASK`, `NL_REPAIR_1`, `NL_REPAIR_2`)
+  - `INVAR_NL_STAGE1_THINKING` (`0`/`1` override for Stage 1 thinking mode)
+
 ## Scientific contract and eight gates
 
 `invar-agent` implements the **Invar-Agent vNext Correct-by-Construction Scientific Compiler Architecture**, enforcing a strict **Two-Boundary Architecture** separating natural-language interpretation from deterministic compilation and verification:
@@ -326,8 +352,12 @@ pytest -v -s -m "not live" -n 0 tests/test_tcb_soundness.py tests/test_z3_ladder
 # Translation validation & C-ABI parity
 pytest -v -m "not live" tests/test_uast_differential_lowering.py tests/test_cabi_accel_parity.py
 
-# Opt-in live acceptance, with an existing provider key
+# NL compiler Tier-0, replay, wiring, and Builder Sprint 3 offline suites
+pytest -v -m "not live" tests/nl
+
+# Opt-in live acceptance & NL live evaluation suite, with an existing provider key
 pytest -v -m live
+pytest -v -m live_eval tests/nl/live/test_live_eval.py
 ```
 
 **Runtime & Test Hardening**: All Z3 solver paths (including `research/smt.py` and `verification/{smt_solver,smt_engine,concolic,spec}.py`) are strictly confined to the dedicated single-thread Z3 worker in `runtime/isolation.py` with traceback frame scrubbing and deferred cross-thread C-handle finalization (`tests/test_z3_thread_confinement.py`). `runtime/cabi_bridge.py` applies two lossless broad-system accelerations: bounded `(realpath, size, mtime_ns)` LRU memoization for `exported_symbols` (`nm -D`) and direct base-interpreter (`-I`) launch for the stdlib-only C-ABI runner subprocess (`tests/test_cabi_accel_parity.py`). `tests/conftest.py` isolates `INVAR_WORKSPACE_DIR`, `INVAR_CONFIG_PATH`, Hypothesis databases, and Rayon/BLAS thread counts per `pytest-xdist` worker.
@@ -376,7 +406,8 @@ invar-agent/
 │   ├── _native/
 │   │   ├── Cargo.toml
 │   │   └── src/                     # SciIR, Pratt parser, scope/SI checker, RFC 8785 JCS, kernel compiler, solvers (ODE/MC/FP/Sweep), GoI, HIN, adjoint, egg, HIS, Π
-│   ├── ir/                          # SciIR v2 schema, 3-pass staged synthesizer, prefix templates, JSON recovery, IHCG/JCS bridge, TotalBoundaryAdapter FSM, UAST lowering
+│   ├── ir/                          # SciIR v2 schema, unit_algebra, provenance, constants, forcing, JSON recovery, IHCG/JCS bridge, UAST lowering
+│   ├── nl/                          # Unified NL compiler (invar.intent.v1 contracts, normalize, expressions, structure, fidelity, repair, lower_sciir, builder_payload, frontend, prompts)
 │   ├── compiler/                    # hole_verifier.py (<= 50 KB AST safety, static loop bounds, MELL purity)
 │   ├── research/
 │   │   ├── state_machine.py         # Research loop and provider handling

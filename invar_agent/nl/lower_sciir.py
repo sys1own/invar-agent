@@ -273,7 +273,7 @@ def lower_to_sciir(
         s = next((x for x in blueprint.symbols if x.name == t), None)
         if s is None:
             continue
-        if s.role in ("auxiliary", "input_signal") and t in analysis.dynamic_deps:
+        if s.role in ("auxiliary", "input_signal", "output_metric") and t in analysis.dynamic_deps:
             let_targets.append(t)
         elif s.role in ("auxiliary", "input_signal", "output_metric"):
             obs_targets.append(t)
@@ -330,7 +330,7 @@ def lower_to_sciir(
 
         if s.role == "state":
             slot_role = SlotRole.STATE
-        elif s.role == "parameter":
+        elif s.role == "parameter" or (s.role == "input_signal" and s.name not in analysis.groups):
             slot_role = SlotRole.CONTROL_PARAM
         elif s.role == "constant":
             slot_role = SlotRole.CONSTANT
@@ -340,7 +340,7 @@ def lower_to_sciir(
             slot_role = SlotRole.DERIVED_OBSERVABLE
 
         bounds = IntervalBound(lo=lo, hi=hi) if (lo is not None and hi is not None) else None
-        if slot_role == SlotRole.CONTROL_PARAM and bounds is None and val is not None:
+        if slot_role in (SlotRole.CONTROL_PARAM, SlotRole.CONSTANT) and bounds is None and val is not None:
             bounds = IntervalBound(lo=val, hi=val)
 
         dvals: list[float] | None = None
@@ -358,12 +358,17 @@ def lower_to_sciir(
             exponents=[(f.numerator, f.denominator) for f in up.dim],
             unit_label=s.unit or "1",
         )
+        default_val = (
+            val
+            if val is not None
+            else (0.5 * (lo + hi) if (lo is not None and hi is not None) else 0.0)
+        )
         symbol_decls.append(
             SymbolDecl(
                 name=s.name,
                 role=slot_role,
                 dimension=dim_obj,
-                initial_or_default=val if val is not None else 0.0,
+                initial_or_default=default_val,
                 domain=bounds,
                 strictly_positive=(s.positivity == "positive"),
                 discrete_values=dvals,
@@ -689,8 +694,33 @@ def lower_to_sciir(
                 )
                 continue
 
-            lhs_text = render_for_sciir(cmp_node.lhs)
-            rhs_text = render_for_sciir(cmp_node.rhs)
+            def _render_obligation_side(node: Any) -> str:
+                from invar_agent.ir.expr_ast import Const as _Const
+                if isinstance(node, _Const):
+                    fr = node.as_fraction()
+                    n, d = fr.numerator, fr.denominator
+                    if d == 1:
+                        return str(n)
+                    # Exact terminating decimal iff denominator has only factors 2 and 5
+                    rem = d
+                    p2 = p5 = 0
+                    while rem % 2 == 0:
+                        rem //= 2
+                        p2 += 1
+                    while rem % 5 == 0:
+                        rem //= 5
+                        p5 += 1
+                    if rem == 1:
+                        k = max(p2, p5)
+                        scaled = abs(n) * (10**k // d)
+                        sign = "-" if n < 0 else ""
+                        s_val = str(scaled).rjust(k + 1, "0")
+                        dec = f"{s_val[:-k]}.{s_val[-k:]}".rstrip("0").rstrip(".")
+                        return f"{sign}{dec}"
+                return render_for_sciir(node)
+
+            lhs_text = _render_obligation_side(cmp_node.lhs)
+            rhs_text = _render_obligation_side(cmp_node.rhs)
 
             if claim_unit_parse is not None:
                 from invar_agent.ir.expr_ast import Sym as _Sym
@@ -758,14 +788,22 @@ def lower_to_sciir(
         return ResearchLoweringResult(ok=False, diagnostics=tuple(diags), blueprint_jcs=bp_jcs, blueprint_digest=bp_digest)
 
     # 7. Conservation pools & archetype config
+    sym_val_lookup = {s.name: s.value_expr.strip() for s in blueprint.symbols if s.value_expr.strip()}
+
+    def _pool_num(tok: str) -> float:
+        s_tok = tok.strip()
+        if s_tok in sym_val_lookup:
+            s_tok = sym_val_lookup[s_tok]
+        return float(Fraction(s_tok))
+
     pool_specs: list[ConservationPoolSpec] = []
     for p in blueprint.conservation_pools:
         pool_specs.append(
             ConservationPoolSpec(
                 pool_id=p.id,
                 member_states=list(p.members),
-                stoichiometry=[float(Fraction(c.strip())) for c in p.coefficients],
-                expected_total=float(Fraction(p.total_expr.strip())),
+                stoichiometry=[_pool_num(c) for c in p.coefficients],
+                expected_total=_pool_num(p.total_expr),
             )
         )
 

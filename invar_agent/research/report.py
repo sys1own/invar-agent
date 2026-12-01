@@ -160,11 +160,13 @@ def _fallback_variable_map(bp: ResearchBlueprint) -> Dict[str, int]:
 def render_meaningfulness_certificate(certificate, preserved=None) -> str:
     from .epistemic import TRUST_BOUNDARY, parse_run_certificate
     certificate = parse_run_certificate(certificate)
-    if getattr(certificate, "schema_version", "") == "computation_certificate.v1":
+    if getattr(certificate, "schema_version", "") in ("computation_certificate.v1", "computation_no_claim.v1"):
+        _v = getattr(certificate, "epistemic_verdict", None) or getattr(certificate, "verdict", None)
+        _v_str = _v.value if hasattr(_v, "value") else str(_v)
         lines = [
             "## Computation Certificate (Compute-Only)",
             "",
-            f"**Verdict:** `{certificate.verdict.value}`",
+            f"**Verdict:** `{_v_str}`",
             f"**BLAKE3 receipt:** `{certificate.blake3_receipt}`",
             "",
         ]

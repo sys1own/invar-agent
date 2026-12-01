@@ -355,28 +355,42 @@ def analyze_structure(
     """Run Passes 1, 3, 4, and 5 over a normalized `IntentBlueprint`."""
     diags: list[DiagnosticItem] = []
 
-    # Case-only duplicate symbol collision check (E_ALIAS_COLLISION)
-    lower_seen: dict[str, str] = {}
+    # Case-only duplicate symbol collision check (E_ALIAS_COLLISION).
+    # Allow an independent variable (e.g. time 't') to coexist with a different-case
+    # non-independent physical quantity (e.g. temperature 'T') since all backends are case-sensitive.
+    lower_seen: dict[str, tuple[str, str]] = {}
     for s in blueprint.symbols:
         lk = s.name.lower()
-        if lk in lower_seen and lower_seen[lk] != s.name:
+        if lk in lower_seen and lower_seen[lk][0] != s.name:
+            prev_name, prev_role = lower_seen[lk]
+            if (prev_role == "independent") != (s.role == "independent"):
+                continue
             diags.append(
                 DiagnosticItem(
                     error_code="E_ALIAS_COLLISION",
                     offending_collection="symbols",
                     offending_id=s.name,
-                    math_explanation=f"Case-only duplicate symbol names {lower_seen[lk]!r} and {s.name!r} are forbidden.",
-                    valid_options=[lower_seen[lk]],
+                    math_explanation=f"Case-only duplicate symbol names {prev_name!r} and {s.name!r} are forbidden.",
+                    valid_options=[prev_name],
                 )
             )
         else:
-            lower_seen[lk] = s.name
+            lower_seen[lk] = (s.name, s.role)
 
     sym_by_name = {s.name: s for s in blueprint.symbols}
     declared_names = frozenset(sym_by_name.keys())
     func_ids = frozenset(f.id for f in blueprint.functionals)
     eq_ids = frozenset(e.id for e in blueprint.equations)
-    all_ref_targets = declared_names | eq_ids | func_ids | frozenset(f.id for f in blueprint.families)
+    all_ref_targets = (
+        declared_names
+        | eq_ids
+        | func_ids
+        | frozenset(i.id for i in blueprint.intent_items)
+        | frozenset(f.id for f in blueprint.families)
+        | frozenset(p.id for p in blueprint.conservation_pools)
+        | frozenset(lf.id for lf in blueprint.builder_overlay.leaf_extensions)
+        | frozenset(lo.name for lo in blueprint.builder_overlay.leaf_outputs)
+    )
 
     # Validate domain bounds: both or neither (E_DOMAIN_UNBOUND)
     for s in blueprint.symbols:
@@ -473,17 +487,23 @@ def analyze_structure(
                         valid_options=[],
                     )
                 )
-        for pname in (*ov.input_ports, *ov.output_ports, *ov.sweep_parameters, *ov.calibration_targets):
-            if pname not in declared_names:
-                diags.append(
-                    DiagnosticItem(
-                        error_code="E_DANGLING_REFERENCE",
-                        offending_collection="builder_overlay",
-                        offending_id=pname,
-                        math_explanation=f"Builder overlay references undeclared symbol {pname!r}.",
-                        valid_options=[],
+        for field_name, plist in (
+            ("input_ports", ov.input_ports),
+            ("output_ports", ov.output_ports),
+            ("sweep_parameters", ov.sweep_parameters),
+            ("calibration_targets", ov.calibration_targets),
+        ):
+            for pname in plist:
+                if pname not in declared_names:
+                    diags.append(
+                        DiagnosticItem(
+                            error_code="E_DANGLING_REFERENCE",
+                            offending_collection="builder_overlay",
+                            offending_id=field_name,
+                            math_explanation=f"Builder overlay {field_name} references undeclared symbol {pname!r}.",
+                            valid_options=sorted(declared_names),
+                        )
                     )
-                )
         for db in ov.dataset_bindings:
             if "/" in db.file or "\\" in db.file or ":" in db.file:
                 diags.append(
@@ -495,7 +515,9 @@ def analyze_structure(
                         valid_options=[],
                     )
                 )
-            if db.symbol not in declared_names:
+            indep_var = blueprint.independent_var.strip()
+            valid_binding_syms = declared_names | ({indep_var} if indep_var else set())
+            if db.symbol not in valid_binding_syms:
                 diags.append(
                     DiagnosticItem(
                         error_code="E_DANGLING_REFERENCE",
@@ -892,11 +914,17 @@ def analyze_structure(
             if len(grp.parsed_rhs) == 1:
                 alg_subs[sp.Symbol(t)] = ast_to_sympy(grp.parsed_rhs[0].ast).subs(alg_subs)
 
+        def _resolve_pool_frac(expr_s: str) -> Fraction:
+            s_tok = expr_s.strip()
+            if s_tok in sym_by_name and sym_by_name[s_tok].value_expr.strip():
+                s_tok = sym_by_name[s_tok].value_expr.strip()
+            return Fraction(s_tok)
+
         for pool in blueprint.conservation_pools:
             try:
-                expected_total = Fraction(pool.total_expr.strip())
-                coeffs = [Fraction(c.strip()) for c in pool.coefficients]
-                init_vals = [Fraction(sym_by_name[m].value_expr.strip()) for m in pool.members]
+                expected_total = _resolve_pool_frac(pool.total_expr)
+                coeffs = [_resolve_pool_frac(c) for c in pool.coefficients]
+                init_vals = [_resolve_pool_frac(sym_by_name[m].value_expr) for m in pool.members]
             except (ValueError, KeyError) as exc:
                 diags.append(
                     DiagnosticItem(

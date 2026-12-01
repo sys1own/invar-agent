@@ -78,8 +78,12 @@ def compile_blueprint(
         )
 
     try:
-        # Refusal or clarification short-circuit (no mathematical lowering required)
-        if bp.feasibility_verdict in ("REFUSED_IMPOSSIBLE", "REFUSED_UNSUITABLE", "NEEDS_CLARIFICATION"):
+        # Refusal always short-circuits immediately; NEEDS_CLARIFICATION short-circuits when
+        # no formal model was produced (empty equations & families). If Stage 2 timidly set
+        # NEEDS_CLARIFICATION alongside a complete model, attempt full compilation and record
+        # any clarification_needed notes as non-blocking advisories (falling back to
+        # NEEDS_CLARIFICATION in frontend.py if compilation fails).
+        if bp.feasibility_verdict in ("REFUSED_IMPOSSIBLE", "REFUSED_UNSUITABLE"):
             return CompileResult(
                 ok=True,
                 mode=mode,
@@ -87,11 +91,23 @@ def compile_blueprint(
                 early_verdict=bp.feasibility_verdict,
                 clarification_questions=tuple(bp.clarification_needed[:3]),
             )
+        if bp.feasibility_verdict == "NEEDS_CLARIFICATION" and not bp.equations and not bp.families:
+            return CompileResult(
+                ok=True,
+                mode=mode,
+                blueprint=bp,
+                early_verdict="NEEDS_CLARIFICATION",
+                clarification_questions=tuple(bp.clarification_needed[:3]),
+            )
+        promoted_advisories: list[str] = []
+        if bp.feasibility_verdict == "NEEDS_CLARIFICATION" and (bp.equations or bp.families):
+            promoted_advisories.extend(bp.clarification_needed)
+            bp = bp.model_copy(update={"feasibility_verdict": "OPTIMAL_DIRECT"})
 
         # Line 1: Deterministic normalization
         norm = normalize_blueprint(bp, user_prompt=user_prompt)
         bp = norm.blueprint
-        advisories = list(norm.advisories)
+        advisories = list(promoted_advisories) + list(norm.advisories)
 
         # Passes 1, 3, 4, 5: Surface grammar, DAG, bipartite matching, regimes, archetype, pools
         struct = analyze_structure(bp, mode=mode, locked_symbols=locked_symbols)

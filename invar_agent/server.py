@@ -583,7 +583,15 @@ def _staged_llm_callable(state: ServerState):
 
 
 def _nl_llm_callable(state: ServerState):
-    """Structured multi-tier LLM callable for `invar_agent/nl/` (`INVAR_NL_ENGINE=v2|shadow`)."""
+    """Structured multi-tier LLM callable for `invar_agent/nl/` (`INVAR_NL_ENGINE=v2|shadow`).
+
+    Returns `None` when no API key is configured for a cloud provider so offline
+    LaTeX/Markdown ingestion and offline tests never attempt network calls.
+    """
+    _local_providers = {"ollama", "vllm", "lmstudio", "local", "openai_compat"}
+    if not (state.api_key or "").strip() and (state.provider or "").strip().lower() not in _local_providers:
+        return None
+
     from invar_agent.config import load_nl_routing_overrides, load_provider_capabilities_overrides
     from invar_agent.llm.structured import call_structured_llm
     from invar_agent.nl import sap_recover_for_structured

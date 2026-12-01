@@ -6,7 +6,7 @@ from typing import Literal
 
 EngineMode = Literal["legacy", "shadow", "v2"]
 
-DEFAULT_NL_ENGINE: EngineMode = "legacy"
+DEFAULT_NL_ENGINE: EngineMode = "v2"
 VALID_NL_ENGINES: frozenset[str] = frozenset({"legacy", "shadow", "v2"})
 
 

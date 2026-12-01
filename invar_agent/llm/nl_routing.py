@@ -23,9 +23,9 @@ class NLStageRoute:
 
 _DEFAULTS: dict[str, tuple[Tier, int, float, bool]] = {
     "nl_stage1": (Tier.REASONING, 8192, 0.2, True),
-    "nl_stage2": (Tier.FAST, 6144, 0.0, True),
-    "nl_stage2_reask": (Tier.FAST, 6144, 0.0, True),
-    "nl_repair_1": (Tier.FAST, 1024, 0.0, True),
+    "nl_stage2": (Tier.REASONING, 8192, 0.0, True),
+    "nl_stage2_reask": (Tier.REASONING, 8192, 0.0, True),
+    "nl_repair_1": (Tier.REASONING, 1536, 0.0, True),
     "nl_repair_2": (Tier.REASONING, 2048, 0.0, True),
 }
 

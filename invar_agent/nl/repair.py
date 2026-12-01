@@ -106,7 +106,22 @@ def build_diagnostic_slice(
                 allowed.add(f"equations:{oid}.rhs")
                 allowed.add(f"equations:{oid}.lhs")
                 allowed.add(f"equations:{oid}.regime_condition")
+            if d.error_code == "E_UNDEFINED_SYMBOL":
+                m_undef = re.search(
+                    r"(?:Undefined symbol|target symbol)\s+'([A-Za-z][A-Za-z0-9_]*)'",
+                    d.math_explanation,
+                )
+                if m_undef:
+                    allowed.add(f"symbols:{m_undef.group(1)}")
             eq = eq_by_id.get(oid)
+            if d.error_code in ("E_REGIME_OVERLAP", "E_OVERDETERMINED_SYSTEM") and eq is not None:
+                for other_eq in blueprint.equations:
+                    if other_eq.lhs == eq.lhs:
+                        ctx_eqs.add(other_eq.id)
+                        if other_eq.id not in locked_equation_ids:
+                            allowed.add(f"equations:{other_eq.id}")
+                            allowed.add(f"equations:{other_eq.id}.regime_condition")
+                            allowed.add(f"equations:{other_eq.id}.rhs")
             if eq is not None:
                 for tok in _IDENT_RE.findall(f"{eq.lhs} {eq.rhs} {eq.regime_condition}"):
                     if tok in sym_by_name:
@@ -125,7 +140,17 @@ def build_diagnostic_slice(
                     allowed.add(f"intent_items:{oid}.source_quote")
             elif oid != "root":
                 allowed.add(f"intent_items:{oid}")
-        elif col in ("assumptions_ledger", "conservation_pools", "functionals", "families", "analyses", "builder_overlay"):
+        elif col in (
+            "assumptions_ledger",
+            "conservation_pools",
+            "functionals",
+            "families",
+            "analyses",
+            "builder_overlay",
+            "dataset_bindings",
+            "leaf_extensions",
+            "leaf_outputs",
+        ):
             allowed.add(f"{col}:{oid}")
         elif col == "root":
             allowed.add(f"root:{oid}")
@@ -185,8 +210,26 @@ def apply_blueprint_patch(
         fld = op.field.strip()
         target_key = f"{col}:{tid}.{fld}" if fld else f"{col}:{tid}"
 
-        # Enforce allow list (exact field or whole-item target)
-        if target_key not in allow_set and f"{col}:{tid}" not in allow_set:
+        # Parse value_json strictly first so `add` on assumptions_ledger can be scoped by symbol_or_eq_ref
+        parsed_val: Any = None
+        if op.op != "remove":
+            try:
+                parsed_val = json.loads(op.value_json)
+            except json.JSONDecodeError as exc:
+                return PatchApplyResult(
+                    ok=False,
+                    blueprint=blueprint,
+                    error=f"INVALID_VALUE_JSON: {exc}",
+                )
+
+        # Enforce allow list (exact field, whole-item target, or assumptions_ledger add referencing an allowed symbol/eq)
+        ref_allowed = (
+            col == "assumptions_ledger"
+            and op.op == "add"
+            and isinstance(parsed_val, dict)
+            and f"assumptions_ledger:{parsed_val.get('symbol_or_eq_ref', '')}" in allow_set
+        )
+        if target_key not in allow_set and f"{col}:{tid}" not in allow_set and not ref_allowed:
             return PatchApplyResult(
                 ok=False,
                 blueprint=blueprint,
@@ -216,18 +259,6 @@ def apply_blueprint_patch(
                     error=f"CLAIM_LOCK_VIOLATION: HYPOTHESIS_CLAIM {tid!r} is locked",
                 )
 
-        # Parse value_json strictly
-        parsed_val: Any = None
-        if op.op != "remove":
-            try:
-                parsed_val = json.loads(op.value_json)
-            except json.JSONDecodeError as exc:
-                return PatchApplyResult(
-                    ok=False,
-                    blueprint=blueprint,
-                    error=f"INVALID_VALUE_JSON: {exc}",
-                )
-
         if col == "root":
             if op.op != "replace" or tid not in data:
                 return PatchApplyResult(ok=False, blueprint=blueprint, error=f"Invalid root field {tid!r}")
@@ -246,10 +277,24 @@ def apply_blueprint_patch(
             container = data[col]
 
         id_key = _COLLECTION_ID_KEY.get(col, "id")
+        def _coerce_str_fields(obj: Any) -> Any:
+            _STR_FIELDS = {
+                "value_expr", "domain_low", "domain_high", "unit", "description",
+                "lhs", "rhs", "solve_for", "regime_condition", "total_expr",
+                "window_low", "window_high", "predicate_expr", "source_quote",
+                "assumption_text", "justification", "symbol_or_eq_ref",
+            }
+            if isinstance(obj, dict):
+                return {
+                    k: (str(v) if k in _STR_FIELDS and isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+                    for k, v in obj.items()
+                }
+            return obj
+
         if op.op == "add":
             if not isinstance(parsed_val, dict):
                 return PatchApplyResult(ok=False, blueprint=blueprint, error="add requires a JSON object")
-            container.append(parsed_val)
+            container.append(_coerce_str_fields(parsed_val))
         elif op.op == "remove":
             new_c = [item for item in container if item.get(id_key) != tid]
             if len(new_c) == len(container):
@@ -258,12 +303,17 @@ def apply_blueprint_patch(
         elif op.op == "replace":
             matched = [item for item in container if item.get(id_key) == tid]
             if not matched:
+                if col == "assumptions_ledger" and isinstance(parsed_val, dict):
+                    container.append(_coerce_str_fields(parsed_val))
+                    continue
                 return PatchApplyResult(ok=False, blueprint=blueprint, error=f"Item {tid!r} not found in {col}")
             item = matched[0]
             if fld:
                 if fld not in item:
                     return PatchApplyResult(ok=False, blueprint=blueprint, error=f"Unknown field {fld!r} on {col}:{tid}")
                 before_val = item[fld]
+                if isinstance(before_val, str) and isinstance(parsed_val, (int, float)) and not isinstance(parsed_val, bool):
+                    parsed_val = str(parsed_val)
                 item[fld] = parsed_val
                 if col == "intent_items" and tid in claim_before_map:
                     drift_log.append({
@@ -276,7 +326,7 @@ def apply_blueprint_patch(
                 if not isinstance(parsed_val, dict):
                     return PatchApplyResult(ok=False, blueprint=blueprint, error="Whole-item replace requires a JSON object")
                 idx = container.index(item)
-                container[idx] = parsed_val
+                container[idx] = _coerce_str_fields(parsed_val)
 
     try:
         from invar_agent.nl.contracts import blueprint_from_wire

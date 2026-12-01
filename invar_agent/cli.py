@@ -148,7 +148,9 @@ def main(argv: list[str] | None = None) -> int:
                 from invar_agent.config import detect_llm_from_env
                 from invar_agent.llm.structured import call_structured_llm
 
-                prov, api_key = detect_llm_from_env()
+                det = detect_llm_from_env()
+                prov = det.get("provider") if isinstance(det, dict) else None
+                api_key = det.get("api_key") if isinstance(det, dict) else None
                 if prov and api_key:
                     async def _cli_nl_caller(stage, messages, schema):
                         return await asyncio.to_thread(
