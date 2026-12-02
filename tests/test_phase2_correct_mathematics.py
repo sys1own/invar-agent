@@ -32,7 +32,6 @@ from invar_agent.ir.lower_uast import (
     _render_expr_to_python,
     emit_python_kernel_from_sciir,
 )
-from invar_agent.ir.prompt_templates import PASS2_SYSTEM_BLOCK_A
 from invar_agent.ir.schema import (
     Archetype,
     EquationSpec,
@@ -266,7 +265,6 @@ def test_prompt_vocabulary_equals_gate_vocabulary():
     gate_vocab = set(formal_gate_vocabulary())
     assert prompt_vocab == gate_vocab - {"implies"}
     for fn in prompt_vocab:
-        assert f"`{fn}`" in PASS2_SYSTEM_BLOCK_A
         assert fn in formal_gate_arities()
 
     # Verify newly harmonized functions parse cleanly through the formal gate

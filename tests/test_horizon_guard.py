@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 
-from invar_agent.research.planner import (
+from invar_agent.research.blueprint_parse import (
     _kernel_reads_dt,
     _reconcile_time_horizon,
     program_has_temporal_equations,

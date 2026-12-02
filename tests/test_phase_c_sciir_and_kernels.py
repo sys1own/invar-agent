@@ -29,7 +29,6 @@ from invar_agent.ir.schema import (
 from invar_agent.research import meaningfulness as m
 from invar_agent.research.default_verification import _Kernel
 from invar_agent.research.expr_frontend import normalize_expression
-from invar_agent.research.ihcg_derivation import derive_ihcg_evidence
 from invar_agent.research.stochastic_equilibrium import _Roundoff
 from invar_agent.runtime.isolation import run_isolated_kernel_smoke, validate_kernel_ast_allowlist
 from invar_agent.schemas.research import ResearchBlueprint, VerificationContract
@@ -54,51 +53,7 @@ def test_equation_frontend_parity(raw: str, expected: str) -> None:
     assert res.canonical == expected
 
 
-# ── 2. BUG-002 NOTE Ledger Entries Never Sealed ─────────────────────────────
-
-def test_note_ledger_never_sealed() -> None:
-    bp = {
-        "blueprint_id": "note_test",
-        "title": "Note Test",
-        "research_prompt": "Test note filtering",
-        "falsifiable_hypothesis": "y > 0",
-        "variable_map": {"x": 0, "y": 1},
-        "contracts": [
-            {
-                "contract_id": "c1",
-                "target_backend": "cpp",
-                "initial_state": [1.0, 2.0],
-                "dt": 0.1,
-                "steps": 10,
-                "invariants": [{"variable_name": "y", "assertion": "state[1] > 0", "tolerance": 1e-6}],
-            }
-        ],
-    }
-    raw = {
-        "archetype": "PARAM_SWEEP",
-        "domain": {"x": [1.0, 2.0], "y": [0.0, 10.0]},
-        "evidence": {
-            "slots": [
-                {"symbol": "x", "slot_idx": 0, "si_dim": [0]*7, "role": "CONTROL_PARAM"},
-                {"symbol": "y", "slot_idx": 1, "si_dim": [0]*7, "role": "DERIVED_OBSERVABLE"},
-            ],
-            "equations": {"y": {"kind": "ALGEBRAIC", "expression": "2 * x", "si_dim": [0]*7}},
-            "obligations": [{"id": "h0", "expression": "y > 0", "obligation_class": "HYPOTHESIS_TARGET", "prompt_quote": "y > 0"}],
-            "environmental_assumptions": [],
-            "assumptions_ledger": [
-                {"kind": "NOTE", "symbol": "x", "statement": "informational note"},
-                {"kind": "GOVERNING_EQUATION", "symbol": "y", "statement": "y = 2*x"},
-            ],
-            "quantifier_mode": "FORALL",
-            "mechanism_parameters": ["x"],
-        },
-    }
-    derived = derive_ihcg_evidence("Test note filtering", bp, raw)
-    ledger = derived["evidence"].get("assumptions_ledger") or []
-    assert all(entry.get("kind") != "NOTE" for entry in ledger)
-
-
-# ── 3. BUG-007 All Running-Max Idioms Bind Cleanly ──────────────────────────
+# ── 2. BUG-007 All Running-Max Idioms Bind Cleanly ──────────────────────────
 
 @pytest.mark.parametrize(
     "peak_update",

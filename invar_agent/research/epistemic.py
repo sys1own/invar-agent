@@ -50,7 +50,7 @@ from .falsification import (MarginSpec, WitnessEvaluation, certify_phase_boundar
     run_mode2b_exhaustive_refutation)
 from .uniqueness import (CanonicalSignatureEngine, ReferenceRegistry,
     check_intra_vault_uniqueness, check_reference_nontriviality,
-    combine_uniqueness_audits, find_archived_duplicate, load_verified_vault_entries, si_error_budgets)
+    find_archived_duplicate, load_verified_vault_entries, si_error_budgets)
 
 
 TRUST_BOUNDARY = (

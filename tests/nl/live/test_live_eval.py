@@ -35,8 +35,7 @@ from invar_agent.builder.uast_models import BuilderProfile, ProgramKind
 from invar_agent.config import detect_llm_from_env
 from invar_agent.llm.structured import call_structured_llm
 from invar_agent.llm.telemetry import register_llm_telemetry_listener
-from invar_agent.research.nl_shadow import run_nl_shadow
-from invar_agent.research.planner import generate_plan_with_feasibility
+from invar_agent.research.plan import plan_research
 from invar_agent.research.state_machine import ResearchStateMachine
 from invar_agent.schemas.research import ResearchBlueprint
 from tests.fixtures.nl.golden_blueprints import (
@@ -49,7 +48,7 @@ from tests.fixtures.nl.golden_blueprints import (
 
 pytestmark = [pytest.mark.live, pytest.mark.live_eval]
 
-_LIVE_ROOT = Path("/tmp/invar_r6_verify")
+_LIVE_ROOT = Path(tempfile.gettempdir()) / "invar_lean_verify" / "live_eval"
 
 
 def _zip_export_invariant_counts(root: Path) -> dict[str, int]:
@@ -200,10 +199,9 @@ def _make_live_nl_caller(provider: str, api_key: str):
 
 @pytest.mark.asyncio
 @repeat_live_eval("test_live_lr1_and_lb1_verified_discovery_and_vault_builder")
-async def test_live_lr1_and_lb1_verified_discovery_and_vault_builder(monkeypatch) -> None:
+async def test_live_lr1_and_lb1_verified_discovery_and_vault_builder() -> None:
     """L-R1 (VERIFIED_DISCOVERY) -> Vault -> L-B1 (Vault-backed Builder build + fresh-unzip pytest)."""
     prov, key = _ensure_live_provider()
-    monkeypatch.setenv("INVAR_NL_ENGINE", "v2")
     caller = _make_live_nl_caller(prov, key)
 
     import uuid
@@ -215,9 +213,7 @@ async def test_live_lr1_and_lb1_verified_discovery_and_vault_builder(monkeypatch
         "and current I in [0.5, 5.0] A. "
         "Claim: there exists I in [0.5, 5.0] A such that P >= 50.0 W."
     )
-    plan = await generate_plan_with_feasibility(
-        prompt, llm_complete=lambda _q: "", nl_caller=caller, fallback=False
-    )
+    plan = await plan_research(prompt, nl_caller=caller)
     assert plan["source"] == "llm_nl_v2"
     assert plan["blueprint"] is not None, f"L-R1 failed to plan: {plan.get('feasibility')}"
     bp = ResearchBlueprint.model_validate(plan["blueprint"])
@@ -257,17 +253,14 @@ async def test_live_lr1_and_lb1_verified_discovery_and_vault_builder(monkeypatch
 
 @pytest.mark.asyncio
 @repeat_live_eval("test_live_lr2_trace2_verified_falsification_heal_zero")
-async def test_live_lr2_trace2_verified_falsification_heal_zero(monkeypatch) -> None:
-    """L-R2: Trace 2 piecewise adenylate -> VERIFIED_FALSIFICATION with heal_count == 0."""
+async def test_live_lr2_trace2_verified_falsification_heal_zero() -> None:
+    """L-R2: Trace 2 piecewise adenylate -> VERIFIED_FALSIFICATION with zero post-seal healing."""
     prov, key = _ensure_live_provider()
-    monkeypatch.setenv("INVAR_NL_ENGINE", "v2")
     caller = _make_live_nl_caller(prov, key)
 
     ws = _LIVE_ROOT / "lr2"
     ws.mkdir(parents=True, exist_ok=True)
-    plan = await generate_plan_with_feasibility(
-        TRACE2_PROMPT, llm_complete=lambda _q: "", nl_caller=caller, fallback=False
-    )
+    plan = await plan_research(TRACE2_PROMPT, nl_caller=caller)
     assert plan["source"] == "llm_nl_v2"
     assert plan["blueprint"] is not None
     bp = ResearchBlueprint.model_validate(plan["blueprint"])
@@ -276,22 +269,18 @@ async def test_live_lr2_trace2_verified_falsification_heal_zero(monkeypatch) -> 
     assert state.epistemic_verdict == "VERIFIED_FALSIFICATION", (
         f"L-R2 expected VERIFIED_FALSIFICATION, got {state.epistemic_verdict}"
     )
-    assert state.heal_count == 0
 
 
 @pytest.mark.asyncio
 @repeat_live_eval("test_live_lr3_trace1_compute_only_no_claim")
-async def test_live_lr3_trace1_compute_only_no_claim(monkeypatch) -> None:
+async def test_live_lr3_trace1_compute_only_no_claim() -> None:
     """L-R3: Trace 1 casual bioenergetics -> COMPUTED_NO_CLAIM (never VERIFIED_*), SHBT inactive."""
     prov, key = _ensure_live_provider()
-    monkeypatch.setenv("INVAR_NL_ENGINE", "v2")
     caller = _make_live_nl_caller(prov, key)
 
     ws = _LIVE_ROOT / "lr3"
     ws.mkdir(parents=True, exist_ok=True)
-    plan = await generate_plan_with_feasibility(
-        TRACE1_PROMPT, llm_complete=lambda _q: "", nl_caller=caller, fallback=False
-    )
+    plan = await plan_research(TRACE1_PROMPT, nl_caller=caller)
     assert plan["source"] == "llm_nl_v2"
     assert plan["blueprint"] is not None
     bp = ResearchBlueprint.model_validate(plan["blueprint"])
@@ -305,17 +294,14 @@ async def test_live_lr3_trace1_compute_only_no_claim(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 @repeat_live_eval("test_live_lr4_trace4_de_sitter_compute_only")
-async def test_live_lr4_trace4_de_sitter_compute_only(monkeypatch) -> None:
+async def test_live_lr4_trace4_de_sitter_compute_only() -> None:
     """L-R4: Trace 4 de Sitter -> COMPUTED_NO_CLAIM, SHBT inactive."""
     prov, key = _ensure_live_provider()
-    monkeypatch.setenv("INVAR_NL_ENGINE", "v2")
     caller = _make_live_nl_caller(prov, key)
 
     ws = _LIVE_ROOT / "lr4"
     ws.mkdir(parents=True, exist_ok=True)
-    plan = await generate_plan_with_feasibility(
-        TRACE4_PROMPT, llm_complete=lambda _q: "", nl_caller=caller, fallback=False
-    )
+    plan = await plan_research(TRACE4_PROMPT, nl_caller=caller)
     assert plan["source"] == "llm_nl_v2"
     assert plan["blueprint"] is not None
     bp = ResearchBlueprint.model_validate(plan["blueprint"])
@@ -325,28 +311,23 @@ async def test_live_lr4_trace4_de_sitter_compute_only(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 @repeat_live_eval("test_live_lr5_refusals_and_clarification")
-async def test_live_lr5_refusals_and_clarification(monkeypatch) -> None:
+async def test_live_lr5_refusals_and_clarification() -> None:
     """L-R5: REFUSED_UNSUITABLE, REFUSED_IMPOSSIBLE, and NEEDS_CLARIFICATION."""
     prov, key = _ensure_live_provider()
-    monkeypatch.setenv("INVAR_NL_ENGINE", "v2")
     caller = _make_live_nl_caller(prov, key)
 
     # 1. Unsuitable (non-scientific opinion)
-    r_uns = await generate_plan_with_feasibility(
+    r_uns = await plan_research(
         "Which classical composer wrote the best symphony of all time?",
-        llm_complete=lambda _q: "",
         nl_caller=caller,
-        fallback=False,
     )
     assert r_uns["blueprint"] is None
     assert r_uns["feasibility"].verdict.value in {"REFUSED_UNSUITABLE", "NEEDS_CLARIFICATION"}
 
     # 2. Contradictory constraints -> REFUSED_IMPOSSIBLE
-    r_imp = await generate_plan_with_feasibility(
+    r_imp = await plan_research(
         "Require temperature T >= 400 K and simultaneously T <= 250 K. Compute P = n * R_gas * T / V.",
-        llm_complete=lambda _q: "",
         nl_caller=caller,
-        fallback=False,
     )
     assert r_imp["blueprint"] is None
     assert r_imp["feasibility"].verdict.value == "REFUSED_IMPOSSIBLE"
@@ -354,10 +335,9 @@ async def test_live_lr5_refusals_and_clarification(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 @repeat_live_eval("test_live_lb2_colebrook_root_find_builder")
-async def test_live_lb2_colebrook_root_find_builder(monkeypatch) -> None:
+async def test_live_lb2_colebrook_root_find_builder() -> None:
     """L-B2: Trace 3a Colebrook-White RootFind prose -> Builder build + parity."""
     prov, key = _ensure_live_provider()
-    monkeypatch.setenv("INVAR_NL_ENGINE", "v2")
     caller = _make_live_nl_caller(prov, key)
 
     ws = _LIVE_ROOT / "lb2"
@@ -384,10 +364,9 @@ async def test_live_lb2_colebrook_root_find_builder(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 @repeat_live_eval("test_live_lb3_butterworth_discrete_builder")
-async def test_live_lb3_butterworth_discrete_builder(monkeypatch) -> None:
+async def test_live_lb3_butterworth_discrete_builder() -> None:
     """L-B3: Trace 3b Butterworth DiscreteTimeSystem prose -> Builder build + Rust/C++ parity."""
     prov, key = _ensure_live_provider()
-    monkeypatch.setenv("INVAR_NL_ENGINE", "v2")
     caller = _make_live_nl_caller(prov, key)
 
     ws = _LIVE_ROOT / "lb3"
@@ -413,24 +392,13 @@ async def test_live_lb3_butterworth_discrete_builder(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_live_shadow_diff_and_concurrency(monkeypatch) -> None:
-    """Part C: Shadow diff artifact + concurrent overlapping runs on a shared workspace."""
+async def test_live_concurrency() -> None:
+    """Part C: Concurrent overlapping runs on a shared workspace."""
     prov, key = _ensure_live_provider()
-    monkeypatch.setenv("INVAR_NL_ENGINE", "v2")
     caller = _make_live_nl_caller(prov, key)
 
-    ws = _LIVE_ROOT / "concurrency_shadow"
+    ws = _LIVE_ROOT / "concurrency"
     ws.mkdir(parents=True, exist_ok=True)
-
-    # Shadow diff check
-    shadow_path = await run_nl_shadow(
-        question=TRACE1_PROMPT,
-        legacy_result={"source": "legacy", "blueprint": None},
-        nl_caller=caller,
-        workspace_root=ws,
-        run_uid="live_shadow_1",
-    )
-    assert shadow_path is not None and shadow_path.exists()
 
     # 3 overlapping Research plans concurrently on shared workspace
     prompts = [
@@ -438,12 +406,7 @@ async def test_live_shadow_diff_and_concurrency(monkeypatch) -> None:
         "Model simple harmonic motion d(x)/dt = v and d(v)/dt = -omega^2 * x with x(0) = 1.0 m, v(0) = 0.0 m/s, omega = 2.0 1/s over t in [0, 5] s. Compute x(5).",
         "Compute Joule heating power P = I^2 * R for fixed R = 10.0 ohm and I = 2.5 A.",
     ]
-    results = await asyncio.gather(
-        *(
-            generate_plan_with_feasibility(p, llm_complete=lambda _q: "", nl_caller=caller, fallback=False)
-            for p in prompts
-        )
-    )
+    results = await asyncio.gather(*(plan_research(p, nl_caller=caller) for p in prompts))
     bp_ids = [r["blueprint"].blueprint_id for r in results if r.get("blueprint") is not None]
     assert len(bp_ids) == 3 and len(set(bp_ids)) == 3, f"Expected 3 distinct blueprints, got {bp_ids}"
 

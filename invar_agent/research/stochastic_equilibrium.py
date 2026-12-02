@@ -12,7 +12,7 @@ import numpy as np
 import sympy as sp
 
 from invar_agent import _native
-from ..healing.deterministic_ast import _intrinsic_defs, instrument_purity, purity_audit_from_diag
+from .kernel_purity import intrinsic_defs as _intrinsic_defs, instrument_purity, purity_audit_from_diag
 from ..runtime.cabi_bridge import KernelExecutionError
 from . import meaningfulness as m
 from .accretion import code_hash

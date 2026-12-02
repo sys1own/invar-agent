@@ -39,7 +39,7 @@ from invar_agent.research.state_machine import (
     validate_blueprint_grounding,
 )
 from invar_agent.research.vault import ResearchVaultManager
-from invar_agent.context_compactor import build_research_vault_context
+from invar_agent.research.vault_context import build_research_vault_context
 from invar_agent.schemas.research import (
     ResearchBlueprint,
     StructuredResearchEvidence,
@@ -407,12 +407,3 @@ async def test_end_to_end_evidence_grounded_vault_commit(tmp_path):
     assert isinstance(warnings, list)
 
 
-def test_planner_prompts_request_concise_2_to_4_term_queries():
-    from invar_agent.research.planner import PLANNER_PROMPT
-    import invar_agent.research.planner as planner_mod
-    prompts = [PLANNER_PROMPT]
-    src = Path(planner_mod.__file__).read_text(encoding="utf-8")
-    # Both planner prompt variants demand concise keyword queries, never sentences.
-    assert "2-4 terms" in src
-    assert "NEVER full sentences" in src or "no full sentences" in src
-    assert "vs" in src and "versus" in src  # filler words explicitly banned

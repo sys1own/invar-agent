@@ -1,11 +1,9 @@
 """Typed claim records, span verification, and sound SMT contradiction detection (UPG-002, UPG-003)."""
 from __future__ import annotations
 
-import ast
 from enum import Enum
 from fractions import Fraction
 import re
-import unicodedata
 from typing import Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -293,19 +291,18 @@ import ast as _ast
 import copy as _copy
 import hmac as _hmac
 import json as _json
-import re as _re
 from typing import Any as _Any, Mapping as _Mapping, Sequence as _Sequence
 
 from invar_agent.ir.provenance import (
-    QuantitativeClause,
-    _CLAUSE_BREAK,
-    _NUM_TOKEN_RE,
-    _QUANT_PHRASE_RE,
+    QuantitativeClause as QuantitativeClause,  # noqa: F401
+    _CLAUSE_BREAK as _CLAUSE_BREAK,  # noqa: F401
+    _NUM_TOKEN_RE as _NUM_TOKEN_RE,  # noqa: F401
+    _QUANT_PHRASE_RE as _QUANT_PHRASE_RE,  # noqa: F401
     _TEMPORAL_SCOPE,
-    _TRAJECTORY_FUNCTIONALS,
+    _TRAJECTORY_FUNCTIONALS as _TRAJECTORY_FUNCTIONALS,  # noqa: F401
     _uses_trajectory_functional,
-    check_bound_temporal_scope,
-    enforce_role_admissibility,
+    check_bound_temporal_scope as check_bound_temporal_scope,  # noqa: F401
+    enforce_role_admissibility as enforce_role_admissibility,  # noqa: F401
     scan_quantitative_clauses,
 )
 

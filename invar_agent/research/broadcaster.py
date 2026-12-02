@@ -358,7 +358,7 @@ class ResearchRunManager:
 
         import contextvars
         from ..llm.telemetry import _ACTIVE_SESSION
-        from .formalization import _FORMALIZATION_ATTEMPT_SINK
+        from .plan_errors import FORMALIZATION_ATTEMPT_SINK as _FORMALIZATION_ATTEMPT_SINK
 
         ctx = contextvars.copy_context()
 

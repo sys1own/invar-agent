@@ -26,7 +26,7 @@ from .forcing import apply_forcing, forcing_grid, merge_segment_result
 from .epistemic import ExecutionEvidence
 from .evolution import _SymbolicKernel
 from .falsification import MarginSpec, WitnessEvaluation, _claim_margin, _model_constraints, _is_formula, _ExactTranslator
-from ..healing.deterministic_ast import instrument_purity, purity_audit_from_diag, _SAFE_DIV_SRC
+from .kernel_purity import instrument_purity, purity_audit_from_diag, SAFE_DIV_SRC as _SAFE_DIV_SRC
 from ..runtime.cabi_bridge import KernelExecutionError
 
 

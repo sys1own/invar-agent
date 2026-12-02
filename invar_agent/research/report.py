@@ -9,7 +9,7 @@ report can never invent values.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 from ..latex_normalizer import format_contract_constraint_math, normalize_report_latex
 from ..schemas.research import ResearchBlueprint, SimulationResult

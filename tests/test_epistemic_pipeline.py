@@ -7,7 +7,7 @@ from invar_agent.builder.ingestion.pipeline import seal_ir
 from invar_agent.builder.ingestion.schemas import CanonicalResearchIR
 from invar_agent.builder.ingestion.vault_adapter import load_vault_bundle
 from invar_agent.builder.research_bridge import compile_research_build_packet, validate_research_ir
-from invar_agent.healing.deterministic_ast import assert_sealed_observables, instrument_purity, purity_audit_from_diag
+from invar_agent.research.kernel_purity import assert_sealed_observables, instrument_purity, purity_audit_from_diag
 from invar_agent.research import meaningfulness as m
 from invar_agent.research import uniqueness as u
 from invar_agent.research.epistemic import ExecutionEvidence, incomplete_certificate, parse_run_certificate

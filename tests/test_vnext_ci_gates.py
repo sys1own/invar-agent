@@ -176,36 +176,6 @@ def test_ci_gate_clopper_pearson_and_lyapunov_non_normal():
     assert cert["tier_used"] == "TIER2_LYAPUNOV_CHOLESKY"
 
 
-def test_ci_gate_staged_synthesizer_whitespace_retry_and_micro_repair():
-    table, bad_body = _make_sample_ode_ir(inject_observable_in_rhs=True)
-    responses = iter(
-        [
-            "   \n  ",  # DeepSeek U+0020 whitespace-only stall on Pass 1 -> must retry!
-            table.model_dump_json(),
-            bad_body.model_dump_json(),  # Pass 2 violates Chk-ODE-RHS
-            json.dumps(
-                {
-                    "rationale": "Removed DERIVED_OBSERVABLE ratio_CA from dA/dt.",
-                    "target_kind": "dynamics_or_residuals",
-                    "target_name": "A",
-                    "expr_text": "-J_net",
-                }
-            ),
-        ]
-    )
-
-    async def fake_llm(messages, max_tokens, tier):
-        return next(responses)
-
-    synth = StagedSciIRSynthesizer(fake_llm)
-    res = asyncio.run(synth.synthesize("Reversible A + B <-> C kinetics"))
-    assert res.ok is True
-    assert res.whitespace_retries == 1
-    assert res.micro_repairs_used == 1
-    assert res.sealed is not None
-    assert len(res.sealed.sciir_commitment_blake3) == 64
-
-
 def test_ci_gate_total_boundary_adapter_zero_500_502():
     budget = LyapunovBudget()
     assert budget.measure() == (2, 2, 2)

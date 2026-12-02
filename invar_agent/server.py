@@ -15,7 +15,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -31,22 +31,13 @@ from invar_agent.config import (
     resolve_project_workspace,
     resolve_tier_model,
 )
-from invar_agent.contracts import AgentStateStage, ASTSurgicalPatch, TaskWavefrontNode
-from invar_agent.core.agent import AgentRunReport, VerifiedAutonomousAgent
-from invar_agent.copilot.agent import CopilotAgent
-from invar_agent.export.exporter import ExportEngine
 from invar_agent.llm.errors import LLMProviderError, get_last_llm_error, record_llm_error
 from invar_agent.llm.validate import validate_provider
-from invar_agent.orchestrator.router import CognitiveModelRouter, TokenBudgetGuardrail
+from invar_agent.research.blueprint_parse import parse_blueprint
 from invar_agent.research.broadcaster import ResearchEventBroadcaster, ResearchRunManager
-from invar_agent.research.planner import (
-    generate_expert_research_prompt,
-    generate_plan_with_feasibility,
-    parse_blueprint,
-)
+from invar_agent.research.plan import ProviderUnconfigured, plan_research
 from invar_agent.research.search import LiteratureSearchClient
 from invar_agent.schemas.research import ResearchBlueprint
-from invar_agent.terminal import TerminalSession, TerminalSessionManager
 
 logger = logging.getLogger(__name__)
 
@@ -54,46 +45,14 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 # SSE keep-alive interval (seconds) for the research stream: emits a `: keep-alive`
 # comment whenever no event has been published for this long, keeping browsers and
-# proxies alive during multi-minute Tier-2 LLM re-synthesis calls.
+# proxies alive during multi-minute Tier-2 LLM calls.
 RESEARCH_SSE_HEARTBEAT = 15.0
-
-
-class IngestRequest(BaseModel):
-    path: Optional[str] = None
-    objective: Optional[str] = None
-
-
-class ExecuteRequest(BaseModel):
-    objective: str = ""
-    nodes: list[dict[str, Any]] = Field(default_factory=list)
-    patches_by_node: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
-    sandbox_cmd: Optional[list[str]] = None
-
-
-class RollbackRequest(BaseModel):
-    tx_id: str = ""
-    run_id: Optional[str] = None
 
 
 class ConfigRequest(BaseModel):
     provider: str = "gemini"
     api_key: str = ""
     tier_overrides: dict[str, str] = Field(default_factory=dict)
-
-
-class CopilotChatRequest(BaseModel):
-    message: str = ""
-    history: list[dict[str, Any]] = Field(default_factory=list)
-    # Explicitly attached Research Vault items (@research:<id> chips).
-    attached_research_ids: list[str] = Field(default_factory=list)
-
-
-class CopilotRunBuildRequest(BaseModel):
-    prompt: str = ""
-    # Research Vault runs bound to this Direct-Mode build (Research-to-Builder
-    # Bridge); @research:<id> tokens in the prompt are resolved too.
-    attached_research_ids: list[str] = Field(default_factory=list)
-    execution_mode: str = "direct"
 
 
 class ResearchUploadFile(BaseModel):
@@ -118,11 +77,6 @@ class ResearchPlanRequest(BaseModel):
     attached_research_ids: list[str] = Field(default_factory=list)
 
 
-class ResearchPlanPromptRequest(BaseModel):
-    question: str = Field(min_length=3, max_length=4000)
-    attached_research_ids: list[str] = Field(default_factory=list)
-
-
 class ResearchRunRequest(BaseModel):
     question: str = Field(min_length=3, max_length=8000)
     attached_research_ids: list[str] = Field(default_factory=list)
@@ -141,17 +95,12 @@ class ResearchActionRequest(BaseModel):
 
 
 class ServerState:
-    """Thread-safe server state: workspace, agent, latest run, overlay txs."""
+    """Thread-safe server state: workspace, LLM config, and research manager."""
 
     def __init__(self, workspace_root: str | Path | None, provider_override: Optional[str] = None) -> None:
         self.lock = threading.Lock()
         self.workspace_root = resolve_project_workspace(workspace_root)
         self.project_workspace_dir = self.workspace_root
-        self.agent: Optional[VerifiedAutonomousAgent] = None
-        self.router = CognitiveModelRouter(budget_guardrail=TokenBudgetGuardrail())
-        self.last_report: Optional[AgentRunReport] = None
-        self.last_ingest: dict[str, Any] = {}
-        self.uploaded_zips: dict[str, Path] = {}
         self.api_key: str = ""
         self.provider: str = "gemini"
         self.tier_overrides: dict[str, str] = {}
@@ -160,7 +109,6 @@ class ServerState:
         # Models auto-picked by live validation; they only replace factory
         # defaults, never env/file/explicit overrides.
         self.auto_tier_models: dict[str, str] = {}
-        self.copilot: Optional[CopilotAgent] = None
         self.research_broadcaster = ResearchEventBroadcaster()
         self.research_manager: Optional[ResearchRunManager] = None
         self.background_tasks: set[asyncio.Task[Any]] = set()
@@ -188,8 +136,6 @@ class ServerState:
         elif persisted.get("api_key"):
             self.api_key, self.key_source = persisted["api_key"], "file"
         self.provider = provider
-        if self.api_key:
-            self.router.set_api_key(self.api_key)
 
     def effective_tier_overrides(self) -> dict[str, str]:
         """Explicit overrides plus auto-picked models for tiers on factory defaults."""
@@ -219,84 +165,11 @@ class ServerState:
                 for tier, model in (tier_overrides or {}).items()
                 if isinstance(model, str) and model.strip()
             }
-            if self.router is not None:
-                self.router.set_api_key(self.api_key)
-            # Rebuild the agent/copilot so LLM clients pick up the new key.
-            self.agent = None
-            self.copilot = None
-
-    def _new_agent(self, root: Path) -> VerifiedAutonomousAgent:
-        # LLM call rationale: the builder performs code generation, repair, and
-        # SMT-guided synthesis, so it defaults to Tier.REASONING (pro model).
-        # No client is pre-built here: each healer resolves its own tier-bound
-        # client lazily (FAST for Tier-1 surgical repair, REASONING for Tier-2
-        # architectural repair) so a single pre-resolved client cannot bypass tiers.
-        return VerifiedAutonomousAgent(
-            root,
-            router=self.router,
-            llm_provider=self.provider if self.api_key else None,
-            llm_api_key=self.api_key or None,
-            llm_tier_overrides=self.effective_tier_overrides(),
-        )
-
-    def ensure_agent(self) -> VerifiedAutonomousAgent:
-        with self.lock:
-            if self.agent is None:
-                self.agent = self._new_agent(self.workspace_root)
-            return self.agent
 
     def ensure_research_manager(self) -> ResearchRunManager:
-        """Research manager with Tier-2 REASONING / Tier-1 FAST planners."""
+        """Research manager with literature search client and v2 NL caller."""
         with self.lock:
             if self.research_manager is None:
-
-                async def _planner(question: str, tier: Tier = Tier.REASONING,
-                                   max_tokens: int = 16384):
-                    from invar_agent.llm.clients import get_llm_client
-                    from invar_agent.llm.deepseek import DeepSeekChatClient
-
-                    client = get_llm_client(
-                        provider=self.provider, tier=tier,
-                        api_key=self.api_key or None,
-                        override=self.effective_tier_overrides().get(tier.value),
-                    )
-                    if client is None:
-                        return None
-                    kwargs: Dict[str, Any] = {}
-                    if isinstance(client, DeepSeekChatClient):
-                        kwargs["thinking"] = False
-                    resp = await asyncio.to_thread(
-                        client.complete, question,
-                        max_tokens=max_tokens, temperature=0.2, **kwargs)
-                    content = resp.content if resp else None
-                    if not (content or "").strip() and tier == Tier.REASONING:
-                        fast_client = get_llm_client(
-                            provider=self.provider, tier=Tier.FAST,
-                            api_key=self.api_key or None,
-                            override=self.effective_tier_overrides().get(Tier.FAST.value),
-                        )
-                        if fast_client is not None:
-                            fast_kw: Dict[str, Any] = {}
-                            if isinstance(fast_client, DeepSeekChatClient):
-                                fast_kw["thinking"] = False
-                            resp_fast = await asyncio.to_thread(
-                                fast_client.complete, question,
-                                max_tokens=8192, temperature=0.2, **fast_kw)
-                            content = resp_fast.content if resp_fast else None
-                    return content
-
-                async def _reasoning_planner(question: str):
-                    return await _planner(question, Tier.REASONING, 16384)
-
-                async def _fast_planner(question: str):
-                    # Tier-1 FAST: query formulation + accretive stage synthesis.
-                    return await _planner(question, Tier.FAST, 8192)
-
-                # Literature search is LIVE by default in the server/CLI.
-                # Offline only when explicitly requested: INVAR_OFFLINE=1, or
-                # under pytest without INVAR_RESEARCH_SEARCH_LIVE=1 (keeps
-                # unit tests hermetic; live literature tests opt in).
-                import os
                 offline = os.environ.get("INVAR_OFFLINE") == "1" or (
                     "PYTEST_CURRENT_TEST" in os.environ
                     and os.environ.get("INVAR_RESEARCH_SEARCH_LIVE") != "1")
@@ -306,54 +179,9 @@ class ServerState:
 
                 self.research_manager = ResearchRunManager(
                     self.workspace_root, self.research_broadcaster,
-                    llm_planner=_reasoning_planner, llm_fast=_fast_planner,
                     search_client=search_client,
                     nl_caller=_nl_llm_callable(self))
             return self.research_manager
-
-    def _new_copilot(self, root: Path) -> CopilotAgent:
-        # LLM call rationale: copilot chat is a lightweight planning task,
-        # so CopilotAgent routes every LLM call through Tier.FAST.
-        return CopilotAgent(
-            root,
-            provider=self.provider,
-            api_key=self.api_key,
-            tier_overrides=self.effective_tier_overrides(),
-        )
-
-    def ensure_copilot(self) -> CopilotAgent:
-        with self.lock:
-            if self.copilot is None or self.copilot.workspace_path != self.workspace_root:
-                self.copilot = self._new_copilot(self.workspace_root)
-            return self.copilot
-
-    def ingest_path(self, path: str) -> dict[str, Any]:
-        root = Path(path)
-        if not root.exists():
-            raise HTTPException(status_code=404, detail=f"workspace path not found: {path}")
-        with self.lock:
-            self.workspace_root = root
-            self.agent = self._new_agent(root)
-            self.copilot = None
-            self.last_ingest = self.agent.ingest_workspace()
-            return self.last_ingest
-
-    def ingest_zip_bytes(self, data: bytes, filename: str = "workspace.zip") -> dict[str, Any]:
-        import tempfile
-
-        tmp = Path(tempfile.mkdtemp(prefix="invar-upload-")) / filename
-        tmp.write_bytes(data)
-        from invar_agent.context.bundle_repo import WorkspaceIngestor
-
-        report = WorkspaceIngestor(tmp.parent).ingest_zip(tmp, dest=tmp.parent / "extracted")
-        root = Path(report.workspace_root)
-        with self.lock:
-            self.workspace_root = root
-            self.agent = self._new_agent(root)
-            self.copilot = None
-            self.last_ingest = self.agent.ingest_workspace()
-            self.uploaded_zips[filename] = root
-            return self.last_ingest
 
 
 _STATE: Optional[ServerState] = None
@@ -492,98 +320,8 @@ def _native_status() -> dict[str, Any]:
     return status
 
 
-async def _plan_llm_callable(state: ServerState, question: str,
-                             max_tokens: int = 8192):
-    """Bounded Tier-1 FAST call for plan/prompt synthesis.
-
-    Planning must stay fast (~10-60s): the Tier-2 reasoning model was observed
-    taking 5-10 minutes (thinking budget exhaustion + retries) on planning
-    prompts, so feasibility + blueprint/expert-prompt synthesis runs on the
-    FAST tier with a bounded output budget. Deep domain reasoning still
-    happens inside the verified sandbox, not in the planner.
-    """
-    from invar_agent.config import Tier
-    from invar_agent.llm.clients import get_llm_client
-
-    client = get_llm_client(
-        provider=state.provider, tier=Tier.FAST,
-        api_key=state.api_key or None,
-        override=state.effective_tier_overrides().get(Tier.FAST.value),
-    )
-    if client is None:
-        return None
-    from invar_agent.llm.deepseek import DeepSeekChatClient
-    kwargs: Dict[str, Any] = {}
-    if isinstance(client, DeepSeekChatClient):
-        # Thinking mode would consume the whole planning budget on reasoning;
-        # always use strict JSON mode for planning/formalization (ARCH-008 / BUG-022).
-        kwargs["thinking"] = False
-        if "json" in (question or "").lower():
-            kwargs["json_object"] = True
-    resp = await asyncio.to_thread(client.complete, question,
-                                   max_tokens=max_tokens, temperature=0.2, **kwargs)
-    return resp.content if resp else None
-
-
-def _staged_llm_callable(state: ServerState):
-    """R2-ARCH-001: Strict-JSON staged LLM callable for `StagedSciIRSynthesizer`.
-
-    Uses `DeepSeekChatClient.generate_structured()` when available, with automatic
-    escalation from Tier.FAST (`deepseek-flash`) to Tier.REASONING (`deepseek-v4-pro`)
-    on Pass-2 retries (`thinking=False`).
-    """
-    from invar_agent.config import Tier
-    from invar_agent.llm.clients import get_llm_client
-    from invar_agent.llm.deepseek import DeepSeekChatClient
-    from invar_agent.llm.telemetry import llm_call_context
-
-    pass2_calls = {"n": 0}
-
-    async def _call(messages: List[Dict[str, str]], max_tokens: int, tier: str) -> str:
-        use_tier = Tier.FAST
-        phase = "sciir_pass1" if tier == "fast" and max_tokens > 1024 else (
-            "sciir_pass3_micro_repair" if tier == "fast" else "sciir_pass2"
-        )
-        if tier == "reasoning":
-            pass2_calls["n"] += 1
-            # Escalate to Tier.REASONING on Pass-2 retry (fingerprint/parse escalation)
-            if pass2_calls["n"] >= 2:
-                use_tier = Tier.REASONING
-        client = get_llm_client(
-            provider=state.provider,
-            tier=use_tier,
-            api_key=state.api_key or None,
-            override=state.effective_tier_overrides().get(use_tier.value),
-        )
-        if client is None:
-            raise RuntimeError("No LLM client configured for staged SciIR synthesis")
-        with llm_call_context(phase, attempt=max(1, pass2_calls["n"])):
-            if isinstance(client, DeepSeekChatClient):
-                # Production caller of DeepSeekChatClient.generate_structured() (R2-ARCH-001 / ARCH-008)
-                data = await asyncio.to_thread(
-                    client.generate_structured,
-                    None,
-                    messages,
-                    max_tokens=max_tokens,
-                    thinking=False,
-                )
-                return json.dumps(data, ensure_ascii=False)
-            prompt_text = "\n\n".join(
-                f"[{m.get('role', 'user').upper()}]\n{m.get('content', '')}" for m in messages
-            )
-            resp = await asyncio.to_thread(
-                client.complete,
-                prompt_text,
-                max_tokens=max_tokens,
-                temperature=0.1,
-            )
-            return resp.content if resp else ""
-
-    return _call
-
-
 def _nl_llm_callable(state: ServerState):
-    """Structured multi-tier LLM callable for `invar_agent/nl/` (`INVAR_NL_ENGINE=v2|shadow`).
+    """Structured multi-tier LLM callable for `invar_agent/nl/` (single v2 path).
 
     Returns `None` when no API key is configured for a cloud provider so offline
     LaTeX/Markdown ingestion and offline tests never attempt network calls.
@@ -658,76 +396,17 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
             raise HTTPException(503, 'Install invar-agent[ingest,scientific] to enable Builder Studio')
     app.state.builder_service = builder_service
     app.state.invar_state = state
-    terminal_manager = TerminalSessionManager(state.workspace_root)
-    app.state.terminal_manager = terminal_manager
 
     @app.on_event("shutdown")
-    async def _close_terminal_sessions() -> None:  # pragma: no cover - server stop
+    async def _shutdown_services() -> None:  # pragma: no cover - server stop
         from invar_agent.runtime.isolation import shutdown_z3_executor
 
         try:
-            terminal_manager.close_all()
             if builder_service is not None:
                 builder_service.close()
         finally:
             if not await asyncio.to_thread(shutdown_z3_executor):
                 logger.warning("Z3 executor did not stop within the shutdown deadline")
-
-    async def _terminal_pump(websocket: WebSocket, session: TerminalSession) -> None:
-        """Forward PTY output to the client as UTF-8 text frames (xterm-safe)."""
-        import codecs
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        try:
-            async for chunk in session.read_chunks():
-                await websocket.send_text(decoder.decode(chunk))
-            tail = decoder.decode(b"", final=True)
-            if tail:
-                await websocket.send_text(tail)
-        except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
-            pass
-
-    @app.websocket("/api/v1/terminal/ws")
-    async def terminal_ws(websocket: WebSocket) -> None:
-        """Embedded workspace terminal: one PTY shell per connection."""
-        await websocket.accept()
-        session = terminal_manager.create_session()
-        reader_task = asyncio.create_task(_terminal_pump(websocket, session))
-        try:
-            while True:
-                message = await websocket.receive()
-                if message.get("type") == "websocket.disconnect":
-                    break
-                text = message.get("text")
-                data = message.get("bytes")
-                if isinstance(text, str) and text.lstrip().startswith('{"type"'):
-                    # Control message (e.g. xterm fit sync); tolerate JSON
-                    # whitespace variants from any client.
-                    try:
-                        payload = json.loads(text)
-                    except json.JSONDecodeError:
-                        payload = None
-                    if isinstance(payload, dict) and payload.get("type") == "resize":
-                        try:
-                            session.resize(int(payload.get("cols", 80)),
-                                           int(payload.get("rows", 24)))
-                        except (TypeError, ValueError):
-                            pass
-                    continue
-                if text is not None:
-                    session.write(text.encode("utf-8"))
-                elif data:
-                    session.write(bytes(data))
-        except WebSocketDisconnect:
-            pass
-        finally:
-            reader_task.cancel()
-            try:
-                await asyncio.gather(reader_task, return_exceptions=True)
-            finally:
-                try:
-                    session.close()
-                finally:
-                    terminal_manager.release(session)
 
     @app.get("/")
     def index() -> FileResponse:
@@ -747,34 +426,11 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
             "kernel": "invar-agent",
             "version": "0.1.0",
             "native_core": _native_status(),
-            "native_core_status": "ACTIVE: PyO3 _native" if _native_status()["available"] else "FALLBACK: pure Python",
-            "tier0_reflex_latency": "< 1.5 ms | 0 Tokens",
-            "holographic_boundary_register": {
-                "algorithm": "BLAKE3 256-bit",
-                "digest": (state.last_ingest or {}).get("boundary_digest", ""),
-            },
-            "current_stage": state.agent.current_stage.value if state.agent else AgentStateStage.INGEST.value,
-            "router_budget": {
-                "max_pro_tokens": state.router.budget.max_pro_tokens,
-                "max_flash_tokens": state.router.budget.max_flash_tokens,
-                "used_pro_tokens": state.router.budget.used_pro_tokens,
-                "used_flash_tokens": state.router.budget.used_flash_tokens,
-            },
+            "native_core_status": "ACTIVE: PyO3 _native" if _native_status()["available"] else "UNAVAILABLE",
             "workspace_root": str(state.workspace_root),
             "llm": _llm_status(state),
             "solver": _solver_status(),
         }
-
-    @app.post("/api/workspace/ingest")
-    def api_ingest(req: IngestRequest) -> dict[str, Any]:
-        if req.path:
-            return state.ingest_path(req.path)
-        return state.ensure_agent().ingest_workspace()
-
-    @app.post("/api/workspace/ingest_zip")
-    async def api_ingest_zip(file: UploadFile) -> dict[str, Any]:
-        data = await file.read()
-        return state.ingest_zip_bytes(data, file.filename or "workspace.zip")
 
     @app.post("/api/config")
     def api_config(req: ConfigRequest) -> dict[str, Any]:
@@ -854,71 +510,6 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
             "model": getattr(response, "model", None) or getattr(client, "model", None),
             "latency_ms": round(latency_ms, 1),
         }
-
-    @app.post("/api/copilot/chat")
-    def api_copilot_chat(req: CopilotChatRequest) -> dict[str, Any]:
-        copilot = state.ensure_copilot()
-        return copilot.chat(req.message, history=req.history,
-                            attached_research_ids=req.attached_research_ids)
-
-    @app.post("/api/copilot/run-build")
-    def api_copilot_run_build(req: CopilotRunBuildRequest) -> StreamingResponse:
-        prompt = (req.prompt or "").strip()
-        if not prompt:
-            raise HTTPException(status_code=400, detail="prompt is required")
-        agent = state.ensure_agent()
-        # Research-to-Builder Bridge: bind resolved vault research (explicit,
-        # keyword or implicit) before synthesis, generate the parity test and
-        # provenance manifest, and run the parity test during verification.
-        from invar_agent.builder.research_bridge import (
-            bind_research_context, write_research_build_artifacts,
-        )
-        packet = None
-        try:
-            packet = bind_research_context(
-                state.workspace_root, prompt, req.attached_research_ids)
-        except Exception as exc:  # noqa: BLE001 - research binding is best-effort
-            logger.warning("research context binding failed: %s", exc)
-        objective = prompt
-        pre_events: list[dict[str, Any]] = []
-        # Archetype handling: explicit [TARGET_ARCHETYPE: ...] tags win, otherwise
-        # deterministic keyword classification with a safe SCIENTIFIC_SDK_LIBRARY
-        # fallback for ambiguous prompts (never abort the build).
-        from invar_agent.builder.archetypes import (
-            SoftwareArchetype, classify_software_archetype, ensure_archetype_tag,
-        )
-        classification = classify_software_archetype(
-            prompt, has_research=packet is not None or bool(req.attached_research_ids))
-        archetype_id = classification.archetype_id
-        if classification.is_fallback:
-            pre_events.append({
-                "type": "activity", "stage": "BUILDER",
-                "step": "archetype_fallback",
-                "message": ("ℹ️ Build archetype not explicitly specified; "
-                            "proceeding with SCIENTIFIC_SDK_LIBRARY."),
-                "archetype": archetype_id,
-                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            })
-        objective = ensure_archetype_tag(objective, SoftwareArchetype(archetype_id))
-        if packet is not None:
-            artifacts = write_research_build_artifacts(state.workspace_root, packet)
-            objective = objective + "\n\n" + packet.prompt_block
-            pre_events.append({
-                "type": "activity", "stage": "BUILDER",
-                "step": "research_context_bound",
-                "message": (f"Bound research context {packet.run_ids} "
-                            f"(Archetype: {packet.archetype.archetype_id})"),
-                "run_ids": packet.run_ids,
-                "archetype": packet.archetype.archetype_id,
-                "parity_test": artifacts["parity_test"],
-                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            })
-        # Forward the copilot-approved prompt to the verified builder and stream
-        # the same SSE progress events as /api/agent/stream.
-        return _agent_sse_response(agent, objective, [], {}, None,
-                                   pre_events=pre_events,
-                                   research_packet=packet,
-                                   workspace_root=state.workspace_root)
 
     @app.get("/api/workspace/tree")
     @app.get("/api/files")
@@ -1037,8 +628,8 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
             headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
     def _iter_software_workspace_files(root: Path, limit: int = 2000):
-        from invar_agent.context_compactor import _iter_software_files
-        for path in _iter_software_files(root, limit=limit):
+        from invar_agent.builder.export_utils import iter_software_files
+        for path in iter_software_files(root, limit=limit):
             yield path
 
     def _software_export_zip(root: Path) -> "io.BytesIO":
@@ -1277,96 +868,16 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
             raise HTTPException(status_code=415, detail="file is not valid UTF-8 text") from None
         return {"path": path, "content": content}
 
-    @app.get("/api/agent/stream")
-    def api_agent_stream(
-        objective: str = Query(..., min_length=1),
-        nodes: Optional[str] = None,
-        patches: Optional[str] = None,
-        sandbox_cmd: Optional[str] = None,
-    ) -> StreamingResponse:
-        agent = state.ensure_agent()
-        node_list: list[TaskWavefrontNode] = []
-        patches_by_node: dict[str, list[ASTSurgicalPatch]] = {}
-        cmd: Optional[list[str]] = None
-        try:
-            if nodes:
-                parsed_nodes = json.loads(nodes)
-                if isinstance(parsed_nodes, dict):
-                    parsed_nodes = parsed_nodes.get("nodes", [])
-                node_list = [_node_from_dict(n) for n in parsed_nodes]
-            if patches:
-                patches_by_node = {
-                    nid: [_patch_from_dict(p) for p in plist]
-                    for nid, plist in json.loads(patches).items()
-                }
-            if sandbox_cmd:
-                cmd = json.loads(sandbox_cmd)
-        except Exception as e:  # noqa: BLE001
-            raise HTTPException(status_code=400, detail=f"invalid nodes/patches payload: {e}") from None
-
-        return _agent_sse_response(agent, objective, node_list, patches_by_node, cmd)
-
-    @app.post("/api/agent/execute")
-    def api_execute(req: ExecuteRequest) -> dict[str, Any]:
-        agent = state.ensure_agent()
-        nodes = [_node_from_dict(n) for n in req.nodes]
-        patches_by_node = {
-            nid: [_patch_from_dict(p) for p in plist]
-            for nid, plist in (req.patches_by_node or {}).items()
-        }
-        report = agent.run_until_verified(
-            req.objective, nodes, patches_by_node=patches_by_node, sandbox_cmd=req.sandbox_cmd
-        )
-        with state.lock:
-            state.last_report = report
-        return _report_to_dict(report)
-
-    @app.get("/api/agent/report")
-    def api_report() -> dict[str, Any]:
-        if state.last_report is None:
-            raise HTTPException(status_code=404, detail="no run executed yet")
-        return _report_to_dict(state.last_report)
-
-    @app.post("/api/overlay/rollback")
-    def api_rollback(req: RollbackRequest) -> dict[str, Any]:
-        agent = state.ensure_agent()
-        if req.tx_id:
-            ok = agent.overlay.rollback_via_adjoint(req.tx_id)
-            return {"rolled_back": ok, "tx_id": req.tx_id}
-        # Roll back the most recent non-committed transaction.
-        candidates = [
-            tx for tx in agent.overlay.transactions.values()
-            if not tx.committed and not tx.rolled_back
-        ]
-        if not candidates:
-            raise HTTPException(status_code=404, detail="no active transaction to roll back")
-        tx = candidates[-1]
-        ok = agent.overlay.rollback_via_adjoint(tx.tx_id)
-        return {"rolled_back": ok, "tx_id": tx.tx_id}
-
-    @app.get("/api/export/{export_type}")
-    def api_export(export_type: str) -> Response:
-        if export_type not in ("workspace_zip", "patch_adjoint_bundle", "verification_certificate"):
-            raise HTTPException(status_code=404, detail=f"unknown export type: {export_type}")
-        engine = ExportEngine(state.workspace_root)
-        report_dict = _report_to_dict(state.last_report) if state.last_report else {}
-        artifact = engine.export(export_type, report=report_dict)
-        return Response(
-            content=artifact.data,
-            media_type=artifact.content_type,
-            headers={"Content-Disposition": f'attachment; filename="{artifact.filename}"'},
-        )
-
     # -- Research Agent endpoints -------------------------------------------
 
     def _research_vault_context(question: str,
                                attached_ids: Optional[list[str]] = None) -> str:
-        """Compacted dual-context (software codebase + research vault) for planners."""
+        """Compacted research vault context for planners."""
         try:
-            from invar_agent.context_compactor import build_research_vault_context
+            from invar_agent.research.vault_context import build_research_vault_context
             return build_research_vault_context(
                 state.workspace_root, referenced_ids=attached_ids or [],
-                user_query=question, agent_mode="research")
+                user_query=question)
         except Exception:  # noqa: BLE001 - context is best-effort
             return ""
 
@@ -1497,22 +1008,15 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
 
     @app.post("/api/v1/research/plan")
     async def api_research_plan(req: ResearchPlanRequest) -> dict[str, Any]:
-        """Feasibility gate + blueprint synthesis in a SINGLE Tier-2 call.
-
-        Never returns the canned kdv_soliton_scaling stub when an LLM provider
-        is configured: with a key, ``fallback=False`` and synthesis errors
-        surface structured diagnostics. The stub is restricted to explicit offline
-        (no-key) mode.
-        """
+        """Single-path v2 Research planning (Plan Mode)."""
         import uuid as _uuid
-        from invar_agent.research.formalization import (
+        from invar_agent.research.plan_errors import (
+            FORMALIZATION_ATTEMPT_SINK as _FORMALIZATION_ATTEMPT_SINK,
             FormalizationError,
-            _FORMALIZATION_ATTEMPT_SINK,
             persist_formalization_diagnostics,
         )
 
         manager = state.ensure_research_manager()
-        has_llm = bool(state.api_key)
         diag_run_uid = f"plan-{_uuid.uuid4().hex[:12]}"
         manager.broadcaster.begin_run(diag_run_uid)
 
@@ -1535,21 +1039,17 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                 )
                 plan_ctx.literature = list(lit_items)
                 plan_ctx.literature_digest = lit_digest
-                outcome = await generate_plan_with_feasibility(
+                outcome = await plan_research(
                     req.question,
-                    llm_complete=(
-                        (lambda q: _plan_llm_callable(state, q)) if has_llm else None),
-                    staged_llm_call=(_staged_llm_callable(state) if has_llm else None),
-                    nl_caller=(_nl_llm_callable(state) if has_llm else None),
-                    shadow_workspace=state.workspace_root,
-                    shadow_run_uid=diag_run_uid,
-                    fallback=not has_llm,
+                    nl_caller=_nl_llm_callable(state),
                     literature=lit_items,
                     literature_digest=lit_digest,
                     literature_status=lit_status,
                     extra_context=_research_vault_context(req.question, req.attached_research_ids),
                     progress_cb=_plan_progress,
                 )
+            except ProviderUnconfigured as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
             except (FormalizationError, ValueError) as exc:
                 from invar_agent.research.epistemic import incomplete_certificate
                 from invar_agent.research.vault import ResearchVaultManager
@@ -1689,56 +1189,16 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                 "source": outcome.get("source"),
                 "feasibility": feasibility.model_dump() if feasibility else None}
 
-    @app.post("/api/v1/research/plan-prompt")
-    async def api_research_plan_prompt(req: ResearchPlanPromptRequest) -> dict[str, Any]:
-        """Plan Mode: feasibility + editable Expert Deep Research Prompt.
-
-        One Tier-2 call; refusals come back as a refusal payload, otherwise an
-        expert prompt with objective/targets, surrogate physics formulation,
-        literature directives and the verification protocol. Never raw
-        blueprint JSON. Requires an LLM provider (no offline stub path).
-        """
-        state.ensure_research_manager()
-        if not state.api_key:
-            # Offline heuristic refusals apply only when no LLM is configured.
-            from invar_agent.research.feasibility import _heuristic_verdict
-            heuristic = _heuristic_verdict(req.question)
-            if heuristic.verdict.startswith("REFUSED"):
-                return {"status": "refused", "feasibility": heuristic.model_dump()}
-            raise HTTPException(
-                status_code=400,
-                detail="Plan Mode requires an LLM provider: configure an API key first")
-        try:
-            result = await generate_expert_research_prompt(
-                req.question,
-                llm_complete=lambda q: _plan_llm_callable(state, q, max_tokens=8192),
-                extra_context=_research_vault_context(req.question, req.attached_research_ids))
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(
-                status_code=502,
-                detail=f"expert prompt synthesis failed: {str(exc)}")
-        feasibility = result["feasibility"]
-        if str(feasibility.verdict.value).upper().startswith("REFUSED"):
-            return {"status": "refused", "feasibility": feasibility.model_dump()}
-        return {"status": "ok", "feasibility": feasibility.model_dump(),
-                "expert_prompt": result["expert_prompt"],
-                "source": result.get("source")}
-
     @app.post("/api/v1/research/run")
     async def api_research_run(req: ResearchRunRequest) -> dict[str, Any]:
-        """Direct Mode: immediately generate the plan and start the full
-        verified loop (single combined Tier-2 call), streaming via
-        /api/v1/research/stream.
-        """
-        import uuid as _uuid
-        from invar_agent.research.formalization import (
+        """Direct Mode: immediately plan and start the verified research loop."""
+        from invar_agent.research.plan_errors import (
+            FORMALIZATION_ATTEMPT_SINK as _FORMALIZATION_ATTEMPT_SINK,
             FormalizationError,
-            _FORMALIZATION_ATTEMPT_SINK,
             persist_formalization_diagnostics,
         )
 
         manager = state.ensure_research_manager()
-        has_llm = bool(state.api_key)
         prior_verdict = str((req.prior_feasibility or {}).get("verdict") or "")
         assume_feasible = prior_verdict in ("OPTIMAL_DIRECT", "REFORMULATED_SURROGATE")
         # Direct Research Mode is strictly task-scoped & stateless: only pass
@@ -1773,15 +1233,9 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                     )
                     run_ctx.literature = list(lit_items)
                     run_ctx.literature_digest = lit_digest
-                    outcome = await generate_plan_with_feasibility(
+                    outcome = await plan_research(
                         req.question,
-                        llm_complete=(
-                            (lambda q: _plan_llm_callable(state, q)) if has_llm else None),
-                        staged_llm_call=(_staged_llm_callable(state) if has_llm else None),
-                        nl_caller=(_nl_llm_callable(state) if has_llm else None),
-                        shadow_workspace=state.workspace_root,
-                        shadow_run_uid=diag_run_uid,
-                        fallback=not has_llm,
+                        nl_caller=_nl_llm_callable(state),
                         literature=lit_items,
                         literature_digest=lit_digest,
                         literature_status=lit_status,
@@ -1789,6 +1243,8 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                         extra_context=direct_ctx,
                         progress_cb=_scoped_plan_progress,
                     )
+                except ProviderUnconfigured as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
                 except (FormalizationError, ValueError) as exc:
                     from invar_agent.redact import to_portable_uri
                     from invar_agent.research.epistemic import incomplete_certificate
@@ -2225,142 +1681,3 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
         )
 
     return app
-
-
-def _agent_sse_response(
-    agent: VerifiedAutonomousAgent,
-    objective: str,
-    node_list: list[TaskWavefrontNode],
-    patches_by_node: dict[str, list[ASTSurgicalPatch]],
-    sandbox_cmd: Optional[list[str]],
-    *,
-    pre_events: Optional[list[dict[str, Any]]] = None,
-    research_packet: Any = None,
-    workspace_root: Optional[Path] = None,
-) -> StreamingResponse:
-    """Run the synchronous agent in a worker thread and stream progress as SSE."""
-    events: "queue.Queue[dict[str, Any]]" = queue.Queue()
-    for item in pre_events or []:
-        events.put(item)
-
-    def progress_cb(payload: dict[str, Any]) -> None:
-        events.put(payload)
-
-    def worker() -> None:
-        try:
-            report = agent.run_until_verified(
-                objective,
-                node_list,
-                patches_by_node=patches_by_node,
-                sandbox_cmd=sandbox_cmd,
-                progress_cb=progress_cb,
-            )
-            report_dict = _report_to_dict(report)
-            if research_packet is not None and workspace_root is not None:
-                from invar_agent.builder.research_bridge import run_research_parity_tests
-                events.put({"type": "activity", "stage": "SANDBOX",
-                            "step": "research_parity_test",
-                            "message": "Executing tests/test_research_parity.py "
-                                       "in Sandbox_Execute..."})
-                parity = run_research_parity_tests(workspace_root)
-                report_dict["research_parity"] = {
-                    "passed": parity["passed"], "returncode": parity["returncode"],
-                    "run_ids": research_packet.run_ids,
-                    "output_tail": parity["output"][-1500:]}
-                events.put({"type": "activity", "stage": "SANDBOX",
-                            "step": "research_parity_result",
-                            "level": "info" if parity["passed"] else "error",
-                            "message": ("Research-parity tests PASSED" if parity["passed"]
-                                        else "Research-parity tests FAILED"),
-                            "passed": parity["passed"]})
-            events.put({"type": "done", "report": report_dict})
-        except Exception as e:  # noqa: BLE001
-            events.put({"type": "error", "message": str(e)})
-        finally:
-            events.put({"type": "eof"})
-
-    threading.Thread(target=worker, daemon=True).start()
-
-    def event_generator():
-        while True:
-            item = events.get()
-            if item.get("type") == "eof":
-                break
-            yield f"data: {json.dumps(item, default=str)}\n\n"
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
-
-
-def _node_from_dict(d: dict[str, Any]) -> TaskWavefrontNode:
-    from invar_agent.contracts import PortSpec, VerificationContract
-
-    contract_raw = d.get("verification_contract", {}) or {}
-    contract = VerificationContract(
-        foge_guard_pre=list(contract_raw.get("foge_guard_pre", []) or []),
-        smt_preconditions=list(contract_raw.get("smt_preconditions", []) or []),
-        smt_postconditions=list(contract_raw.get("smt_postconditions", []) or []),
-        chiasmus_pairs=[tuple(p) for p in (contract_raw.get("chiasmus_pairs", []) or [])],
-        concolic_targets=list(contract_raw.get("concolic_targets", []) or []),
-        sandbox_verification_cmd=contract_raw.get("sandbox_verification_cmd"),
-        smt_timeout_ms=int(contract_raw.get("smt_timeout_ms", 5000) or 5000),
-    )
-    return TaskWavefrontNode(
-        node_id=str(d.get("node_id", "node")),
-        wavefront_generation=int(d.get("wavefront_generation", 0) or 0),
-        assigned_tier=str(d.get("assigned_tier", "TIER_1_FLASH")),
-        description=str(d.get("description", "")),
-        input_ports=[PortSpec(port_name=str(p.get("port_name", "")), source_node_id=p.get("source_node_id"),
-                              symbol_contract=str(p.get("symbol_contract", "")))
-                     for p in (d.get("input_ports", []) or [])],
-        output_ports=[PortSpec(port_name=str(p.get("port_name", "")),
-                               symbol_contract=str(p.get("symbol_contract", "")))
-                      for p in (d.get("output_ports", []) or [])],
-        read_set_paths=[str(p) for p in (d.get("read_set_paths", []) or [])],
-        write_set_paths=[str(p) for p in (d.get("write_set_paths", []) or [])],
-        target_ast_symbols=[str(s) for s in (d.get("target_ast_symbols", []) or [])],
-        modifies_holographic_boundary=bool(d.get("modifies_holographic_boundary", False)),
-        expected_boundary_delta=[str(s) for s in (d.get("expected_boundary_delta", []) or [])],
-        verification_contract=contract,
-    )
-
-
-def _patch_from_dict(d: dict[str, Any]) -> ASTSurgicalPatch:
-    return ASTSurgicalPatch(
-        file_path=str(d.get("file_path", "")),
-        operation=str(d.get("operation", "REPLACE_EXACT_SPAN")),
-        target_symbol=d.get("target_symbol"),
-        search_block=str(d.get("search_block", "") or ""),
-        replacement_code=str(d.get("replacement_code", "") or ""),
-    )
-
-
-def _report_to_dict(report: AgentRunReport) -> dict[str, Any]:
-    return {
-        "run_id": report.run_id,
-        "objective": report.objective,
-        "nodes_total": report.nodes_total,
-        "nodes_committed": report.nodes_committed,
-        "nodes_rolled_back": report.nodes_rolled_back,
-        "nodes_healed": report.nodes_healed,
-        "success": report.success,
-        "boundary_digest_before": report.boundary_digest_before,
-        "boundary_digest_after": report.boundary_digest_after,
-        "duration_ms": report.duration_ms,
-        "started_at": report.started_at,
-        "finished_at": report.finished_at,
-        "stage_trace": [h["stage"] for h in report.results[0].stage_history] if report.results else [],
-        "results": [
-            {
-                "node_id": r.node_id,
-                "success": r.success,
-                "committed": r.committed,
-                "rolled_back": r.rolled_back,
-                "healed_by_tier": r.healed_by_tier,
-                "error": r.error,
-                "latency_ms": r.latency_ms,
-                "shield_report": r.shield_report.model_dump() if r.shield_report else None,
-                "sandbox_exit_code": r.sandbox_result.exit_code if r.sandbox_result else None,
-            }
-            for r in report.results
-        ],
-    }

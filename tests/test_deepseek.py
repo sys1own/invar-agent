@@ -14,8 +14,6 @@ from fastapi.testclient import TestClient
 
 import invar_agent.server as server
 from invar_agent.config import DEFAULT_TIER_MODELS, RETIRED_DEEPSEEK_MODELS, Tier, resolve_tier_model
-from invar_agent.core.agent import VerifiedAutonomousAgent
-from invar_agent.copilot.agent import CopilotAgent
 from invar_agent.llm.clients import get_llm_client
 from invar_agent.llm.deepseek import DeepSeekChatClient, complete, validate_api_key
 from invar_agent.llm.telemetry import llm_call_context, run_context_scope
@@ -175,22 +173,6 @@ def test_get_llm_client_routes_deepseek_to_adapter():
     # Other providers keep the generic HTTP chat client.
     gemini = get_llm_client("gemini", tier=Tier.FAST, api_key="k")
     assert not isinstance(gemini, DeepSeekChatClient)
-
-
-def test_copilot_deepseek_uses_fast_adapter(tmp_path):
-    agent = CopilotAgent(tmp_path, provider="deepseek", api_key="sk-test")
-    client = agent._llm_client()
-    assert isinstance(client, DeepSeekChatClient)
-    assert client.model == "deepseek-flash"
-
-
-def test_builder_healers_resolve_deepseek_tiers(tmp_path):
-    agent = VerifiedAutonomousAgent(tmp_path, llm_provider="deepseek", llm_api_key="sk-test")
-    healer = agent._healer_for()
-    flash = healer.flash_healer._resolve_client()
-    pro = healer.pro_healer._resolve_client()
-    assert isinstance(flash, DeepSeekChatClient) and flash.model == "deepseek-flash"
-    assert isinstance(pro, DeepSeekChatClient) and pro.model == "deepseek-v4-pro"
 
 
 # ---------------------------------------------------------------------------

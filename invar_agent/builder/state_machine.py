@@ -31,13 +31,13 @@ from .emitters.base import EmitterContext, EmitterRegistry, ModuleEmission
 from .emitters.receipts import seal_receipt
 from .fallback_registry import FallbackEmitterRegistry
 from .healing_controller import HealingController
-from .his_cache import HISCache, HISCacheState, artifact_path, digest, interface_digest, port_signature, target_relpaths
+from .his_cache import HISCache, artifact_path, digest, interface_digest, port_signature, target_relpaths
 from .ingestion.equation_lowerer import _z3, equation_parts
 from .ingestion.pipeline import CanonicalResearchIngestionPipeline, reverify_ir, seal_ir
 from .ingestion.schemas import CanonicalResearchIR, IngestionRequest, StrictModel
 from .leaf_policy import validate_source_capabilities
 from .planner import BuilderPlanner
-from .uast_models import BuilderArchitectureSpec, BuilderProfile, BuilderUAST, InterfacePortNodeModel, LLMExtensionSlotNodeModel, LLMExtensionSlotRequest, canonical_json
+from .uast_models import BuilderArchitectureSpec, BuilderProfile, BuilderUAST, InterfacePortNodeModel, LLMExtensionSlotRequest, canonical_json
 from .wavefront_scheduler import WavefrontScheduler
 
 

@@ -85,40 +85,32 @@ def test_unmodeled_clinical_task_still_refused(prompt):
 
 @pytest.mark.asyncio
 async def test_quantitative_boundary_request_reaches_planner_dispatch():
-    from invar_agent.research.planner import generate_plan_with_feasibility
+    from invar_agent.research.plan import plan_research
 
     class PlannerReached(Exception):
         pass
 
     calls = []
 
-    async def llm(prompt):
-        calls.append(prompt)
+    async def nl_caller(stage, messages, schema):
+        calls.append((stage, messages))
         raise PlannerReached()
 
     with pytest.raises(PlannerReached):
-        await generate_plan_with_feasibility(_BOUNDARY_REQUEST, llm_complete=llm, fallback=False)
+        await plan_research(_BOUNDARY_REQUEST, nl_caller=nl_caller)
     assert len(calls) == 1
-    assert _BOUNDARY_REQUEST in calls[0]
+    assert any(_BOUNDARY_REQUEST in str(m.get("content", "")) for m in calls[0][1])
 
 
-def test_run_success_response_has_started_true(tmp_path, monkeypatch):
+def test_run_without_provider_returns_400(tmp_path, monkeypatch):
     monkeypatch.setenv("INVAR_RESEARCH_SEARCH_LIVE", "0")
     import invar_agent.server as server
-    from invar_agent.server import create_app
-    monkeypatch.setattr(server, "_STATE", None)
-    app = create_app(tmp_path / "ws")
-    client = app.test_client() if hasattr(app, "test_client") else None
-    # FastAPI TestClient via httpx
     from fastapi.testclient import TestClient
-    c = TestClient(app)
+
+    monkeypatch.setattr(server, "_STATE", None)
+    c = TestClient(server.create_app(tmp_path / "ws"))
     r = c.post("/api/v1/research/run", json={"question": "KdV soliton scaling c = 2A?"})
-    assert r.status_code == 200
-    data = r.json()
-    assert data["status"] == "running"
-    assert data.get("started") is True
-    verdict = str((data.get("feasibility") or {}).get("verdict", "")).upper()
-    assert not verdict.startswith("REFUSED")
+    assert r.status_code == 400
 
 
 def test_run_refusal_response_has_started_false(tmp_path, monkeypatch):
@@ -138,10 +130,9 @@ def test_run_refusal_response_has_started_false(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_heuristic_is_advisory_when_llm_configured():
-    """When an LLM is configured, regex heuristics must NOT short-circuit before the LLM;
-    they are passed as advisory hints to the LLM interpreter."""
+    """When an LLM is configured, regex heuristics must NOT short-circuit quantitative prompts."""
     from invar_agent.research.feasibility import evaluate_research_feasibility
-    from invar_agent.research.planner import generate_plan_with_feasibility
+    from invar_agent.research.plan import plan_research
 
     seen_prompts = []
 
@@ -153,7 +144,6 @@ async def test_heuristic_is_advisory_when_llm_configured():
             '"violated_boundary": null, "reformulation": null}'
         )
 
-    # Even a prompt that triggers offline regex refusal reaches the LLM with an advisory hint.
     assessment = await evaluate_research_feasibility(
         "closed-loop mechanical flywheel with COP = 1.25",
         llm_complete=fake_llm,
@@ -164,24 +154,22 @@ async def test_heuristic_is_advisory_when_llm_configured():
     assert assessment.assessed_by == "llm"
     assert assessment.verdict is FeasibilityVerdict.OPTIMAL_DIRECT
 
-    # Contradictions like T>=500 and T<=300 must reach the LLM planner (not be regex-refused).
     class _ReachedLLM(Exception):
         pass
 
-    planner_prompts = []
+    planner_calls = []
 
-    async def planner_llm(prompt: str) -> str:
-        planner_prompts.append(prompt)
+    async def nl_caller(stage, messages, schema):
+        planner_calls.append(messages)
         raise _ReachedLLM()
 
     with pytest.raises(_ReachedLLM):
-        await generate_plan_with_feasibility(
+        await plan_research(
             "Find temperature T in [200, 600] K satisfying T >= 500 and T <= 300.",
-            llm_complete=planner_llm,
-            fallback=False,
+            nl_caller=nl_caller,
         )
-    assert len(planner_prompts) == 1
-    assert "T >= 500" in planner_prompts[0]
+    assert len(planner_calls) == 1
+    assert any("T >= 500" in str(m.get("content", "")) for m in planner_calls[0])
 
 
 def test_sealed_pipeline_independent_of_raw_question_string():

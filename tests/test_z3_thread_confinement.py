@@ -18,8 +18,6 @@ from invar_agent.runtime.isolation import (
     get_z3_worker_tid,
     run_on_z3_thread,
 )
-from invar_agent.verification.concolic import ConcolicExecutor
-from invar_agent.verification.smt_solver import SMTStatus, SMTSolverBridge
 
 
 _PROBED_Z3_CLASSES = (z3.AstRef, z3.Solver, z3.ModelRef, z3.AstVector)
@@ -187,24 +185,7 @@ def test_z3_zero_foreign_releases_across_all_entry_points():
         rep_unsat = check_invariants_consistent(["state[0] > 5", "state[0] < 1"])
         assert not rep_unsat.satisfiable
 
-        # 3. verification.smt_solver.SMTSolverBridge (previously unguarded)
-        bridge = SMTSolverBridge(default_timeout_ms=2000)
-        smt_res = bridge.prove_postcondition(["x > 5"], ["x > 0"], timeout_ms=2000)
-        assert smt_res.status == SMTStatus.UNSAT_PROVEN
-        del bridge
-
-        # 4. verification.concolic.ConcolicExecutor (previously unguarded)
-        def target(x):
-            if x == 7:
-                return 1 / 0
-            return 0
-
-        concolic_rep = ConcolicExecutor(max_explorations=8, solver_timeout_ms=2000).explore(
-            target, ["x"], {"x": 0}
-        )
-        assert any(f.exception == "ZeroDivisionError" for f in concolic_rep.findings)
-
-        # 5. Exception escaping Z3 worker must not leak Z3 locals in traceback frames.
+        # 3. Exception escaping Z3 worker must not leak Z3 locals in traceback frames.
         def _raise_with_z3_locals():
             s = z3.Solver()
             v = z3.Real("leak_test")

@@ -6,7 +6,7 @@ import json
 import math
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 
-from invar_agent.builder.uast_models import LLMExtensionSlotRequest, SlotExample, SlotOutputSpec
+from invar_agent.builder.uast_models import LLMExtensionSlotRequest, SlotOutputSpec
 
 FUNCTIONAL_SLOT_KINDS = frozenset({"bespoke_data_adapter", "domain_visualization", "workflow_glue"})
 

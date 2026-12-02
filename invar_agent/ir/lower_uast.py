@@ -659,9 +659,9 @@ def emit_python_kernel_from_sciir(
             elif s.name in (forcing_rhs or {}):
                 class _MathCalls(ast.NodeTransformer):
                     def visit_Call(self, node):
-                        from invar_agent.healing.deterministic_ast import MATH_FUNCS
+                        from invar_agent.ir.function_registry import PY_MATH_FUNCS
                         self.generic_visit(node)
-                        if isinstance(node.func, ast.Name) and node.func.id in MATH_FUNCS:
+                        if isinstance(node.func, ast.Name) and node.func.id in PY_MATH_FUNCS:
                             node.func = ast.Attribute(value=ast.Name(id="math", ctx=ast.Load()),
                                                       attr=node.func.id, ctx=ast.Load())
                         return node

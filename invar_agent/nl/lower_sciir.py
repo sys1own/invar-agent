@@ -41,10 +41,7 @@ from invar_agent.ir.state_family import BoundarySpec, StateFamily, expand_state_
 from invar_agent.ir.typechecker import scope_check_and_lower
 from invar_agent.ir.unit_algebra import (
     NodeUnit,
-    ScaleConversion,
     UnitAlgebraError,
-    UnitRewriteResult,
-    build_symbol_unit_map,
     parse_unit_checked,
     rewrite_expression_units,
 )

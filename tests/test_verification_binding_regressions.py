@@ -4,7 +4,7 @@ import copy
 import pytest
 import sympy as sp
 
-from invar_agent.healing.deterministic_ast import _SAFE_DIV_SRC
+from invar_agent.research.kernel_purity import SAFE_DIV_SRC as _SAFE_DIV_SRC
 from invar_agent.research.default_verification import (
     UnsupportedVerification, _equivalent, _normalize_guarded_divisions,
 )

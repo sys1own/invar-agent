@@ -15,7 +15,6 @@ from invar_agent.builder.ingestion.archive_guard import IngestionError
 from invar_agent.builder.ingestion.equation_lowerer import equation_parts
 from invar_agent.builder.research_bridge import build_research_instrument
 from invar_agent.builder.uast_models import BuilderProfile
-from invar_agent.healing.deterministic_ast import sanitize_intrinsics
 from invar_agent.research.evolution import check_evolution_reference, recover_evolution
 from invar_agent.runtime.research_reference import ReferenceError, run_reference, validate_predicate, check_model_reference
 from test_builder_state_machine import offline
@@ -183,26 +182,20 @@ def test_research_terminal_contract_must_not_become_per_step_clamp(tmp_path):
         for inv in contract['invariants']:
             if inv['variable_name'] == 'S_exhausted':
                 inv['assertion'] = 'state[0] <= 0.01 * initial[0]'
-    result = sanitize_intrinsics(bp['code_template'], contracts=[bp['contracts'][0]],
-        all_contracts=bp['contracts'], variable_map=bp['variable_map'])
-    assert 'buf.data[0] = 0.001' not in result.code
-    check_evolution_reference(bp, {}, result.code)
+    raw_code = bp['code_template']
+    assert 'buf.data[0] = 0.001' not in raw_code
+    check_evolution_reference(bp, {}, raw_code)
     with pytest.raises(ReferenceError, match='S diverges at step 1'):
         check_evolution_reference(bp, {}, (root/'unified_module.py').read_text(encoding="utf-8"))
 
 
 def test_initially_false_relational_contract_cannot_project_dynamics():
     code = 'def simulation_step(buf, dt):\n    x=buf.data[0]\n    rate=buf.data[1]\n    buf.data[0]=x-dt*rate*x\n'
-    contracts = [dict(contract_id='c',initial_state=[.25,.001],dt=.1,steps=10,invariants=[
-        dict(variable_name='previous',assertion='state[0] <= state[1] + 1e-15'),
-        dict(variable_name='nonneg',assertion='state[0] >= 0')])]
-    result = sanitize_intrinsics(code,contracts=contracts,all_contracts=contracts,variable_map={'x':0,'rate':1})
     namespace = {}
-    exec(result.code, namespace)
+    exec(code, namespace)
     buffer = type('Buffer',(),{'data':[.25,.001]})()
     namespace['simulation_step'](buffer,.1)
     assert buffer.data == pytest.approx([.249975,.001])
-    assert not any('relational slot state[0]' in note or 'expression bound state[0]' in note for note in result.notes)
 
 
 def test_symbolic_rhs_only_and_scalar_slots():

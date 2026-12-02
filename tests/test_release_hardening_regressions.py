@@ -7,9 +7,8 @@ import pytest
 from invar_agent.research import meaningfulness as m
 from invar_agent.research.epistemic import formal_contracts
 from invar_agent.research.feasibility import override_refusal_for_computational_benchmark
-from invar_agent.research.ihcg_derivation import derive_ihcg_evidence, extract_prompt_domains
 from invar_agent.research.ihcg_normalization import normalize_ihcg_evidence
-from invar_agent.research.planner import parse_blueprint
+from invar_agent.research.blueprint_parse import parse_blueprint
 from invar_agent.schemas.research import FeasibilityAssessment, FeasibilityVerdict
 
 
@@ -78,43 +77,8 @@ def test_normalize_ihcg_evidence_lossless_math_syntax():
     assert norm["evidence"]["environmental_assumptions"] == ["abs(x) > 0"]
 
 
-def test_extract_prompt_domains_supports_across_and_over():
-    facts = extract_prompt_domains("Sweep R_0 across [2.5, 4.0] and p_v over [0.0, 1.0].", {"R_0", "p_v"})
-    assert facts["R_0"]["bounds"] == [2.5, 4.0]
-    assert facts["p_v"]["bounds"] == [0.0, 1.0]
 
 
-def test_derive_ihcg_evidence_derives_trajectory_tag_and_rounds_control_enclosure():
-    blueprint = {
-        "variable_map": {"R0": 0, "I": 1, "I_max": 2},
-        "typed_slots": [
-            {"symbol": "R0", "slot_idx": 0, "si_dim": [0] * 7, "role": "CONTROL_PARAM"},
-            {"symbol": "I", "slot_idx": 1, "si_dim": [0] * 7, "role": "DYNAMIC_STATE"},
-            {"symbol": "I_max", "slot_idx": 2, "si_dim": [0] * 7, "role": "DERIVED_OBSERVABLE", "semantic_tag": 0},
-        ],
-    }
-    raw = {
-        "archetype": "ODE_PDE",
-        "domain": {"R0": [0.30303, 0.30303], "I": [0.0, 1.0], "I_max": [0.0, 1.0]},
-        "evidence": {
-            "equations": {
-                "dI": {"expression": "0.1 * (R0 - 1.0) * I", "kind": "ODE_RHS", "state_symbol": "I", "si_dim": [0, 0, -1, 0, 0, 0, 0]},
-                "I_max": {"expression": "I", "kind": "TRAJECTORY_MAX", "state_symbol": "I", "si_dim": [0] * 7},
-            },
-            "environmental_assumptions": ["I >= 0"],
-            "obligations": [
-                {"id": "h1", "expression": "I_max <= 0.15", "obligation_class": "HYPOTHESIS_TARGET", "prompt_quote": "I_max <= 0.15"}
-            ],
-            "quantifier_mode": "FORALL",
-            "mechanism_parameters": ["R0"],
-            "control_values": {"R0": 10.0 / 33.0},
-        },
-    }
-    derived = derive_ihcg_evidence("Test I_max <= 0.15", blueprint, raw)
-    imax_slot = next(s for s in derived["evidence"]["slots"] if s["symbol"] == "I_max")
-    assert imax_slot["semantic_tag"] == m.TRAJECTORY_MAXIMUM
-    lo, hi = derived["domain"]["R0"]
-    assert lo <= 10.0 / 33.0 <= hi
 
 
 def test_formal_contracts_skips_liveness_telemetry_guard_when_math_contracts_present():
@@ -185,33 +149,6 @@ def test_compile_ingest_ihcg_accepts_conservation_guard_obligations():
     assert graph.h_ihcg
 
 
-def test_derive_ihcg_evidence_preserves_slots_referenced_by_contracts():
-    blueprint = {
-        "variable_map": {"x": 0, "aux_guard": 1},
-        "typed_slots": [
-            {"symbol": "x", "slot_idx": 0, "si_dim": [0] * 7, "role": "DERIVED_OBSERVABLE"},
-            {"symbol": "aux_guard", "slot_idx": 1, "si_dim": [0] * 7, "role": "DERIVED_OBSERVABLE"},
-        ],
-        "contracts": [
-            {"contract_id": "c1", "invariants": [{"variable_name": "aux_guard", "assertion": "state[1] >= 0"}]}
-        ],
-    }
-    raw = {
-        "archetype": "ODE_PDE",
-        "domain": {"x": [0.0, 2.0], "aux_guard": [0.0, 1.0]},
-        "evidence": {
-            "equations": {"x": {"expression": "1.5", "kind": "ALGEBRAIC", "si_dim": [0] * 7}},
-            "environmental_assumptions": [],
-            "obligations": [
-                {"id": "h1", "expression": "x >= 1", "obligation_class": "HYPOTHESIS_TARGET", "prompt_quote": "x >= 1"}
-            ],
-            "quantifier_mode": "EXISTS",
-            "mechanism_parameters": [],
-            "control_values": {},
-        },
-    }
-    derived = derive_ihcg_evidence("Verify x >= 1", blueprint, raw)
-    assert {s["symbol"] for s in derived["evidence"]["slots"]} == {"x", "aux_guard"}
 
 
 def test_formal_contracts_substitutes_initial_state_subscripts():
@@ -253,35 +190,6 @@ def test_formal_contracts_substitutes_initial_state_subscripts():
     assert compiled == ("x >= 0.5",)
 
 
-def test_derive_ihcg_evidence_infers_trajectory_state_symbol_from_expression():
-    blueprint = {
-        "variable_map": {"I": 0, "I_peak": 1},
-        "typed_slots": [
-            {"symbol": "I", "slot_idx": 0, "si_dim": [0] * 7, "role": "DYNAMIC_STATE"},
-            {"symbol": "I_peak", "slot_idx": 1, "si_dim": [0] * 7, "role": "DERIVED_OBSERVABLE", "semantic_tag": 0},
-        ],
-    }
-    raw = {
-        "archetype": "ODE_PDE",
-        "domain": {"I": [0.0, 1.0], "I_peak": [0.0, 1.0]},
-        "evidence": {
-            "equations": {
-                "dI": {"expression": "-0.1 * I", "kind": "ODE_RHS", "state_symbol": "I", "si_dim": [0, 0, -1, 0, 0, 0, 0]},
-                "I_peak": {"expression": "I", "kind": "TRAJECTORY_MAX", "si_dim": [0] * 7},
-            },
-            "environmental_assumptions": ["I >= 0"],
-            "obligations": [
-                {"id": "h1", "expression": "I_peak <= 0.5", "obligation_class": "HYPOTHESIS_TARGET", "prompt_quote": "I_peak <= 0.5"}
-            ],
-            "quantifier_mode": "EXISTS",
-            "mechanism_parameters": [],
-            "control_values": {},
-        },
-    }
-    derived = derive_ihcg_evidence("Check I_peak <= 0.5", blueprint, raw)
-    assert derived["evidence"]["equations"]["I_peak"]["state_symbol"] == "I"
-    slot = next(s for s in derived["evidence"]["slots"] if s["symbol"] == "I_peak")
-    assert slot["semantic_tag"] == m.TRAJECTORY_MAXIMUM
 
 
 def test_z3_degree_handles_abs_min_max_in_qf_lra_and_qf_nra():
@@ -462,7 +370,7 @@ def test_variadic_min_max_lossless_folding():
 
 
 def test_instrument_purity_domain_guard_does_not_false_positive_on_valid_log(tmp_path):
-    from invar_agent.healing.deterministic_ast import instrument_purity, purity_audit_from_diag
+    from invar_agent.research.kernel_purity import instrument_purity, purity_audit_from_diag
     from invar_agent.runtime.cabi_bridge import DynamicCABIBridge
     code = (
         "import math\n"
@@ -576,16 +484,6 @@ def test_cpp_emitter_64bit_int64_splitmix64_parity(tmp_path):
     assert res["state"][1] == pytest.approx(b.data[1], rel=0.0, abs=1e-15)
 
 
-def test_domain_guard_does_not_wrap_positive_constants():
-    from invar_agent.healing.deterministic_ast import sanitize_intrinsics
-    code = (
-        "import math\n"
-        "def simulation_step(buf, dt):\n"
-        "    buf.data[1] = buf.data[0] * math.log(2.0) + math.sqrt(3.0)\n"
-    )
-    out = sanitize_intrinsics(code).code
-    assert "math.log(2.0)" in out and "math.sqrt(3.0)" in out
-    assert "max(2.0" not in out and "max(3.0" not in out
 
 
 def test_builder_reverify_ir_preserves_constant_si_dimensions():
@@ -896,79 +794,6 @@ def test_fixed_point_manifold_conservation_rk4_krawczyk_hurwitz_and_z3_feasibili
     assert cert.purity_audit.enforcement_ratio == 0.0
 
 
-def test_fixed_point_ode_kernel_preserves_canonical_invar_sdiv(tmp_path):
-    """Ensure _StripDiagIf never mutates helper functions like _invar_sdiv (preventing GUARDED_DIVISION_IMPLEMENTATION_UNBOUND)."""
-    from invar_agent import _native
-    from invar_agent.healing.deterministic_ast import sanitize_intrinsics
-    from invar_agent.research import epistemic as ep
-    from invar_agent.research.state_machine import ResearchStateMachine, ResearchRunState
-    from invar_agent.research.stochastic_equilibrium import derive_evidence
-    from invar_agent.research.vault import ResearchVaultManager
-    from invar_agent.schemas.research import ResearchBlueprint
-    raw_code = (
-        "def simulation_step(buf, dt):\n"
-        "    x1 = buf.data[0]\n"
-        "    x2 = buf.data[1]\n"
-        "    alpha = buf.data[2]\n"
-        "    denom = 1.0 + x1 + x2\n"
-        "    f1 = (0.4 + alpha - x1) / denom + (x2 - 0.3)\n"
-        "    f2 = (0.3 - x2) - (x1 - (0.4 + alpha))\n"
-        "    buf.data[0] = x1 + dt * f1\n"
-        "    buf.data[1] = x2 + dt * f2\n"
-        "    buf.data[3] = x1 + x2\n"
-    )
-    san_code = sanitize_intrinsics(raw_code).code
-    assert "def _invar_sdiv" in san_code
-    bp = ResearchBlueprint.model_validate({
-        "blueprint_id": "fp_sdiv_reg",
-        "title": "Fixed Point Guarded Division Regression",
-        "falsifiable_hypothesis": "Sum x1 + x2 is at least 0.9 at equilibrium.",
-        "search_queries": [],
-        "code_template": san_code,
-        "variable_map": {"x1": 0, "x2": 1, "alpha": 2, "xsum": 3},
-        "contracts": [{
-            "contract_id": "c1",
-            "target_backend": "cpp",
-            "initial_state": [0.85, 0.25, 0.5, 1.1],
-            "dt": 0.05,
-            "steps": 40,
-            "invariants": [{"variable_name": "xsum", "assertion": "state[3] >= 0.9", "tolerance": 1e-9}],
-        }],
-    })
-    raw_ihcg = m.IhcgGraph(
-        archetype="FIXED_POINT",
-        quantifier_mode="EXISTS",
-        slots=(
-            m.SlotSpec(symbol="x1", slot_idx=0, role="DYNAMIC_STATE", si_dim=(0,)*7),
-            m.SlotSpec(symbol="x2", slot_idx=1, role="DYNAMIC_STATE", si_dim=(0,)*7),
-            m.SlotSpec(symbol="alpha", slot_idx=2, role="CONTROL_PARAM", si_dim=(0,)*7),
-            m.SlotSpec(symbol="xsum", slot_idx=3, role="DERIVED_OBSERVABLE", si_dim=(0,)*7),
-        ),
-        omega={"x1": (0.01, 0.99), "x2": (0.01, 0.99), "alpha": (0.5, 0.5), "xsum": (0.0, 2.0)},
-        control_values={"alpha": 0.5},
-        mechanism_parameters=("alpha",),
-        equations={
-            "x1": m.EquationSpec(kind="FIXED_POINT_RESIDUAL", state_symbol="x1", expression="(0.4 + alpha - x1) / (1.0 + x1 + x2) + (x2 - 0.3)", si_dim=(0,)*7),
-            "x2": m.EquationSpec(kind="FIXED_POINT_RESIDUAL", state_symbol="x2", expression="(0.3 - x2) - (x1 - (0.4 + alpha))", si_dim=(0,)*7),
-            "xsum": m.EquationSpec(kind="ALGEBRAIC", expression="x1 + x2", si_dim=(0,)*7),
-        },
-        obligations=(
-            m.Obligation(id="o1", obligation_class="HYPOTHESIS_TARGET", expression="xsum >= 0.9", prompt_quote="Sum x1 + x2 is at least 0.9 at equilibrium.", prompt_span=(0, 44)),
-        ),
-        environmental_assumptions=(),
-        h_ihcg="",
-    )
-    ihcg = raw_ihcg.model_copy(update={"h_ihcg": _native.py_compute_ihcg_digest(raw_ihcg.model_dump_json())})
-    sm = ResearchStateMachine(str(tmp_path))
-    st = ResearchRunState(blueprint=bp, ihcg=ihcg, research_stage=1)
-    ev = derive_evidence(sm, st, san_code, phase="execution")
-    assert ev.fidelity.passed is True
-    cert, _, _ = ep.evaluate_execution(
-        bp, ihcg, ev, executable_digest=ev.executable_digest,
-        vault=ResearchVaultManager(tmp_path / "vault"), attempt=1, precision_refined=False, preserved={},
-    )
-    assert cert.epistemic_verdict == m.EpistemicVerdict.VERIFIED_DISCOVERY
-    assert cert.purity_audit.enforcement_ratio == 0.0
 
 
 def test_default_verification_expression_normalizes_variadic_max_min():
@@ -982,83 +807,6 @@ def test_default_verification_expression_normalizes_variadic_max_min():
     assert iv.lo == pytest.approx(8.0) and iv.hi == pytest.approx(8.0)
 
 
-@pytest.mark.asyncio
-async def test_evaluate_epistemic_routes_recoverable_algebraic_mismatch_to_reflex_heal(tmp_path):
-    import invar_agent._native as _native
-    from invar_agent.healing.structural import is_structural_failure
-    from invar_agent.research.state_machine import ResearchBlueprint, ResearchRunState, ResearchStateMachine
-    from invar_agent.research.stochastic_equilibrium import UnsupportedVerification, derive_evidence
-
-    bad_code = "\n".join([
-        "import math",
-        "def simulation_step(buf, dt):",
-        "    x = buf.data[0]",
-        "    alpha = buf.data[2]",
-        "    buf.data[0] = x + dt * (0.1 + alpha - x)",
-        "    buf.data[1] = -x * math.log(x + 1e-12)",
-    ])
-    good_code = bad_code.replace("x + 1e-12", "x")
-    bp = ResearchBlueprint.model_validate({
-        "blueprint_id": "bp_heal_mismatch",
-        "title": "Entropy Fix",
-        "falsifiable_hypothesis": "Entropy at interior x*=0.37 exceeds 0.355",
-        "research_prompt": "Find x* solving 0.1 + alpha - x = 0 with H = -x*log(x) >= 0.355.",
-        "search_queries": [],
-        "variable_map": {"x": 0, "H": 1, "alpha": 2},
-        "slot_roles": {"x": "evolving_state", "H": "diagnostic"},
-        "code_template": bad_code,
-        "contracts": [{
-            "contract_id": "c1",
-            "target_backend": "cpp",
-            "initial_state": [0.35, 0.367, 0.27],
-            "dt": 0.05,
-            "steps": 40,
-            "invariants": [{"variable_name": "H", "assertion": "state[1] >= 0.355", "tolerance": 1e-9}],
-        }],
-    })
-    raw_ihcg = m.IhcgGraph(
-        archetype="FIXED_POINT",
-        quantifier_mode="EXISTS",
-        slots=(
-            m.SlotSpec(symbol="x", slot_idx=0, role="DYNAMIC_STATE", si_dim=(0,) * 7),
-            m.SlotSpec(symbol="H", slot_idx=1, role="DERIVED_OBSERVABLE", si_dim=(0,) * 7),
-            m.SlotSpec(symbol="alpha", slot_idx=2, role="CONTROL_PARAM", si_dim=(0,) * 7),
-        ),
-        omega={"x": (0.05, 0.9), "H": (0.0, 1.0), "alpha": (0.27, 0.27)},
-        control_values={"alpha": 0.27},
-        mechanism_parameters=("alpha",),
-        equations={
-            "x": m.EquationSpec(kind="FIXED_POINT_RESIDUAL", state_symbol="x", expression="0.1 + alpha - x", si_dim=(0,) * 7),
-            "H": m.EquationSpec(kind="ALGEBRAIC", expression="-x * log(x)", si_dim=(0,) * 7),
-        },
-        obligations=(
-            m.Obligation(id="o1", obligation_class="HYPOTHESIS_TARGET", expression="H >= 0.355", prompt_quote="H >= 0.355", prompt_span=(0, 10)),
-        ),
-        environmental_assumptions=(),
-        h_ihcg="",
-    )
-    ihcg = raw_ihcg.model_copy(update={"h_ihcg": _native.py_compute_ihcg_digest(raw_ihcg.model_dump_json())})
-    sm = ResearchStateMachine(str(tmp_path))
-    st = ResearchRunState(blueprint=bp, ihcg=ihcg, research_stage=1, heal_count=0)
-
-    with pytest.raises(UnsupportedVerification, match=r"ALGEBRAIC_EXECUTABLE_MISMATCH: slot='H'"):
-        derive_evidence(sm, st, bad_code, phase="execution")
-
-    decision = await sm._evaluate_epistemic(st, phase="post_execution", code=bad_code)
-    assert decision is not None
-    assert decision.action == "REFLEX_HEAL"
-    assert decision.reason.startswith("EXECUTABLE_IHCG_MISMATCH: ALGEBRAIC_EXECUTABLE_MISMATCH: slot='H'")
-    assert is_structural_failure(decision.reason) is True
-
-    st.heal_count = 2
-    exhausted = await sm._evaluate_epistemic(st, phase="post_execution", code=bad_code)
-    assert exhausted is None
-    assert st.epistemic_verdict == "INCONCLUSIVE_UNVERIFIED"
-
-    st.heal_count = 1
-    good_decision = await sm._evaluate_epistemic(st, phase="post_execution", code=good_code)
-    assert good_decision is not None
-    assert st.epistemic_verdict == "VERIFIED_DISCOVERY"
 
 
 def test_auto_populate_variable_map_preserves_ihcg_suffix_names():
@@ -1174,158 +922,8 @@ async def test_fixed_point_null_ablation_symbolic_cancellation_certifies_rps_equ
     assert st.meaningfulness_certificate.purity_audit.enforcement_ratio == 0.0
 
 
-@pytest.mark.asyncio
-async def test_fixed_point_ode_kernel_accepts_sanitizer_domain_guards_when_domain_proven(tmp_path):
-    import invar_agent._native as _native
-    from invar_agent.healing.deterministic_ast import sanitize_intrinsics
-    from invar_agent.research.state_machine import ResearchBlueprint, ResearchRunState, ResearchStateMachine
-
-    raw_code = "\n".join([
-        "import math",
-        "def simulation_step(buf, dt):",
-        "    x = buf.data[0]",
-        "    alpha = buf.data[3]",
-        "    r = (0.1 + alpha) - x",
-        "    buf.data[0] = x + dt * r",
-        "    buf.data[1] = -x * math.log(x)",
-        "    buf.data[2] = math.sqrt(r * r)",
-    ])
-    san_code = sanitize_intrinsics(raw_code).code
-    assert "max(" in san_code
-    bp = ResearchBlueprint.model_validate({
-        "blueprint_id": "bp_san_guard",
-        "title": "Sanitized Sqrt Log Regression",
-        "falsifiable_hypothesis": "Entropy H >= 0.355 and residual l2 <= 0.05 at x*=0.37.",
-        "research_prompt": "Test H >= 0.355.",
-        "search_queries": [],
-        "variable_map": {"x": 0, "H": 1, "res": 2, "alpha": 3},
-        "code_template": san_code,
-        "contracts": [{
-            "contract_id": "c1",
-            "target_backend": "cpp",
-            "initial_state": [0.37, 0.367, 0.0, 0.27],
-            "dt": 0.05,
-            "steps": 40,
-            "invariants": [
-                {"variable_name": "H", "assertion": "state[1] >= 0.355", "tolerance": 1e-9},
-                {"variable_name": "res", "assertion": "state[2] <= 0.05", "tolerance": 1e-9},
-            ],
-        }],
-    })
-    raw_ihcg = m.IhcgGraph(
-        archetype="FIXED_POINT",
-        quantifier_mode="EXISTS",
-        slots=(
-            m.SlotSpec(symbol="x", slot_idx=0, role="DYNAMIC_STATE", si_dim=(0,) * 7),
-            m.SlotSpec(symbol="H", slot_idx=1, role="DERIVED_OBSERVABLE", si_dim=(0,) * 7),
-            m.SlotSpec(symbol="res", slot_idx=2, role="DERIVED_OBSERVABLE", si_dim=(0,) * 7),
-            m.SlotSpec(symbol="alpha", slot_idx=3, role="CONTROL_PARAM", si_dim=(0,) * 7),
-        ),
-        omega={"x": (0.05, 0.9), "H": (0.0, 1.0), "res": (0.0, 2.0), "alpha": (0.27, 0.27)},
-        control_values={"alpha": 0.27},
-        mechanism_parameters=("alpha",),
-        equations={
-            "x": m.EquationSpec(kind="FIXED_POINT_RESIDUAL", state_symbol="x", expression="0.1 + alpha - x", si_dim=(0,) * 7),
-            "H": m.EquationSpec(kind="ALGEBRAIC", expression="-x * log(x)", si_dim=(0,) * 7),
-            "res": m.EquationSpec(kind="ALGEBRAIC", expression="sqrt(((0.1 + alpha) - x) ** 2)", si_dim=(0,) * 7),
-        },
-        obligations=(
-            m.Obligation(id="o1", obligation_class="HYPOTHESIS_TARGET", expression="H >= 0.355 and res <= 0.05", prompt_quote="H >= 0.355", prompt_span=(0, 10)),
-        ),
-        environmental_assumptions=(),
-        h_ihcg="",
-    )
-    ihcg = raw_ihcg.model_copy(update={"h_ihcg": _native.py_compute_ihcg_digest(raw_ihcg.model_dump_json())})
-    sm = ResearchStateMachine(str(tmp_path))
-    st = ResearchRunState(blueprint=bp, ihcg=ihcg, research_stage=1)
-    await sm._evaluate_epistemic(st, phase="post_execution", code=san_code)
-    assert st.epistemic_verdict == "VERIFIED_DISCOVERY"
-    assert st.meaningfulness_certificate.purity_audit.enforcement_ratio == 0.0
 
 
-@pytest.mark.asyncio
-async def test_fixed_point_res_name_subs_and_negative_discriminant_sqrt_guard(tmp_path):
-    import invar_agent._native as _native
-    from invar_agent.healing.deterministic_ast import sanitize_intrinsics
-    from invar_agent.research.state_machine import ResearchBlueprint, ResearchRunState, ResearchStateMachine
-
-    raw_code = "\n".join([
-        "import math",
-        "def simulation_step(buf, dt):",
-        "    x = buf.data[0]",
-        "    y = buf.data[1]",
-        "    alpha = buf.data[6]",
-        "    f1 = (0.1 + alpha) - x + 0.5 * (y - 0.5)",
-        "    f2 = (0.5 - y) - 0.5 * (x - (0.1 + alpha))",
-        "    buf.data[0] = x + dt * f1",
-        "    buf.data[1] = y + dt * f2",
-        "    buf.data[2] = f1",
-        "    buf.data[3] = -x * math.log(x)",
-        "    tr = -2.0",
-        "    det = 1.25",
-        "    disc = tr * tr - 4.0 * det",
-        "    eig_val = 0.5 * (tr + math.sqrt(max(0.0, disc)))",
-        "    buf.data[4] = eig_val",
-        "    buf.data[5] = y - x",
-    ])
-    san_code = sanitize_intrinsics(raw_code).code
-    bp = ResearchBlueprint.model_validate({
-        "blueprint_id": "bp_res_name_sqrt",
-        "title": "Residual Name Subs and Complex Discriminant",
-        "falsifiable_hypothesis": "At x*=0.37, y*=0.5, |f1|<=1e-3, H>=0.355, eig_real<=-0.5.",
-        "research_prompt": "Test F1<=1e-3, H>=0.355, eig_real<=-0.5.",
-        "search_queries": [],
-        "variable_map": {"x": 0, "y": 1, "F1": 2, "H": 3, "eig": 4, "diff": 5, "alpha": 6},
-        "code_template": san_code,
-        "contracts": [{
-            "contract_id": "c1",
-            "target_backend": "cpp",
-            "initial_state": [0.37, 0.5, 0.0, 0.367, -1.0, 0.13, 0.27],
-            "dt": 0.05,
-            "steps": 40,
-            "invariants": [
-                {"variable_name": "F1", "assertion": "abs(state[2]) <= 1e-3", "tolerance": 1e-9},
-                {"variable_name": "H", "assertion": "state[3] >= 0.355", "tolerance": 1e-9},
-                {"variable_name": "eig", "assertion": "state[4] <= -0.5", "tolerance": 1e-9},
-                {"variable_name": "diff", "assertion": "state[5] >= -0.05", "tolerance": 1e-9},
-            ],
-        }],
-    })
-    raw_ihcg = m.IhcgGraph(
-        archetype="FIXED_POINT",
-        quantifier_mode="EXISTS",
-        slots=(
-            m.SlotSpec(symbol="x", slot_idx=0, role="DYNAMIC_STATE", si_dim=(0,) * 7),
-            m.SlotSpec(symbol="y", slot_idx=1, role="DYNAMIC_STATE", si_dim=(0,) * 7),
-            m.SlotSpec(symbol="F1", slot_idx=2, role="DERIVED_OBSERVABLE", si_dim=(0,) * 7),
-            m.SlotSpec(symbol="H", slot_idx=3, role="DERIVED_OBSERVABLE", si_dim=(0,) * 7),
-            m.SlotSpec(symbol="eig", slot_idx=4, role="DERIVED_OBSERVABLE", si_dim=(0,) * 7),
-            m.SlotSpec(symbol="diff", slot_idx=5, role="DERIVED_OBSERVABLE", si_dim=(0,) * 7),
-            m.SlotSpec(symbol="alpha", slot_idx=6, role="CONTROL_PARAM", si_dim=(0,) * 7),
-        ),
-        omega={"x": (0.05, 0.9), "y": (0.05, 0.9), "F1": (-2.0, 2.0), "H": (0.0, 1.0), "eig": (-3.0, 3.0), "diff": (-1.0, 1.0), "alpha": (0.27, 0.27)},
-        control_values={"alpha": 0.27},
-        mechanism_parameters=("alpha",),
-        equations={
-            "F1": m.EquationSpec(kind="FIXED_POINT_RESIDUAL", state_symbol="x", expression="0.1 + alpha - x + 0.5 * (y - 0.5)", si_dim=(0,) * 7),
-            "F2": m.EquationSpec(kind="FIXED_POINT_RESIDUAL", state_symbol="y", expression="(0.5 - y) - 0.5 * (x - (0.1 + alpha))", si_dim=(0,) * 7),
-            "H": m.EquationSpec(kind="ALGEBRAIC", expression="-x * log(x)", si_dim=(0,) * 7),
-            "eig": m.EquationSpec(kind="ALGEBRAIC", expression="0.5 * (-2.0 + sqrt(max(0.0, (-2.0) ** 2 - 4.0 * 1.25)))", si_dim=(0,) * 7),
-            "diff": m.EquationSpec(kind="ALGEBRAIC", expression="y - x", si_dim=(0,) * 7),
-        },
-        obligations=(
-            m.Obligation(id="o1", obligation_class="HYPOTHESIS_TARGET", expression="abs(F1) <= 1e-3 and H >= 0.355 and eig <= -0.5", prompt_quote="abs(F1) <= 1e-3 and H >= 0.355", prompt_span=(0, 32)),
-        ),
-        environmental_assumptions=(),
-        h_ihcg="",
-    )
-    ihcg = raw_ihcg.model_copy(update={"h_ihcg": _native.py_compute_ihcg_digest(raw_ihcg.model_dump_json())})
-    sm = ResearchStateMachine(str(tmp_path))
-    st = ResearchRunState(blueprint=bp, ihcg=ihcg, research_stage=1)
-    await sm._evaluate_epistemic(st, phase="post_execution", code=san_code)
-    assert st.epistemic_verdict == "VERIFIED_DISCOVERY"
-    assert st.meaningfulness_certificate.fidelity_audit.epsilon_disc < 1e-3
-    assert st.meaningfulness_certificate.purity_audit.enforcement_ratio == 0.0
 
 
 

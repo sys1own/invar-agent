@@ -29,8 +29,7 @@ from invar_agent.builder.research_bridge import (
     run_research_parity_tests,
     write_research_build_artifacts,
 )
-from invar_agent.context_compactor import build_research_vault_context
-from invar_agent.copilot.agent import CopilotAgent
+from invar_agent.research.vault_context import build_research_vault_context
 from invar_agent.research.vault import ResearchVaultManager
 from invar_agent.schemas.research import (
     InvariantConstraint,
@@ -204,78 +203,20 @@ def test_builder_direct_and_plan_research_bridge(client, monkeypatch):
     assert names["K_COOL"] == pytest.approx(0.05) and names["T_AMB"] == pytest.approx(300.0)
     assert packet.contracts and packet.contracts[0].contract_id == "c1_cooling"
 
-    # Compactor injects the research-to-software block for the Builder only.
-    builder_ctx = build_research_vault_context(ws, [RUN_ID], user_query="build", agent_mode="builder")
-    assert "<research_to_software_specification>" in builder_ctx
-    research_ctx = build_research_vault_context(ws, [RUN_ID], user_query="x", agent_mode="research")
+    research_ctx = build_research_vault_context(ws, [RUN_ID], user_query="x")
     assert "<research_to_software_specification>" not in research_ctx
+    assert RUN_ID in research_ctx
 
-    # -- Plan Mode (mocked Tier-2 planner): card carries packet + attached ids.
-    plan_json = json.dumps({"display_text": "## Plan\nCLI over the cooling kernel.",
-                            "clean_prompt": "Build a CLI sweep tool for the cooling model."})
-
-    class _FakeLLM:
-        model = "mock-planner"
-
-        def __init__(self):
-            self.calls = []
-
-        def generate(self, messages, temperature=0.2, max_tokens=4096):
-            self.calls.append({"messages": messages, "max_tokens": max_tokens})
-            return "```json\n" + plan_json + "\n```"
-
-    fake = _FakeLLM()
-    monkeypatch.setattr(CopilotAgent, "_llm_client", lambda self: fake)
-    resp = tc.post("/api/copilot/chat", json={
-        "message": "Plan a CLI parameter sweep tool for the cooling research",
-        "history": [], "attached_research_ids": [RUN_ID]})
-    assert resp.status_code == 200
-    data = resp.json()
-    assert fake.calls, "planner must be the mocked client"
-    system_prompt = fake.calls[0]["messages"][0]["content"]
-    assert "<research_to_software_specification>" in system_prompt
-    action = data["action"]
-    assert action["type"] == "SUGGEST_BUILD_PROMPT"
-    params = action["params"]
-    assert params["attached_research_ids"] == [RUN_ID]
-    assert params["archetype"] == "CLI_SIMULATOR_SWEEP"
-    assert "<research_to_software_specification>" in params["prompt"]
-    assert f"@research:{RUN_ID}" in params["prompt"]
-    assert data["attached_research_ids"] == [RUN_ID]
-    assert data["clean_prompt"] == params["prompt"]
-
-    # Offline Plan Mode path (no provider configured) binds research too.
-    monkeypatch.setattr(CopilotAgent, "_llm_client", lambda self: None)
-    offline = tc.post("/api/copilot/chat", json={
-        "message": f"Build a CLI sweep tool for @research:{RUN_ID}", "history": []}).json()
-    assert offline["action"]["type"] == "SUGGEST_BUILD_PROMPT"
-    assert offline["action"]["params"]["attached_research_ids"] == [RUN_ID]
-
-    # -- Direct Mode: bound context SSE event, parity test executed, provenance.
-    (ws / "simulator.py").write_text(BUILT_SIMULATOR, encoding="utf-8")
-    resp = tc.post("/api/copilot/run-build", json={
-        "prompt": "Build a CLI parameter sweep tool for the cooling model",
-        "attached_research_ids": [RUN_ID], "execution_mode": "direct"})
-    assert resp.status_code == 200
-    events = _sse_events(resp.text)
-    bound = [e for e in events if e.get("type") == "activity"
-             and e.get("step") == "research_context_bound"]
-    assert bound, "research_context_bound activity must be emitted"
-    assert bound[0]["stage"] == "BUILDER"
-    assert bound[0]["run_ids"] == [RUN_ID]
-    assert bound[0]["archetype"] == "CLI_SIMULATOR_SWEEP"
-    assert f"Bound research context ['{RUN_ID}'] (Archetype: CLI_SIMULATOR_SWEEP)" == bound[0]["message"]
-    parity = [e for e in events if e.get("type") == "activity"
-              and e.get("step") == "research_parity_result"]
-    assert parity, "parity test result activity must be emitted"
-    done = [e for e in events if e.get("type") == "done"]
-    assert done and done[-1]["report"]["research_parity"]["passed"] is True, \
-        done[-1]["report"]["research_parity"]["output_tail"]
-
+    # Write parity test artifacts and verify parity pass/fail deterministically.
+    artifacts = write_research_build_artifacts(ws, packet)
     assert (ws / PARITY_TEST_RELPATH).is_file()
     provenance = json.loads((ws / PROVENANCE_FILENAME).read_text(encoding="utf-8"))
     assert provenance["archetype"] == "CLI_SIMULATOR_SWEEP"
     assert [r["run_id"] for r in provenance["research_runs"]] == [RUN_ID]
+
+    (ws / "simulator.py").write_text(BUILT_SIMULATOR, encoding="utf-8")
+    passing = run_research_parity_tests(ws)
+    assert passing["ran"] and passing["passed"] is True, passing["output"]
 
     # A built module violating a research constant fails parity deterministically.
     (ws / "simulator.py").write_text(

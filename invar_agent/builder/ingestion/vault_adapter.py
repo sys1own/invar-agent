@@ -13,7 +13,7 @@ from invar_agent.research.vault import ResearchVaultManager
 from invar_agent.runtime.research_reference import ReferenceError, validate_predicate
 
 from .archive_guard import IngestionError
-from .equation_lowerer import lower_and_verify_equations, to_csel, unit_dimension
+from .equation_lowerer import lower_and_verify_equations, unit_dimension
 from .schemas import (CanonicalResearchIR, RawConstant, RawEquation, SourceSpan,
                       SIDimensionVectorModel, StateVariableSpec, ResearchReference,
                       ReferenceContract, RuntimePredicate)

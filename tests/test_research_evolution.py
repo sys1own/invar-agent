@@ -14,8 +14,7 @@ from invar_agent.research.accretion import (
 )
 from invar_agent.research.feasibility import (evaluate_research_feasibility,
                                              _heuristic_verdict)
-from invar_agent.research.planner import (heuristic_guided_queries, parse_blueprint,
-                                         synthesize_accretive_stage)
+from invar_agent.research.blueprint_parse import parse_blueprint
 from invar_agent.research.search import LiteratureSearchClient, LiteratureResult
 from invar_agent.research.smt import check_invariants_consistent, HAVE_Z3
 from invar_agent.research.state_machine import (ResearchStateMachine,
@@ -122,60 +121,12 @@ async def test_ode_reference_refinement_keeps_candidate_when_no_repair(tmp_path,
 # -- accretion ---------------------------------------------------------------
 
 
-def test_nested_scalar_rhs_is_lifted_without_weakening_v9_guard():
-    from invar_agent.healing.deterministic_ast import sanitize_intrinsics
-    from invar_agent.research.evolution import check_evolution_reference
-    code = '''def simulation_step(buf,dt):
-    x=buf.data[0]
-    k=buf.data[1]
-    def derivative(y):
-        return -k*y*y
-    a=derivative(x)
-    b=derivative(x+dt*a/2)
-    c=derivative(x+dt*b/2)
-    d=derivative(x+dt*c)
-    buf.data[0]=x+dt*(a+2*b+2*c+d)/6
-'''
-    assert any('nested function' in violation for violation in v9_transpiler_violations(code))
-    result = sanitize_intrinsics(code)
-    assert not v9_transpiler_violations(result.code)
-    bp = dict(research_prompt='dx/dt = -k*x*x; k = 0.2 1/s',variable_map={'x':0,'k':1},
-        contracts=[dict(contract_id='c',initial_state=[1.,.2],dt=.1,steps=20,invariants=[])])
-    assert check_evolution_reference(bp,{},result.code)['integration_scheme']=='rk4'
-    assert sanitize_intrinsics(result.code).code==result.code
 
 
-def test_closure_lifting_does_not_accept_escaping_or_recursive_functions():
-    from invar_agent.healing.deterministic_ast import sanitize_intrinsics
-    for body in ('callback = derivative', 'value = derivative(x)'):
-        code = 'def simulation_step(buf,dt):\n    x=buf.data[0]\n    def derivative(y):\n        return derivative(y)\n    '+body+'\n'
-        assert any('nested function' in violation for violation in v9_transpiler_violations(sanitize_intrinsics(code).code))
 
 
-def test_declared_dynamics_are_not_replaced_by_contract_projections():
-    from invar_agent.healing.deterministic_ast import sanitize_intrinsics
-    from invar_agent.research.evolution import check_evolution_reference
-    code = 'def simulation_step(buf,dt):\n    buf.data[0] -= dt*buf.data[0]\n'
-    contracts = [dict(contract_id='c',initial_state=[1.],dt=.1,steps=20,
-        invariants=[dict(variable_name='mass',assertion='abs(state[0]-initial[0]) <= 0.15',tolerance=.15)])]
-    result = sanitize_intrinsics(code,contracts=contracts,preserve_dynamics=True)
-    bp = dict(research_prompt='dx/dt = -x',variable_map={'x':0},contracts=contracts)
-    assert check_evolution_reference(bp,{},result.code)['integration_scheme']=='euler'
-    assert not any('project' in note or 'upper-bound' in note for note in result.notes)
 
 
-def test_lifted_helpers_do_not_shadow_existing_local_or_argument_names():
-    from invar_agent.healing.deterministic_ast import sanitize_intrinsics
-    code = '''def simulation_step(buf,dt,_invar_local_simulation_step_derivative=1.):
-    _invar_local_simulation_step_derivative_=2.
-    def derivative(x):
-        return -x
-    buf.data[0]+=dt*derivative(buf.data[0])
-'''
-    result=sanitize_intrinsics(code)
-    assert not v9_transpiler_violations(result.code)
-    functions={node.name for node in ast.parse(result.code).body if isinstance(node,ast.FunctionDef)}
-    assert '_invar_local_simulation_step_derivative__' in functions
 
 def test_pin_and_unified_driver():
     pinned = pin_layer_code(STAGE1, 1)
@@ -504,26 +455,8 @@ async def test_refused_impossible_short_circuits(tmp_path):
 
 # -- planner --------------------------------------------------------------------
 
-def test_guided_queries_heuristic_telemetry_steered():
-    qs = heuristic_guided_queries("oscillator damping", "H",
-                                  {"energy_drift": 0.4, "finite": 1.0}, [])
-    assert any("drift" in q or "symplectic" in q for q in qs)
-    qs2 = heuristic_guided_queries("x", "H", {"finite": 0.0}, ["DIVERGED non-finite"])
-    assert any("stability" in q or "CFL" in q for q in qs2)
 
 
-@pytest.mark.asyncio
-async def test_synthesize_accretive_stage_parses_llm_json():
-    async def llm(prompt):
-        assert "layer_1_step" in prompt or "verified module" in prompt.lower()
-        return json.dumps({"code": STAGE2_COUPLED,
-                           "contracts": [_contract("s2").model_dump()],
-                           "rationale": "ok"})
-    out = await synthesize_accretive_stage(
-        llm, stage=2, total=2, objective="add damping", verified_code=STAGE1,
-        verified_contracts=[], telemetry={}, literature=[], failures=[])
-    assert out["code"].startswith("\nimport math") or "def simulation_step" in out["code"]
-    VerificationContract.model_validate(out["contracts"][0])
 
 
 def test_parse_blueprint_accepts_new_fields():

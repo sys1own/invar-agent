@@ -8,11 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from invar_agent.context_compactor import (
-    GREENFIELD_BLOCK,
-    build_research_vault_context,
-    build_software_codebase_context,
-)
+from invar_agent.research.vault_context import build_research_vault_context
 from invar_agent.research.vault import ResearchVaultManager, migrate_legacy_research_artifacts
 from invar_agent.research.broadcaster import ResearchRunManager, ResearchEventBroadcaster
 from invar_agent.research.state_machine import ResearchRunState
@@ -139,29 +135,6 @@ def test_legacy_migration_and_clean_file_tree(tmp_path):
     data = client.get("/api/files").json()
     names = [c["name"] for c in data["children"]]
     assert names == ["hello.py"]
-
-
-# -- Test 2: greenfield software context isolation ------------------------------
-
-def test_greenfield_software_context_isolation(tmp_path):
-    _populate_vault(tmp_path)
-    ctx = build_software_codebase_context(tmp_path)
-    assert "GREENFIELD_WORKSPACE" in ctx
-    # No research artifacts leak into the software context.
-    assert "research/cabi" not in ctx
-    assert "@research:" not in ctx
-    assert "unified_module_code" not in ctx
-    assert ctx == GREENFIELD_BLOCK or "GREENFIELD_WORKSPACE" in ctx
-
-    # Copilot system prompt must carry the greenfield state and the vault digest.
-    from invar_agent.copilot.agent import CopilotAgent
-
-    agent = CopilotAgent(tmp_path, provider="deepseek", api_key="sk-test",
-                         client_factory=lambda *a, **k: None)
-    prompt = agent.system_prompt(user_query="build an N-body simulator")
-    assert "GREENFIELD_WORKSPACE" in prompt
-    assert "@research:mars_600kg_entry" in prompt
-    assert "research/cabi" not in prompt
 
 
 # -- Test 3: research-to-builder context injection ------------------------------

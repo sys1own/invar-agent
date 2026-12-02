@@ -7,7 +7,7 @@ import pytest
 
 from invar_agent.research.epistemic import compile_blueprint_ihcg
 from invar_agent.research.formal_evidence import attach_formal_evidence
-from invar_agent.research.planner import generate_plan_with_feasibility, generate_research_plan, parse_blueprint
+from invar_agent.research.blueprint_parse import parse_blueprint
 from invar_agent.schemas.research import ResearchBlueprint
 
 
@@ -42,47 +42,8 @@ def repaired_plan(saved):
                 environmental_assumptions=[],quantifier_mode="EXISTS",mechanism_parameters=[])))
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("combined",[True,False])
-async def test_saved_missing_evidence_requires_bounded_formalization(saved_plan,combined):
-    calls = []
-
-    async def provider(prompt):
-        calls.append(prompt)
-        return json.dumps(saved_plan if combined else saved_plan["blueprint"])
-
-    planner = generate_plan_with_feasibility if combined else generate_research_plan
-    with pytest.raises((ValueError,RuntimeError),match="FORMALIZATION_VALIDATION_FAILED"):
-        await planner(saved_plan["blueprint"]["research_prompt"],llm_complete=provider,fallback=False)
-    # BUG-030: identical-fingerprint breaker stops on formalization attempt 2 (1 plan + 2 formalization = 3).
-    assert len(calls) == 3
-    assert "ihcg_evidence" in calls[1] and "expected ONLY" in calls[2]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("combined",[True,False])
-async def test_saved_plan_then_explicit_repair_reaches_formal_ingest(saved_plan,combined):
-    corrected = repaired_plan(saved_plan)
-    calls = []
-
-    async def provider(prompt):
-        calls.append(prompt)
-        if len(calls) == 1:
-            core = dict(corrected, ihcg_evidence=None)
-            return json.dumps({"feasibility":saved_plan["feasibility"],"blueprint":core} if combined else core)
-        return json.dumps(corrected['ihcg_evidence'])
-
-    planner = generate_plan_with_feasibility if combined else generate_research_plan
-    result = await planner(saved_plan["blueprint"]["research_prompt"],llm_complete=provider,fallback=False)
-    assert len(calls) == 2
-    assert result["source"] == "llm"
-    bp = ResearchBlueprint.model_validate(result["blueprint"])
-    graph = compile_blueprint_ihcg(bp)
-    assert graph is not None and graph.quantifier_mode == "EXISTS"
-    assert bp.research_prompt == saved_plan["blueprint"]["research_prompt"]
-    assert bp.ihcg_evidence["domain"] == corrected["ihcg_evidence"]["domain"]
-    assert graph.obligations[0].expression == "eta >= 0.65"
-    assert {slot.symbol:slot.si_dim for slot in graph.slots}["Qin"] == (1,2,-2,0,0,0,0)
 
 
 def test_normalizer_preserves_emitted_evidence(saved_plan):
@@ -135,25 +96,3 @@ def test_prose_extractor_does_not_guess_live_aliases_or_units(saved_plan):
     assert "eta" not in bp.variable_map
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("fault",["dimensions","domain","weak_contract"])
-async def test_invalid_formal_repair_is_not_admitted(saved_plan,fault):
-    corrected = copy.deepcopy(repaired_plan(saved_plan))
-    if fault == "dimensions": corrected["ihcg_evidence"]["evidence"]["slots"][0]["si_dim"] = []
-    elif fault == "domain": del corrected["ihcg_evidence"]["domain"]["W"]
-    else: corrected["contracts"][0]["invariants"][0]["assertion"] = "state[5] >= 0.64"
-    calls = []
-
-    async def provider(prompt):
-        calls.append(prompt)
-        return json.dumps({"feasibility":saved_plan["feasibility"],"blueprint":corrected} if len(calls) == 1 else corrected['ihcg_evidence'])
-
-    if fault == 'domain':
-        result = await generate_plan_with_feasibility(saved_plan["blueprint"]["research_prompt"],llm_complete=provider,fallback=False)
-        assert result['blueprint']['ihcg_evidence']['domain']['W'][0] <= 50 <= result['blueprint']['ihcg_evidence']['domain']['W'][1]
-        assert len(calls) == 2
-    else:
-        with pytest.raises(ValueError):
-            await generate_plan_with_feasibility(saved_plan["blueprint"]["research_prompt"],llm_complete=provider,fallback=False)
-        # BUG-030: identical-fingerprint breaker stops on formalization attempt 2 (1 plan + 2 formalization = 3).
-        assert len(calls) == 3

@@ -21,34 +21,6 @@ from invar_agent.schemas.research import FeasibilityAssessment, FeasibilityVerdi
 from invar_agent.server import create_app
 
 
-def test_windows_terminal_cr_executes(tmp_path: Path) -> None:
-    """Test 18: sending 'echo <marker>\\r' over /api/v1/terminal/ws executes and outputs the marker."""
-    app = create_app(workspace_root=tmp_path)
-    marker = "INVAR_TERM_CR_OK_7391"
-    escapes = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]")
-    with TestClient(app) as client:
-        with client.websocket_connect("/api/v1/terminal/ws") as ws:
-            async def collect() -> str:
-                collected = ""
-                with anyio.move_on_after(8):
-                    while True:
-                        message = await ws._send_rx.receive()
-                        if message["type"] == "websocket.close":
-                            break
-                        collected += message["text"]
-                        plain = escapes.sub("", collected)
-                        if marker in (line.strip() for line in plain.splitlines()):
-                            return collected
-                pytest.fail(f"Command did not execute before terminal close or timeout: {collected!r}")
-
-            ws.send_text(f"echo {marker}\r")
-            collected = ws.portal.call(collect)
-    assert marker in collected, f"Expected {marker!r} in terminal output, got: {collected!r}"
-    lines = [ln.strip() for ln in escapes.sub("", collected).splitlines() if ln.strip()]
-    assert any(ln == marker for ln in lines), f"Command did not execute (only echoed?): {lines!r}"
-    assert len(app.state.terminal_manager) == 0
-
-
 def test_plan_clarification_returns_200(tmp_path: Path) -> None:
     """Test 20: /api/v1/research/plan returns HTTP 200 with structured questions on NEEDS_CLARIFICATION."""
     app = create_app(workspace_root=tmp_path)

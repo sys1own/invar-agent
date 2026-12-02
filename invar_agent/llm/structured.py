@@ -5,7 +5,7 @@ Tier-D SAP recovery is injected by the caller (`recover_json_fn`).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
 from typing import Any, Callable, Mapping
 

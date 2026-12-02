@@ -8,7 +8,6 @@ import pytest
 
 invar_agent_native = pytest.importorskip("invar_agent._native")
 from invar_agent._native import PyDeterministicHealer, PyGoiSolver, PyHinEngine, PyHisRegister
-from invar_agent.verification.holographic import HolographicVerifier, extract_boundary_signature
 
 
 def _node(node_id, reads, writes):
@@ -109,29 +108,6 @@ def test_his_register_public_boundary_sensitivity():
     reg.update_module_boundary("pkg/a.py", "def f(x: int) -> int")
     reg.update_module_boundary("pkg/b.py", "class B: method()")
     digest_before = reg.project_boundary_digest()
-
-    # Private body edits never move the boundary digest.
-    sig_private = extract_boundary_signature(
-        "def public_api(x):\n    helper = 1\n    return x + helper\n\ndef _private():\n    return 'changed body'\n"
-    )
-    sig_private2 = extract_boundary_signature(
-        "def public_api(x):\n    helper = 999\n    return x * helper\n\ndef _private():\n    return 'different body entirely'\n"
-    )
-    assert sig_private == sig_private2
-
-    verifier = HolographicVerifier()
-    files_v1 = {"pkg/a.py": "def public_api(x):\n    return x + 1\n"}
-    files_v2 = {"pkg/a.py": "def public_api(x):\n    return x + 999999\n"}
-    files_v3 = {"pkg/a.py": "def public_api(x, y):\n    return x + y\n"}
-    d1 = verifier.encode_bulk_ast_to_boundary(files_v1)
-    d2 = verifier.encode_bulk_ast_to_boundary(files_v2)
-    d3 = verifier.encode_bulk_ast_to_boundary(files_v3)
-    assert d1 == d2  # private body change: identical digest
-    assert d1 != d3  # public signature change: digest moves
-    verifier.encode_bulk_ast_to_boundary(files_v1)
-    assert verifier.register.verify_boundary_parity(d1)
-    verifier.encode_bulk_ast_to_boundary(files_v3)
-    assert not verifier.register.verify_boundary_parity(d1)
     assert len(digest_before) == 64
 
 

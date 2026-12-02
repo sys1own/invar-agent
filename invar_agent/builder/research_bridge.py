@@ -36,7 +36,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..research.vault import ResearchVaultManager
-from .archetypes import (ARCHETYPE_REGISTRY, ArchetypeClassificationResult,
+from .archetypes import (ArchetypeClassificationResult,
                          SoftwareArchetype, archetype_scaffold_text,
                          classify_software_archetype as _classify_archetype)
 

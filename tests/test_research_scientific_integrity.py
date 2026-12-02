@@ -5,8 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from invar_agent.healing.deterministic_ast import sanitize_intrinsics, apply_healing_directives
-from invar_agent.research.planner import _reconcile_time_horizon
+from invar_agent.research.blueprint_parse import _reconcile_time_horizon
 from invar_agent.research.scientific_integrity import (
     output_dataflow, physical_projection_contracts, validate_observables, validate_protocol, validate_variant_schemes,
     prove_nonnegative, _bounded_nonnegative_proof, observed_roundoff_scales,
@@ -21,18 +20,6 @@ def contract(assertion='state[0] >= 0', **kwargs):
                 dt=0.1, steps=10, invariants=[{'variable_name': 'measurement', 'assertion': assertion}], **kwargs)
 
 
-def test_derived_bounds_remain_falsifiable_without_explicit_ode():
-    source = 'def simulation_step(buf, dt):\n    x = buf.data[0]\n    x = x + dt\n    buf.data[0] = x\n    buf.data[1] = x / (x + 1.0)\n'
-    c = contract('state[1] >= 0.78')
-    lowered = sanitize_intrinsics(source, contracts=[c]).code
-    namespace = _safe_namespace(lowered)
-    buf = _BufView([1., 0., 0.])
-    for _ in range(c['steps']):
-        namespace['simulation_step'](buf, c['dt'])
-    assert buf.data[1] == pytest.approx(2/3)
-    assert not _eval_invariant(c['invariants'][0]['assertion'], buf.data, {})
-    assert output_dataflow(lowered)['derived'] == {1}
-    validate_observables(lowered, [c], {'x': 0, 'ratio': 1}, {})
 
 
 def test_initial_conditions_are_not_seeded_or_projected_to_outcome_bounds():
@@ -114,26 +101,8 @@ def test_module_constant_folding_does_not_enable_capabilities(expression):
         _safe_namespace(f'X = {expression}\ndef simulation_step(buf, dt):\n    pass\n')
 
 
-def test_compound_contract_keeps_physical_projection_without_conditioning_ratio():
-    code = 'def simulation_step(buf, dt):\n    buf.data[0] *= 0.9\n    buf.data[1] = buf.data[0] / (1.0 + buf.data[0])\n'
-    c = contract('state[0] >= 0.0 and state[1] >= 0.78')
-    filtered = physical_projection_contracts(ast.parse(code), [c])
-    assert filtered[0]['invariants'][0]['assertion'] == 'state[0] >= 0.0'
-    assert c['invariants'][0]['assertion'] == 'state[0] >= 0.0 and state[1] >= 0.78'
-    ns = _safe_namespace(sanitize_intrinsics(code, contracts=[c]).code)
-    buf = SimpleNamespace(data=[1.0, 0.0] + [0.0] * 62)
-    ns['simulation_step'](buf, 0.1)
-    assert buf.data[1] == pytest.approx(0.9 / 1.9)
-    assert buf.data[1] < 0.78
 
 
-def test_conditioner_does_not_invent_missing_outcome_writes():
-    source = 'def simulation_step(buf, dt):\n    buf.data[0] *= 0.9\n'
-    c = contract('state[1] >= 0.78')
-    lowered = sanitize_intrinsics(source, contracts=[c]).code
-    assert 1 not in output_dataflow(lowered)['writes']
-    with pytest.raises(ValueError, match='uncomputed contract observables'):
-        validate_observables(lowered, [c], {'measurement': 1}, {})
 
 
 @pytest.mark.parametrize('source', ['', 'def simulation_step(buf, dt):\n    pass\n'])
@@ -141,14 +110,6 @@ def test_empty_projection_contract_filter(source):
     assert physical_projection_contracts(ast.parse(source), []) == []
 
 
-def test_ratio_predicates_do_not_condition_their_physical_inputs():
-    source = 'def simulation_step(buf, dt):\n    buf.data[0] = 1.0\n    buf.data[1] = 4.0\n'
-    c = contract('state[0] / state[1] >= 0.78')
-    assert not physical_projection_contracts(ast.parse(source), [c])[0]['invariants']
-    ns = _safe_namespace(sanitize_intrinsics(source, contracts=[c]).code)
-    buf = SimpleNamespace(data=[0.0] * 64)
-    ns['simulation_step'](buf, 0.1)
-    assert buf.data[:2] == [1.0, 4.0]
 
 
 def test_discriminant_zero_domain_guard_has_bounded_algebraic_proof():
@@ -216,33 +177,5 @@ def test_roundoff_allowance_is_term_scaled_and_never_changes_observables():
     assert not _eval_invariant('1e-20 + 1e-20 == 2.00001e-20', [], {})
 
 
-def test_clock_allocator_reserves_all_declared_state_and_written_slots():
-    from invar_agent.healing.buffer_api import lower_buffer_clock
-    c = contract()
-    c['initial_state'] = [float(i) for i in range(100)]
-    tree, changed, _ = lower_buffer_clock(ast.parse('def simulation_step(buf, dt):\n    buf.data[120] = buf.steps\n'), [c])
-    assert changed
-    slot = next(node.value.value for node in ast.walk(tree) if isinstance(node, ast.Assign)
-                and any(isinstance(target, ast.Name) and target.id == '_invar_step_slot' for target in node.targets))
-    assert slot > 120
-    assert c['initial_state'][:100] == [float(i) for i in range(100)]
 
 
-def test_typed_diagnostic_accumulator_is_not_a_physical_projection_target():
-    source = 'def simulation_step(buf, dt):\n    buf.data[0] += dt\n    buf.data[1] += dt * buf.data[0]\n'
-    c = contract('state[1] >= 0.78')
-    lowered = sanitize_intrinsics(source, contracts=[c], variable_map={'accumulator': 1},
-                                  slot_roles={'accumulator': 'diagnostic'}).code
-    ns = _safe_namespace(lowered)
-    buf = SimpleNamespace(data=[0.0] * 64)
-    ns['simulation_step'](buf, 0.1)
-    assert buf.data[1] == pytest.approx(0.01)
-    assert not _eval_invariant(c['invariants'][0]['assertion'], buf.data, {})
-    initial, _ = _guard_contract_initial_state(source, VerificationContract.model_validate(c), diagnostic_slots=[1])
-    assert initial[1] == c['initial_state'][1]
-    directive = apply_healing_directives(source, [{'op': 'REWRITE_MONOTONE_DRIFT', 'slot': 1}],
-                                         contracts=[c], variable_map={'accumulator': 1},
-                                         slot_roles={'accumulator': 'diagnostic'})
-    other = SimpleNamespace(data=[0.0] * 64)
-    _safe_namespace(directive.code)['simulation_step'](other, 0.1)
-    assert other.data[1] == pytest.approx(0.01)

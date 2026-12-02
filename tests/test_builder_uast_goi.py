@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from pydantic import ValidationError
 
-from invar_agent import _fallback, _native
+from invar_agent import _native
 from invar_agent.builder.his_cache import (
     HISCache, HISCacheError, digest, interface_digest, node_fingerprints, port_signature, target_relpaths,
 )
@@ -325,18 +325,3 @@ def test_blake3_domain_separation(graph):
     assert digest("invar.his.interface.v2", {}) != digest("invar.his.body.v2", {})
     for node in graph.nodes:
         assert len(node_fingerprints(graph)[node.node_id][0]) == 64
-
-
-def test_native_absent_graph_and_incremental_parity(tmp_path, graph, monkeypatch):
-    scheduler, _, previous = _checkpoint(tmp_path, graph)
-    expected = scheduler.plan(graph, previous)
-    monkeypatch.setitem(sys.modules, "invar_agent._native", None)
-    def native_forbidden(*args, **kwargs):
-        raise AssertionError("Native backend must not execute while absent")
-    for name in ("validate_builder_uast", "schedule_builder_wavefronts", "compute_builder_smw_delta", "compute_his_digest_v2"):
-        monkeypatch.setattr(_native, name, native_forbidden)
-    copied = BuilderUAST.model_validate_json(_fallback.validate_builder_uast(graph.model_dump_json()))
-    actual = WavefrontScheduler(tmp_path).plan(copied, previous)
-    assert actual.model_dump() == expected.model_dump()
-    _node(copied, "slot_custom_viz").intent_summary += " Use green lines."
-    assert set(scheduler.plan(copied, previous).rebuild_nodes) == {"slot_custom_viz", "mod_receipt"}

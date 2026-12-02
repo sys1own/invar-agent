@@ -30,7 +30,6 @@ TRACKED_MODULES: tuple[str, ...] = (
     "llm/structured.py",
     "nl/__init__.py",
     "nl/contracts.py",
-    "nl/engine.py",
     "nl/expressions.py",
     "nl/normalize.py",
     "nl/structure.py",
@@ -41,7 +40,6 @@ TRACKED_MODULES: tuple[str, ...] = (
     "nl/frontend.py",
     "research/sealed_plan.py",
     "research/nl_plan.py",
-    "research/nl_shadow.py",
     "builder/ingestion/nl_adapter.py",
     "builder/solvers_ext.py",
     "builder/leaf_contracts.py",
@@ -50,6 +48,11 @@ TRACKED_MODULES: tuple[str, ...] = (
 
 # Internal helper symbols returned by public functions or used only by tests
 _EXEMPT_TEST_HELPERS = frozenset({
+    "ir/unit_algebra.py:ScaleConversion",
+    "ir/unit_algebra.py:UnitRewriteResult",
+    "ir/unit_algebra.py:build_symbol_unit_map",
+    "ir/unit_algebra.py:rewrite_model_body_units",
+    "nl/builder_payload.py:BuilderRootBracket",
     "llm/structured.py:reset_downgrade_cache",
     "nl/contracts.py:IntentAxis",
     "nl/contracts.py:IntentFamily",
@@ -120,17 +123,13 @@ def test_all_tracked_public_symbols_have_production_callers() -> None:
 
 
 def test_sprint2_production_seams_wired() -> None:
-    planner_src = (PKG_ROOT / "research" / "planner.py").read_text(encoding="utf-8")
-    assert "plan_with_nl_frontend" in planner_src
-    assert "run_nl_shadow" in planner_src
-    assert "finalize_sealed_blueprint" in planner_src
+    plan_src = (PKG_ROOT / "research" / "plan.py").read_text(encoding="utf-8")
+    assert "plan_with_nl_frontend" in plan_src
+    nl_plan_src = (PKG_ROOT / "research" / "nl_plan.py").read_text(encoding="utf-8")
+    assert "finalize_sealed_blueprint" in nl_plan_src
 
     server_src = (PKG_ROOT / "server.py").read_text(encoding="utf-8")
     assert server_src.count("_nl_llm_callable") >= 4  # def + ensure_research_manager + plan + run
-
-    sm_src = (PKG_ROOT / "research" / "state_machine.py").read_text(encoding="utf-8")
-    assert "nl_caller=self.nl_caller" in sm_src
-    assert "seal_computation_certificate" in sm_src
 
 
 def test_nl_has_no_eval_or_raw_sympify() -> None:

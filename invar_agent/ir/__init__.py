@@ -69,9 +69,6 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "SymbolDecl": ("invar_agent.ir.schema", "SymbolDecl"),
     "from_macro_domain": ("invar_agent.ir.schema", "from_macro_domain"),
     "to_macro_domain": ("invar_agent.ir.schema", "to_macro_domain"),
-    # staged_synthesizer
-    "StagedSciIRSynthesizer": ("invar_agent.ir.staged_synthesizer", "StagedSciIRSynthesizer"),
-    "StagedSynthesisResult": ("invar_agent.ir.staged_synthesizer", "StagedSynthesisResult"),
     # total_fsm
     "LyapunovBudget": ("invar_agent.ir.total_fsm", "LyapunovBudget"),
     "TotalBoundaryAdapter": ("invar_agent.ir.total_fsm", "TotalBoundaryAdapter"),

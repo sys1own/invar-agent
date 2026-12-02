@@ -19,7 +19,6 @@ from invar_agent.research.claim_ledger import (
     reconcile_si_horizon,
     verify_claim_fidelity,
 )
-from invar_agent.research.formalization import FormalizationError, formalize_blueprint
 
 
 # ── 1. ARCH-002 Claim Ledger: Literal Pinning & Tautology Rejection ─────────
@@ -113,28 +112,3 @@ def test_provider_strict_json_mode_and_typed_errors() -> None:
     assert parsed.verdict == "PASS" and parsed.value == 42.5
     assert captured_kwargs.get("response_format") == {"type": "json_object"}
     assert any("json" in m["content"].lower() for m in captured_kwargs["messages"])
-
-
-# ── 4. ARCH-008 Retry Circuit Breaker (BUG-037) ─────────────────────────────
-
-@pytest.mark.asyncio
-async def test_retry_circuit_breaker_fires_on_second_identical_error() -> None:
-    calls = 0
-
-    async def _always_bad(_prompt: str) -> str:
-        nonlocal calls
-        calls += 1
-        return '{"not_an_evidence_pack": true}'
-
-    bp = {
-        "blueprint_id": "breaker_test",
-        "title": "Breaker Test",
-        "research_prompt": "Test breaker",
-        "falsifiable_hypothesis": "x > 0",
-        "variable_map": {"x": 0},
-        "contracts": [],
-    }
-    with pytest.raises(FormalizationError):
-        await formalize_blueprint("Test breaker", bp, _always_bad)
-    # Bounded circuit breaker halts at 3 attempts (initial + 2 bounded repairs) on identical error fingerprint
-    assert calls <= 3, f"Expected circuit breaker to bound retries at <= 3 calls, got {calls}"

@@ -15,7 +15,6 @@ import ast
 import math
 import time
 from dataclasses import dataclass
-from fractions import Fraction
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from . import meaningfulness as m

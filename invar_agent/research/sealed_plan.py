@@ -20,7 +20,7 @@ from invar_agent.research.claim_ledger import (
     verify_claim_fidelity,
 )
 from invar_agent.research.claims import classify_obligations
-from invar_agent.research.formalization import FormalizationError
+from invar_agent.research.plan_errors import FormalizationError
 
 
 async def finalize_sealed_blueprint(

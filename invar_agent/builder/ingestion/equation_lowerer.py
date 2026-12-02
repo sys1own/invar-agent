@@ -25,10 +25,7 @@ class FormalGateError(IngestionError):
 
 
 def _native():
-    try:
-        from invar_agent import _native as native
-    except ImportError:
-        from invar_agent import _fallback as native
+    from invar_agent import _native as native
     return native
 
 

@@ -16,7 +16,6 @@ from invar_agent.builder.archetypes import (
 from invar_agent.builder.research_bridge import (
     PARITY_TEST_RELPATH, compile_research_build_packet,
 )
-from invar_agent.copilot.agent import CopilotAgent
 
 INDEX_HTML = Path(__file__).resolve().parents[1] / "invar_agent" / "static" / "index.html"
 
@@ -78,51 +77,6 @@ def test_classify_software_archetype_fallback():
     plain = classify_software_archetype("Build some code for this")
     assert plain.is_fallback is True
     assert "Research context" not in plain.rationale
-
-
-def test_plan_mode_archetype_synthesis(tmp_path, monkeypatch):
-    """Plan Mode returns an archetype-tagged, manifest-rich build prompt."""
-    raw = json.dumps({
-        "display_text": "An interactive simulator dashboard.",
-        "action": {"type": "SUGGEST_BUILD_PROMPT",
-                   "params": {"prompt": "Build the interactive simulator."}},
-    })
-
-    class _FakeLLM:
-        model = "fake-fast"
-
-        def generate(self, messages, temperature=0.2, max_tokens=None, **_):
-            return raw
-
-    monkeypatch.setattr(CopilotAgent, "_llm_client", lambda self: _FakeLLM())
-    agent = CopilotAgent(workspace_path=str(tmp_path))
-    result = agent.chat(
-        "Build an interactive web simulator with real-time Canvas rendering")
-
-    assert result["status"] == "success"
-    assert result["archetype"] == "INTERACTIVE_WEB_SIMULATOR"
-    assert result["is_fallback"] is False
-    assert result["available_archetypes"] == ALL_ARCHETYPES
-    prompt = result["clean_prompt"]
-    assert prompt.startswith("[TARGET_ARCHETYPE: INTERACTIVE_WEB_SIMULATOR]")
-    # Archetype-tailored manifest + verification invariants are embedded.
-    assert "FastAPI" in prompt and "HTML5" in prompt
-    assert "tests/test_research_parity.py" in prompt or \
-        "test_research_parity" in prompt
-    assert result["expert_prompt"] == prompt
-    assert result["action_obj"]["clean_prompt"] == prompt
-
-    # Ambiguous Plan Mode prompt falls back safely and says so.
-    fallback = agent.chat("Build some code for this")
-    assert fallback["archetype"] == "SCIENTIFIC_SDK_LIBRARY"
-    assert fallback["is_fallback"] is True
-    assert fallback["clean_prompt"].startswith(
-        "[TARGET_ARCHETYPE: SCIENTIFIC_SDK_LIBRARY]")
-
-    # The system prompt carries the Builder Archetype Codex.
-    system = agent.system_prompt(user_query="build something")
-    assert "[BUILDER ARCHETYPE CODEX]" in system
-    assert "[TARGET_ARCHETYPE: <NAME>]" in system
 
 
 def test_research_parity_injection(tmp_path):

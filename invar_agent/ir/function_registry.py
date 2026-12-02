@@ -722,3 +722,14 @@ class FormalFunctionNormalizer(ast.NodeTransformer):
         if name in ("min", "max") and len(node.args) > 2:
             return ast.copy_location(lower_nary_ast_tree(name, node.args), node)
         return node
+
+
+PY_MATH_FUNCS = frozenset({
+    "sqrt", "cbrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
+    "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+    "exp", "expm1", "log", "log10", "log2", "log1p",
+    "ceil", "floor", "trunc", "pow", "fabs", "fmod", "hypot", "copysign",
+    "erf", "erfc", "gamma", "lgamma",
+    "isfinite", "isnan", "isinf", "radians", "degrees",
+})
+

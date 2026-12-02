@@ -19,10 +19,6 @@ from invar_agent.ir.schema import (
     to_macro_domain,
 )
 from invar_agent.ir.state_family import BoundarySpec, StateFamily, expand_state_family
-from invar_agent.research.functionals import (
-    FunctionalError,
-    evaluate_functional,
-)
 
 
 def test_diagnostics_and_lowering_error():
@@ -124,32 +120,3 @@ def test_state_family_neumann_and_periodic():
     exp_p = expand_state_family(fam_per, length_values={"L": 1.0})
     assert abs(exp_p["h"][0] - 0.2) < 1e-12
     assert "u__4" in exp_p["equations"][0]["expr_text"]
-
-
-def test_trajectory_functionals_max_peak_abs_final_and_hermite_period():
-    dt = 0.01
-    times = [i * dt for i in range(4001)]
-    omega = 2.0 * math.pi / 5.0  # exact period T = 5.0 s
-    samples = [math.sin(omega * t) for t in times]
-    derivs = [omega * math.cos(omega * t) for t in times]
-
-    est_max = evaluate_functional("MAX", times, samples)
-    assert abs(est_max.value - 1.0) < 1e-4
-
-    est_pa = evaluate_functional("PEAK_ABS", times, [-2.0 * s for s in samples])
-    assert abs(est_pa.value - 2.0) < 1e-4
-
-    est_fin = evaluate_functional("FINAL", times, samples)
-    assert est_fin.eps_peak_loc == 0.0
-
-    est_per = evaluate_functional("PERIOD", times, samples, derivatives=derivs, level=0.0)
-    assert abs(est_per.value - 5.0) < 1e-5
-    assert "PERIOD_INTERPOLATION_BOUND_HEURISTIC" in est_per.advisories
-
-    # Insufficient cycles (< 3)
-    with pytest.raises(FunctionalError, match="INSUFFICIENT_CYCLES"):
-        evaluate_functional("PERIOD", times[:600], samples[:600], derivatives=derivs[:600], level=0.0)
-
-    # Misaligned window
-    with pytest.raises(FunctionalError, match="WINDOW_NOT_GRID_ALIGNED"):
-        evaluate_functional("MAX", times, samples, window=(0.003, 1.0), dt=0.01)

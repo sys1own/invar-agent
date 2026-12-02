@@ -13,8 +13,7 @@ from invar_agent.research import meaningfulness as m
 from invar_agent.research.blueprint_compiler import compile_and_preflight_blueprint
 from invar_agent.research.epistemic import compile_blueprint_ihcg, verify_blueprint_entailment_lock
 from invar_agent.research.falsification import run_mode1_deductive_falsification
-from invar_agent.research.formalization import formalize_blueprint
-from invar_agent.research.planner import parse_blueprint
+from invar_agent.research.blueprint_parse import parse_blueprint
 from invar_agent.schemas.research import FormalResearchSpec, ResearchBlueprint
 
 
@@ -188,52 +187,6 @@ def test_casual_prose_prompt_seals_without_literal_quote_span_rejection():
     assert len(graph.assumptions_ledger) >= 2
 
 
-@pytest.mark.asyncio
-async def test_tier1_targeted_repair_converges_on_malformed_spec():
-    """Feed a deliberately malformed FormalResearchSpec (2 missing symbols + unclosed initial pool sum)
-    into the compiler + mocked Tier-1 repair loop and confirm automatic convergence on attempt 2."""
-    blueprint, valid_pack = _oxphos_four_namespace_payload()
-    # Deliberately break attempt 1: remove POOL_AD from constants and reference an undeclared symbol 'mystery_k',
-    # AND set initial pool sum inconsistent (9.0 + 2.5 + 9.0 != 12.0).
-    broken_bp = copy.deepcopy(blueprint)
-    broken_bp["contracts"][0]["initial_state"][2] = 9.0  # sum = 20.5 != 12.0
-    broken_pack = copy.deepcopy(valid_pack)
-    broken_pack["evidence"]["equations"]["ros_uM"]["expression"] = "mystery_k * delta_p + ghost_bias"
-
-    # First verify Tier-0 preflight catches the undeclared symbols cleanly.
-    preflight1 = compile_and_preflight_blueprint(broken_bp, broken_pack, question=broken_bp["research_prompt"])
-    assert not preflight1.ok
-    codes1 = {d.code for d in preflight1.diagnostics}
-    assert "UNRESOLVED_SYMBOL" in codes1
-    assert {"mystery_k", "ghost_bias"} <= {d.symbol for d in preflight1.diagnostics}
-
-    # Verify Tier-0 preflight catches the unclosed initial pool sum when symbols are valid.
-    preflight_pool = compile_and_preflight_blueprint(broken_bp, valid_pack, question=broken_bp["research_prompt"])
-    assert not preflight_pool.ok
-    assert any(d.code == "INITIAL_POOL_MISMATCH" for d in preflight_pool.diagnostics)
-
-    # Now run the bounded Tier-1 repair loop on a blueprint with valid initial state + malformed attempt 1 pack.
-    repair_prompts = []
-
-    async def initial_caller(prompt: str) -> str:
-        return json.dumps(broken_pack)
-
-    async def tier1_repair_caller(prompt: str) -> str:
-        repair_prompts.append(prompt)
-        return json.dumps(valid_pack)
-
-    repaired_bp = await formalize_blueprint(
-        blueprint["research_prompt"],
-        blueprint,
-        initial_caller,
-        repair_complete=tier1_repair_caller,
-    )
-    assert len(repair_prompts) == 1
-    assert "UNRESOLVED_SYMBOL" in repair_prompts[0]
-    assert "mystery_k" in repair_prompts[0]
-    graph = compile_blueprint_ihcg(repaired_bp)
-    assert graph is not None
-    graph.assert_sealed()
 
 
 def test_anti_gaming_preserved_post_seal_and_carnot_false_claim_routes_to_falsification():

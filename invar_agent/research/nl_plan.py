@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-from fractions import Fraction
 import inspect
 import re
 from typing import Any, Callable, Optional
@@ -19,7 +18,7 @@ from invar_agent.research.claims import (
     detect_contradiction,
 )
 from invar_agent.research.fidelity import compute_equilibrium_analytics
-from invar_agent.research.formalization import FormalizationError
+from invar_agent.research.plan_errors import FormalizationError
 from invar_agent.research.sealed_plan import finalize_sealed_blueprint
 from invar_agent.research.shbt_federation import resolve_shbt_solvability
 from invar_agent.schemas.research import FeasibilityAssessment, FeasibilityVerdict
@@ -148,9 +147,9 @@ async def plan_with_nl_frontend(
     No silent fallback to legacy paths. Failure ends in refusal, clarification, or
     `FormalizationError` carrying diagnostics for `TotalBoundaryAdapter`.
     """
-    from invar_agent.research.planner import _parse_planned_blueprint
+    from invar_agent.research.blueprint_parse import parse_planned_blueprint
 
-    parse_fn = parse_blueprint_fn or _parse_planned_blueprint
+    parse_fn = parse_blueprint_fn or parse_planned_blueprint
 
     def _sync_progress(event: str, payload: dict[str, Any]) -> None:
         if progress_cb is None:

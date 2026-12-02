@@ -14,7 +14,7 @@ from invar_agent.llm.telemetry import (
     record_llm_call,
     run_context_scope,
 )
-from invar_agent.research.formalization import _FORMALIZATION_ATTEMPT_SINK
+from invar_agent.research.plan_errors import FORMALIZATION_ATTEMPT_SINK as _FORMALIZATION_ATTEMPT_SINK
 from invar_agent.schemas.research import FeasibilityAssessment, FeasibilityVerdict
 from invar_agent.server import create_app
 

@@ -12,7 +12,6 @@ from invar_agent.ir.units import sci_to_builder
 from invar_agent.nl.builder_payload import (
     BuilderEquationPayload,
     BuilderPayload,
-    BuilderRootBracket,
     BuilderSymbolPayload,
 )
 

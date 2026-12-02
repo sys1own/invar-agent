@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from invar_agent import _fallback
 from invar_agent.builder.ingestion import (
     CanonicalResearchIngestionPipeline, IngestionRequest, IRReviewOverride, apply_ir_override,
 )
@@ -434,44 +433,6 @@ def _graph():
         edges=[dict(from_node="a", to_node="b", edge_kind="verification_dep", port_id=None)]))
 
 
-def test_eight_fallback_exports_and_native_parity():
-    from invar_agent import _native
-
-    graph = _graph()
-    assert json.loads(_fallback.validate_builder_uast(graph)) == json.loads(_native.validate_builder_uast(graph))
-    schedule = json.loads(_fallback.schedule_builder_wavefronts(graph))
-    assert schedule == json.loads(_native.schedule_builder_wavefronts(graph))
-    args = (json.dumps(schedule["resolvent_flat"]), json.dumps(schedule["node_order"]),
-            '[{"from_node":"b","to_node":"c"}]', '["a"]')
-    assert json.loads(_fallback.compute_builder_smw_delta(*args)) == json.loads(_native.compute_builder_smw_delta(*args))
-    assert _fallback.compute_his_digest_v2("invar.ir.canonical.v1", "{}") == _native.compute_his_digest_v2("invar.ir.canonical.v1", "{}")
-    fields = '["α","b","c","d","e","f"]'
-    assert _fallback.compute_fault_fingerprint(fields) == _native.compute_fault_fingerprint(fields)
-    dims = '{"x":{"exponents":[1,0,0,0,0,0,0]}}'
-    expression = '{"kind":"symbol","name":"x"}'
-    assert json.loads(_fallback.verify_equation_dimensions_hin(expression, dims))["output_dimensions"] == json.loads(_native.verify_equation_dimensions_hin(expression, dims))["output_dimensions"]
-    assert json.loads(_fallback.extract_hin_causal_slice(graph, "a")) == json.loads(_native.extract_hin_causal_slice(graph, "a"))
-    healed = json.loads(_fallback.heal_builder_tier0("class A:\n    def run(self)\n        return math.sqrt(1)\n"))
-    assert "import math" in healed["code"] and "class A:" in healed["code"] and healed["llm_tokens_used"] == 0
-    for implementation in (_fallback, _native):
-        with pytest.raises(ValueError): implementation.compute_fault_fingerprint("[]")
-        with pytest.raises(ValueError): implementation.validate_builder_uast("{}")
-        with pytest.raises(ValueError, match="GOI_IRREDUCIBLE_CYCLE"):
-            implementation.compute_builder_smw_delta(args[0], args[1], '[{"from_node":"b","to_node":"a"}]', "[]")
-        with pytest.raises(ValueError): implementation.verify_equation_dimensions_hin("{}", "{}")
-
-
-def test_ingestion_without_native_extension(tmp_path, monkeypatch):
-    import sys
-    import invar_agent
-
-    monkeypatch.delattr(invar_agent, "_native", raising=False)
-    monkeypatch.setitem(sys.modules, "invar_agent._native", None)
-    ir = ingest(tmp_path, write(tmp_path, "paper.md", "$k=2$\n$y=k+k$"))
-    assert ir.equations[0].hin_homogeneous and ir.llm_disambiguation_tokens_used == 0
-    assert len(ir.ir_blake3_digest) == 64
-
-
 def test_successful_disambiguation_and_scoped_prompt(tmp_path):
     path = write(tmp_path, "flagged.md", "c = 2 m\nCoefficient k was 4 m. $y = c + k$\n")
     ir = ingest(tmp_path, path)
@@ -628,17 +589,3 @@ def test_review_preserves_raw_si_provenance(tmp_path):
     assert reviewed.constants[0].raw_value == "1.2e-6"
     assert reviewed.constants[0].raw_unit == "M/min"
     assert reviewed.constants[0].si_value == pytest.approx(2e-5)
-
-
-def test_fallback_healer_preserves_modules_and_strings():
-    source = '# header\nclass A:\n    label = """if not code\nelse not code"""\n    def f(\n        self, x\n    )\n        if x: return x\n        return 0\n'
-    healed = json.loads(_fallback.heal_builder_tier0(source))["code"]
-    assert "else not code" in healed and "if x: return x" in healed
-    assert healed.startswith("# header\nclass A:")
-    assert json.loads(_fallback.heal_builder_tier0(healed))["changed"] is False
-    source = "# header\nclass A:\n    def f(self, p):\n        return logit(logistic_sigmoid(p)) + 0\n"
-    kernel = json.loads(_fallback.heal_builder_tier0(source, "kernel"))["code"]
-    assert "return p" in kernel and kernel.startswith("# header\nclass A:")
-    assert json.loads(_fallback.heal_builder_tier0(""))["changed"] is False
-    with pytest.raises(ValueError, match="PY_SYNTAX_ERROR"):
-        _fallback.heal_builder_tier0("def broken(:\n")

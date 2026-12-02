@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from difflib import get_close_matches
 from fractions import Fraction
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 from invar_agent.ir.constants import NL_AUTOBIND_CONSTANTS
 from invar_agent.ir.expr_ast import (

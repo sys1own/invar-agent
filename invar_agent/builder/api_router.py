@@ -12,7 +12,6 @@ import subprocess
 import sys
 import threading
 import time
-import zipfile
 from typing import Any
 from pathlib import Path
 from uuid import uuid4
@@ -31,7 +30,7 @@ from .ingestion.archive_guard import IngestionError
 from .ingestion.pipeline import CanonicalResearchIngestionPipeline, apply_ir_override
 from .ingestion.schemas import CanonicalResearchIR, IngestionRequest, IRReviewOverride, StrictModel
 from .planner import BuilderPlanner
-from .state_machine import BuildRequest, BuilderStateMachine, _FORMAL_LOCK, _atomic_json, _link_directory
+from .state_machine import BuildRequest, BuilderStateMachine, _atomic_json, _link_directory
 from .uast_models import BuilderArchitectureSpec, BuilderProfile, BuilderUAST, LLMExtensionSlotRequest
 from .wavefront_scheduler import WavefrontScheduler
 
@@ -271,10 +270,9 @@ def create_builder_router(state):
             ids = [item.removeprefix('@research:') for item in ids]
             for item in ids:
                 identifier(item)
-            from invar_agent.nl.engine import resolve_engine
             from invar_agent.server import _nl_llm_callable
 
-            nl_caller = _nl_llm_callable(state) if resolve_engine() == "v2" else None
+            nl_caller = _nl_llm_callable(state)
             use_nl_spec = bool(spec_text and spec_text.strip() and nl_caller is not None)
             if spec_text and spec_text.strip() and not use_nl_spec:
                 spec_path = stage / 'inline_spec.md'

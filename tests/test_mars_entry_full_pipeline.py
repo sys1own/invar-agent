@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Tuple
 import pytest
 from fastapi.testclient import TestClient
 
-from invar_agent.research.planner import _sanitize_raw_blueprint_dict
+from invar_agent.research.blueprint_parse import _sanitize_raw_blueprint_dict
 from invar_agent.research.state_machine import ResearchStateMachine
 from invar_agent.runtime.cabi_bridge import DynamicCABIBridge
 from invar_agent.schemas.research import ResearchBlueprint

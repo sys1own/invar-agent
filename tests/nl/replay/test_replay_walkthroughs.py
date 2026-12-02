@@ -1,4 +1,4 @@
-"""Mock-LLM replay tests for Research Walkthroughs 1, 2, 2-repair, and 4 (Section 9.3)."""
+"""Mock-LLM replay tests for Research Walkthroughs 1, 2, 2-repair, and 4."""
 from __future__ import annotations
 
 import copy
@@ -7,8 +7,8 @@ import json
 import pytest
 
 from invar_agent.llm.structured import StructuredResult
-from invar_agent.research.formalization import FormalizationError
-from invar_agent.research.planner import generate_plan_with_feasibility
+from invar_agent.research.plan import plan_research
+from invar_agent.research.plan_errors import FormalizationError
 from invar_agent.research.state_machine import ResearchStateMachine
 from invar_agent.schemas.research import ResearchBlueprint
 from tests.fixtures.nl.golden_blueprints import (
@@ -49,15 +49,9 @@ def _make_mock_caller(stage2_payload: dict, *, repair_payload: dict | None = Non
 
 
 @pytest.mark.asyncio
-async def test_replay_trace1_casual_bioenergetics_claimless_and_no_shbt(monkeypatch) -> None:
-    monkeypatch.setenv("INVAR_NL_ENGINE", "v2")
+async def test_replay_trace1_casual_bioenergetics_claimless_and_no_shbt() -> None:
     caller, calls = _make_mock_caller(TRACE1)
-    res = await generate_plan_with_feasibility(
-        TRACE1_PROMPT,
-        llm_complete=lambda _q: "",
-        nl_caller=caller,
-        fallback=False,
-    )
+    res = await plan_research(TRACE1_PROMPT, nl_caller=caller)
     assert res["source"] == "llm_nl_v2"
     assert res["blueprint"] is not None
     ev = res["blueprint"].ihcg_evidence["evidence"]
@@ -68,16 +62,10 @@ async def test_replay_trace1_casual_bioenergetics_claimless_and_no_shbt(monkeypa
 
 @pytest.mark.asyncio
 async def test_replay_trace2_piecewise_adenylate_reaches_verified_falsification_heal_zero(
-    monkeypatch, tmp_path
+    tmp_path,
 ) -> None:
-    monkeypatch.setenv("INVAR_NL_ENGINE", "v2")
     caller, _ = _make_mock_caller(TRACE2)
-    plan = await generate_plan_with_feasibility(
-        TRACE2_PROMPT,
-        llm_complete=lambda _q: "",
-        nl_caller=caller,
-        fallback=False,
-    )
+    plan = await plan_research(TRACE2_PROMPT, nl_caller=caller)
     assert plan["source"] == "llm_nl_v2"
     assert plan["blueprint"] is not None
     assert plan["compile_repair_count"] == 0
@@ -88,52 +76,31 @@ async def test_replay_trace2_piecewise_adenylate_reaches_verified_falsification_
     assert state.epistemic_verdict == "VERIFIED_FALSIFICATION", (
         f"Expected VERIFIED_FALSIFICATION, got {state.epistemic_verdict} (status={state.status})"
     )
-    assert state.heal_count == 0
 
 
 @pytest.mark.asyncio
-async def test_replay_trace2_repair_and_dropped_branch_rejection(monkeypatch) -> None:
-    monkeypatch.setenv("INVAR_NL_ENGINE", "v2")
-
-    # 1. Repair trace: u declared mM -> 1 repair -> compiles cleanly with compile_repair_count == 1
+async def test_replay_trace2_repair_and_dropped_branch_rejection() -> None:
     broken = copy.deepcopy(TRACE2)
     for s in broken["symbols"]:
         if s["name"] == "u":
             s["unit"] = "mM"
     caller_rep, calls_rep = _make_mock_caller(broken, repair_payload=REPAIR_PATCH)
-    res = await generate_plan_with_feasibility(
-        TRACE2_PROMPT,
-        llm_complete=lambda _q: "",
-        nl_caller=caller_rep,
-        fallback=False,
-    )
+    res = await plan_research(TRACE2_PROMPT, nl_caller=caller_rep)
     assert res["source"] == "llm_nl_v2"
     assert res["compile_repair_count"] == 1
     assert "nl_repair_1" in calls_rep
 
-    # 2. Dropped burst branch -> rejected, never verified
     dropped = copy.deepcopy(TRACE2)
     dropped["equations"] = [e for e in dropped["equations"] if e["id"] != "eq_u2"]
     caller_drop, _ = _make_mock_caller(dropped)
     with pytest.raises(FormalizationError):
-        await generate_plan_with_feasibility(
-            TRACE2_PROMPT,
-            llm_complete=lambda _q: "",
-            nl_caller=caller_drop,
-            fallback=False,
-        )
+        await plan_research(TRACE2_PROMPT, nl_caller=caller_drop)
 
 
 @pytest.mark.asyncio
-async def test_replay_trace4_de_sitter_claimless_and_no_shbt(monkeypatch) -> None:
-    monkeypatch.setenv("INVAR_NL_ENGINE", "v2")
+async def test_replay_trace4_de_sitter_claimless_and_no_shbt() -> None:
     caller, _ = _make_mock_caller(TRACE4)
-    res = await generate_plan_with_feasibility(
-        TRACE4_PROMPT,
-        llm_complete=lambda _q: "",
-        nl_caller=caller,
-        fallback=False,
-    )
+    res = await plan_research(TRACE4_PROMPT, nl_caller=caller)
     assert res["source"] == "llm_nl_v2"
     assert res["blueprint"] is not None
     ev = res["blueprint"].ihcg_evidence["evidence"]

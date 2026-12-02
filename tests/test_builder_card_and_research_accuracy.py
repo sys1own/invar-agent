@@ -14,9 +14,7 @@ from typing import Any, Dict, List
 import pytest
 from fastapi.testclient import TestClient
 
-from invar_agent.context_compactor import build_research_vault_context
-from invar_agent.copilot.action_parser import extract_builder_plan_payload
-from invar_agent.copilot.agent import CopilotAgent
+from invar_agent.research.vault_context import build_research_vault_context
 from invar_agent.research.feasibility import truncate_at_sentence
 from invar_agent.research.reporter import _unit_for, generate_comprehensive_research_report
 from invar_agent.research.vault import ResearchVaultManager
@@ -66,66 +64,6 @@ class _FakeLLM:
     def generate(self, messages, temperature=0.2, max_tokens=None, **_):
         self.calls.append({"max_tokens": max_tokens})
         return self.raw
-
-
-def test_builder_plan_truncated_json_recovery_and_action_card(tmp_path, monkeypatch):
-    # The truncated output is NOT valid JSON (no closing quote/braces).
-    with pytest.raises(json.JSONDecodeError):
-        json.loads(TRUNCATED_BUILDER_PLAN[TRUNCATED_BUILDER_PLAN.index("{"):])
-
-    payload = extract_builder_plan_payload(TRUNCATED_BUILDER_PLAN)
-    assert payload is not None
-    assert payload["status"] == "success"
-    assert payload["action"] == "SUGGEST_BUILD_PROMPT"
-    assert payload["display_text"].startswith("## Architecture Overview\nA **modular**")
-    # Full clean_prompt recovered up to EOF, cleanly unescaped.
-    assert payload["clean_prompt"] == CLEAN_PROMPT_HEAD
-    assert payload["clean_prompt"].endswith("*.egg-info/, .venv/")
-    assert '"Sutton-Graves"' in payload["clean_prompt"]
-    assert "C:\\\\sim" in payload["clean_prompt"]
-    assert payload["expert_prompt"] == payload["clean_prompt"]
-    assert payload["action_obj"] == {"type": "build", "clean_prompt": CLEAN_PROMPT_HEAD}
-
-    # <think> blocks + fences + valid JSON also normalize to the same schema.
-    fenced = ("<think>plan the package</think>Sure!\n```json\n"
-              + json.dumps({"display_text": "Plan", "clean_prompt": "Build X"})
-              + "\n```\nLet me know.")
-    fenced_payload = extract_builder_plan_payload(fenced)
-    assert fenced_payload["clean_prompt"] == "Build X"
-    assert fenced_payload["display_text"] == "Plan"
-    # Plain chit-chat is not mis-detected as a build plan.
-    assert extract_builder_plan_payload("Hello! How can I help?") is None
-
-    # /api/copilot/chat (Builder Plan Mode) renders a SUGGEST_BUILD_PROMPT card.
-    from invar_agent import server
-
-    fake = _FakeLLM(TRUNCATED_BUILDER_PLAN)
-    monkeypatch.setattr(CopilotAgent, "_llm_client", lambda self: fake)
-    client = TestClient(server.create_app(workspace_root=str(tmp_path)))
-    resp = client.post("/api/copilot/chat",
-                       json={"message": "Plan a Mars entry simulator package", "history": []})
-    assert resp.status_code == 200
-    data = resp.json()
-    assert fake.calls and fake.calls[0]["max_tokens"] >= 8192
-    assert data["status"] == "success"
-    assert data["action"]["type"] == "SUGGEST_BUILD_PROMPT"
-    # Plan Mode prepends the explicit archetype tag and appends the archetype
-    # scaffold; the recovered build instructions remain intact inside.
-    card_prompt = data["action"]["params"]["prompt"]
-    assert card_prompt.startswith("[TARGET_ARCHETYPE: ")
-    assert CLEAN_PROMPT_HEAD in card_prompt
-    assert "## Archetype Scaffold" in card_prompt
-    assert data["clean_prompt"] == card_prompt
-    assert data["expert_prompt"] == card_prompt
-    assert data["action_obj"] == {"type": "build", "clean_prompt": card_prompt}
-    assert data["archetype"] in {
-        "SCIENTIFIC_SDK_LIBRARY", "CLI_SIMULATOR_SWEEP"}
-    assert "available_archetypes" in data
-    assert data["display_text"].startswith("## Architecture Overview")
-    # No raw JSON dumped into the chat bubble.
-    assert '"clean_prompt"' not in data["reply"]
-    assert '"display_text"' not in data["reply"]
-    assert not data["reply"].lstrip().startswith("{")
 
 
 # -- Mars entry RK4 + Sutton-Graves kernel (v9 transpiler-friendly) ------------

@@ -11,7 +11,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from invar_agent.research.planner import (
+from invar_agent.research.blueprint_parse import (
     _sanitize_raw_blueprint_dict,
     parse_blueprint,
 )
@@ -109,37 +109,24 @@ def client(tmp_path, monkeypatch):
 def test_research_run_endpoint_payload_with_oversized_title(client, monkeypatch):
     """POST /api/v1/research/run must survive an oversized LLM title (no 502)."""
     import invar_agent.server as server
-    from invar_agent.research.planner import parse_blueprint
-
-    monkeypatch.setenv("INVAR_NL_ENGINE", "legacy")
-
-    async def formalization_boundary(question, blueprint, complete):
-        return parse_blueprint(blueprint)
-    monkeypatch.setattr('invar_agent.research.formalization.formalize_blueprint',formalization_boundary)
+    from invar_agent.schemas.research import FeasibilityAssessment, FeasibilityVerdict
 
     state = server._STATE
     assert state is not None
     state.api_key = "sk-fake"
 
-    async def _fake_plan_llm(state_arg, question, **kwargs):  # noqa: ANN001
-        payload = {
-            "feasibility": {
-                "verdict": "OPTIMAL_DIRECT",
-                "rationale": "quantitative aerothermodynamics surrogate",
-                "violated_boundary": None,
-                "reformulation": None,
-            },
+    async def _fake_plan_research(*_args, **_kwargs):
+        return {
+            "feasibility": FeasibilityAssessment(
+                verdict=FeasibilityVerdict.OPTIMAL_DIRECT,
+                rationale="quantitative aerothermodynamics surrogate",
+                assessed_by="llm",
+            ),
             "blueprint": _minimal_blueprint(title=LONG_TITLE),
+            "source": "llm_nl_v2",
         }
-        return json.dumps(payload)
 
-    monkeypatch.setattr(server, "_plan_llm_callable", _fake_plan_llm)
-    monkeypatch.setattr(
-        server,
-        "_staged_llm_callable",
-        lambda _state: (lambda *_a, **_kw: _fake_plan_llm(_state, "")),
-    )
-    # Prevent approve() from launching a background thread that contacts the live LLM API.
+    monkeypatch.setattr(server, "plan_research", _fake_plan_research)
     monkeypatch.setattr(state.ensure_research_manager(), "approve", lambda run_uid=None: True)
 
     resp = client.post("/api/v1/research/run", json={

@@ -12,11 +12,7 @@ from .ingestion.schemas import IntervalBoundModel, SIDimensionVectorModel, Stric
 
 
 def builder_backend():
-    try:
-        backend = importlib.import_module("invar_agent._native")
-    except ImportError:
-        from invar_agent import _fallback as backend
-    return backend
+    return importlib.import_module("invar_agent._native")
 
 
 def canonical_json(value) -> str:

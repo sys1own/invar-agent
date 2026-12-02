@@ -17,7 +17,6 @@ from invar_agent.nl.contracts import (
     IntentBlueprint,
     blueprint_from_wire,
 )
-from invar_agent.nl.engine import DEFAULT_NL_ENGINE, EngineMode, resolve_engine
 from invar_agent.nl.fidelity import FidelityResult, check_fidelity
 from invar_agent.nl.lower_sciir import ResearchLoweringResult, lower_to_sciir
 from invar_agent.nl.normalize import NormalizationResult, normalize_blueprint
@@ -224,13 +223,13 @@ from invar_agent.nl.frontend import (
 __all__ = [
     "BuilderPayload",
     "CompileResult",
-    "DEFAULT_NL_ENGINE",
-    "EngineMode",
+    "FidelityResult",
     "FrontendResult",
     "NLCaller",
+    "NormalizationResult",
+    "ResearchLoweringResult",
     "compile_blueprint",
     "load_prompt_text",
-    "resolve_engine",
     "run_frontend",
     "sap_recover_for_structured",
 ]

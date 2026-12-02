@@ -23,7 +23,6 @@ from invar_agent.config import (
     persist_config,
     resolve_tier_model,
 )
-from invar_agent.copilot.agent import CopilotAgent
 from invar_agent.llm import clients as clients_mod
 from invar_agent.llm import errors as errors_mod
 from invar_agent.llm.clients import ChatLLMClient
@@ -81,47 +80,6 @@ def app_client(tmp_path):
     tc = TestClient(create_app(str(ws)))
     yield tc
     server._STATE = None
-
-
-# (1) Google-style 400 body surfaces upstream_message in copilot reply + /api/status
-def test_google_400_surfaces_in_copilot_reply_and_status(app_client):
-    def handler(request):
-        return httpx.Response(400, json=GOOGLE_400)
-
-    state = server.get_state()
-    state.set_api_key("gemini", SECRET)
-    state.copilot = CopilotAgent(
-        state.workspace_root, provider="gemini", api_key=SECRET,
-        client_factory=lambda *a, **k: _chat_client(handler),
-    )
-    data = app_client.post("/api/copilot/chat", json={"message": "hello"}).json()
-    assert data["llm_state"] == "provider_error"
-    assert "gemini-9-ultra is not found" in data["reply"]
-    assert "The LLM call to gemini/gemini-3.8-flash failed (HTTP 400)" in data["reply"]
-
-    status = app_client.get("/api/status").json()
-    last = status["llm"]["last_error"]
-    assert last and "gemini-9-ultra is not found" in last["message"]
-    assert last["status_code"] == 400 and last["at"]
-
-
-# (2) not_configured vs provider_error
-def test_not_configured_vs_provider_error(tmp_path):
-    offline = CopilotAgent(tmp_path, provider="gemini", api_key="").chat("hello")
-    assert offline["llm_state"] == "not_configured"
-    assert "no llm provider is configured" in offline["reply"].lower()
-
-    def failing(*a, **k):
-        return _chat_client(lambda r: httpx.Response(401, json={"error": {"message": "API key not valid"}}))
-
-    failed = CopilotAgent(tmp_path, provider="gemini", api_key=SECRET, client_factory=failing)
-    result = failed.chat("Add a subtract function")
-    assert result["llm_state"] == "provider_error"
-    assert "No LLM provider is configured" not in result["reply"]
-    assert "HTTP 401" in result["reply"] and "API key not valid" in result["reply"]
-    assert "Test connection" in result["reply"]
-    # Offline build-prompt draft is kept as a fallback.
-    assert result["action"]["type"] == "SUGGEST_BUILD_PROMPT"
 
 
 # (3) validate_provider: success, invalid key, auto-pick, explicit-override warning
@@ -354,11 +312,6 @@ def test_keys_never_leak(app_client, monkeypatch, caplog):
 
         state = server.get_state()
         state.set_api_key("openai", SK_SECRET)
-        state.copilot = CopilotAgent(state.workspace_root, provider="openai", api_key=SK_SECRET,
-                                     client_factory=lambda *a, **k: _chat_client(
-                                         echo_key, provider="openai", model="gpt-5.4-mini", api_key=SK_SECRET))
-        chat = app_client.post("/api/copilot/chat", json={"message": "hi"})
-        assert SK_SECRET not in chat.text
         assert SK_SECRET not in app_client.get("/api/status").text
     assert SK_SECRET not in caplog.text
     assert SK_SECRET not in json.dumps(get_last_llm_error())

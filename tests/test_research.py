@@ -6,9 +6,7 @@ import json
 
 import pytest
 
-from invar_agent.algorithms.math_core import lu_decompose, lu_solve, newton_raphson, rk4_step
 from invar_agent.algorithms.prng import splitmix64, uniform_f64, xoshiro256plusplus_next
-from invar_agent.research.planner import _extract_json, generate_research_plan
 from invar_agent.research.state_machine import (
     PreWriteGuardError,
     ResearchStateMachine,
@@ -162,25 +160,8 @@ void execute_step(SimulationBuffer* buf) {
     assert out2["bundle_hash"] == out["bundle_hash"]
 
 
-def test_math_core_rk4():
-    # dy/dt = -y (decay); exact solution y(t) = e^-t.
-    def deriv(state, params, t):
-        rate = params[0]
-        return [-rate * s for s in state]
-
-    state = [1.0]
-    dt = 0.1
-    for _ in range(10):
-        state = rk4_step(state, [1.0], dt, deriv)
-    assert abs(state[0] - 2.718281828 ** -1) < 1e-6
 
 
-def test_math_core_newton_and_lu():
-    root = newton_raphson(lambda x: x * x - 2.0, lambda x: 2 * x, 1.0)
-    assert abs(root - 2 ** 0.5) < 1e-10
-    lu = lu_decompose([[2.0, 1.0], [4.0, 3.0]])
-    x = lu_solve(lu, [1.0, 2.0])
-    assert abs(x[0] - 0.5) < 1e-9 and abs(x[1] - 0.0) < 1e-9
 
 
 def test_prng_deterministic():
@@ -193,48 +174,10 @@ def test_prng_deterministic():
     assert 0.0 <= u < 1.0
 
 
-@pytest.mark.asyncio
-async def test_planner_fallback_blueprint():
-    result = await generate_research_plan("anything", llm_complete=None)
-    assert result["source"] == "fallback"
-    bp = ResearchBlueprint.model_validate(result["blueprint"])
-    assert bp.blueprint_id
 
 
-def test_planner_extract_json():
-    assert _extract_json('```json\n{"a": 1}\n```') == {"a": 1}
-    assert _extract_json("no json") is None
 
 
-@pytest.mark.asyncio
-async def test_planner_llm_path_handles_prompt_braces(monkeypatch):
-    """Regression: PLANNER_PROMPT embeds a JSON example with literal braces;
-    the question substitution must not use str.format() on it."""
-    from invar_agent.research.planner import parse_blueprint
-
-    async def _passthrough_formalize(question, blueprint, complete):
-        return parse_blueprint(blueprint)
-
-    monkeypatch.setattr("invar_agent.research.formalization.formalize_blueprint", _passthrough_formalize)
-    captured = {}
-
-    async def fake_llm(prompt):
-        captured["prompt"] = prompt
-        return json.dumps({
-            "blueprint_id": "bp_llm", "title": "LLM planned research question",
-            "falsifiable_hypothesis": "H", "search_queries": ["q1"],
-            "contracts": [{
-                "contract_id": "c1", "target_backend": "cpp", "timeout_seconds": 30.0,
-                "invariants": [{"variable_name": "x", "assertion": "telemetry['final_max'] > 0.0"}],
-            }],
-            "code_template": DECAY_CPP_TEMPLATE,
-        })
-
-    result = await generate_research_plan("verify something", llm_complete=fake_llm, fallback=False)
-    assert result["source"] == "llm"
-    assert result["blueprint"]["blueprint_id"] == "bp_llm"
-    assert "verify something" in captured["prompt"]
-    assert "{question}" not in captured["prompt"]
 
 
 @pytest.mark.asyncio

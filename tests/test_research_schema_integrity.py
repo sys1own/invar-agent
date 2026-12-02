@@ -7,13 +7,11 @@ from urllib.parse import unquote
 
 import pytest
 
-from invar_agent.healing.buffer_api import STEP_ALIASES, TIME_ALIASES
-from invar_agent.healing.deterministic_ast import sanitize_intrinsics
 from invar_agent.research.extractor import (
     QuantitativeInsightExtractor, classify_macro_scientific_domains,
     extract_parameters_from_text, normalize_to_si,
 )
-from invar_agent.research.planner import apply_concept_bucket_remap, canonicalize_contract_dicts
+from invar_agent.research.blueprint_parse import apply_concept_bucket_remap, canonicalize_contract_dicts
 from invar_agent.research.report import build_research_report, extract_observables
 from invar_agent.research.search import LiteratureSearchClient, _channels_for_prompt
 from invar_agent.research.slot_schema import canonical_variable_map, validate_contract_slots, validate_slot_writes
@@ -23,80 +21,17 @@ from invar_agent.research.state_machine import (
 from invar_agent.runtime.cabi_bridge import DynamicCABIBridge
 from invar_agent.schemas.research import ResearchBlueprint, SimulationResult, VerificationContract
 from invar_agent.transpiler.emitters.cpp_emitter import CppEmitter
-from invar_agent.transpiler.emitters.rust_emitter import RustEmitter
 from invar_agent.transpiler.frontend import python_source_to_uast
 
 
-@pytest.mark.parametrize('alias', sorted(STEP_ALIASES | TIME_ALIASES))
-def test_buffer_clock_aliases_monotonic_and_idempotent(alias):
-    contracts = [{'initial_state': [0.0] * 5, 'invariants': [{'assertion': 'state[19] >= 0'}]}]
-    source = f'def simulation_step(buf, dt):\n    buf.data[27] = 0.0\n    buf.data[0] = buf.{alias}\n'
-    lowered = sanitize_intrinsics(source, contracts=contracts, preserve_dynamics=True).code
-    assert not v9_transpiler_violations(lowered)
-    slot = int(re.search(r'_invar_step_slot = (\d+)', lowered)[1])
-    assert slot > max(19, 5, 27) + 1
-    assert len(contracts[0]['initial_state']) > slot
-    assert sanitize_intrinsics(lowered, contracts=contracts, preserve_dynamics=True).code == lowered
-    ns = {}
-    exec(lowered, ns)
-    buf = _BufView([0.0] * (slot + 1))
-    for step in range(4):
-        ns['simulation_step'](buf, 0.25)
-        assert buf.data[slot] == step + 1
-        assert buf.data[0] == step * (0.25 if alias in TIME_ALIASES else 1)
-    ns['simulation_step'](_BufView([]), 0.25)
 
 
-def test_buffer_clock_python_cpp_and_rust_early_exit(tmp_path):
-    source = '''def helper(buf, dt, scale):
-    return buf.dt * scale
-
-def simulation_step(buf, dt):
-    buf.data[0] = buf.steps + buf.step + buf.t + helper(buf, dt, 1.0)
-    if buf.data[0] > 0.0:
-        return
-    buf.data[1] = 1.0
-'''
-    lowered = sanitize_intrinsics(source, preserve_dynamics=True).code
-    assert 'buf.dt' not in lowered and 'buf.steps' not in lowered
-    assert not v9_transpiler_violations(lowered)
-    slot = int(re.search(r'_invar_step_slot = (\d+)', lowered)[1])
-    ns = {}
-    exec(lowered, ns)
-    buf = _BufView([0.0] * (slot + 1))
-    for _ in range(3):
-        ns['simulation_step'](buf, 0.5)
-    assert buf.data[slot] == 3 and buf.data[0] == 5.5
-    uast = python_source_to_uast(lowered)
-    cpp = CppEmitter().emit_module(uast)
-    assert 'extern "C" void execute_step' in cpp
-    out = DynamicCABIBridge(tmp_path).run(cpp, [0.0] * (slot + 1), dt=0.5, steps=3)
-    assert out['state'] == pytest.approx(buf.data)
-    assert 'pub fn simulation_step' in RustEmitter().emit_module(uast)
 
 
-@pytest.mark.parametrize('arity', ['buf', 'buf, dt', 'buf, dt, extra'])
-def test_buffer_dt_normalized_independent_of_arity(arity):
-    code = sanitize_intrinsics(f'def simulation_step({arity}):\n    buf.data[0] = buf.dt\n', preserve_dynamics=True).code
-    assert 'buf.dt' not in code
-    assert not v9_transpiler_violations(code)
 
 
-def test_unknown_buffer_attribute_is_not_silently_allocated():
-    code = sanitize_intrinsics('def simulation_step(buf, dt):\n    buf.data[0] = buf.nonexistent\n', preserve_dynamics=True).code
-    errors = v9_transpiler_violations(code)
-    assert any('buf.nonexistent' in error and 'line 2' in error and 'ONLY buf.data[i] and buf.size' in error for error in errors)
 
 
-def test_running_extrema_remain_observations_not_projected_bounds():
-    source = 'def simulation_step(buf, dt):\n    previous = buf.data[4]\n    buf.data[4] = max(previous, buf.data[0])\n'
-    contracts = [{'invariants': [{'variable_name': 'peak_signal_bound', 'assertion': 'state[4] < 1.0'}]}]
-    code = sanitize_intrinsics(source, contracts=contracts).code
-    ns = {}
-    exec(code, ns)
-    buf = _BufView([5.0, 0.0, 0.0, 0.0, 0.0])
-    ns['simulation_step'](buf, 0.1)
-    assert buf.data[4] == 5.0
 
 
 @pytest.mark.asyncio
@@ -168,22 +103,6 @@ def test_remap_cannot_make_duplicate_conservation_operands():
         apply_concept_bucket_remap(pool_contracts(), {6: 5})
 
 
-@pytest.mark.parametrize('prefix', ['peak_', 'min_', 'max_'])
-def test_unrelated_pool_or_instantaneous_value_is_not_bridged(prefix):
-    code = '''def simulation_step(buf, dt):
-    pool = buf.data[0] + buf.data[1]
-    signal = buf.data[2]
-    buf.data[4] = pool
-    buf.data[5] = signal
-'''
-    contracts = [{'invariants': [
-        {'variable_name': 'other_pool_conservation', 'assertion': 'state[8] < 3'},
-        {'variable_name': prefix + 'signal_bound', 'assertion': 'state[9] < 1'},
-    ]}]
-    lowered = sanitize_intrinsics(code, contracts=contracts, preserve_dynamics=True).code
-    assert 'buf.data[8] =' not in lowered and 'buf.data[9] =' not in lowered
-    with pytest.raises(ValueError, match='read-only parameter control'):
-        validate_slot_writes('def simulation_step(buf, dt):\n    buf.data[4] = 1.0\n', {'control': 4}, {'control': 'read_only_parameter'})
 
 
 @pytest.mark.parametrize('unit,value,target,expected', [

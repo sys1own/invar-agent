@@ -18,14 +18,7 @@ from invar_agent.research.blueprint_compiler import (
     compile_and_preflight_blueprint,
 )
 from invar_agent.research.expr_frontend import normalize_expression
-from invar_agent.research.formalization import (
-    FormalizationError,
-    _check_meaning_lock,
-    _evidence_pack_model,
-    formalize_blueprint,
-    persist_formalization_diagnostics,
-)
-from invar_agent.research.planner import _extract_json
+from invar_agent.research.plan_errors import FormalizationError, persist_formalization_diagnostics
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -219,50 +212,6 @@ def test_security_payloads_rejected_or_capped(payload: str):
 # 4. Valid-input byte-identity over all fixture expressions
 # ---------------------------------------------------------------------------
 
-def test_valid_fixture_expressions_byte_identical():
-    valid_exprs: set[str] = set()
-
-    def _collect(obj):
-        if isinstance(obj, str) and "{" in obj and ("obligations" in obj or "equations" in obj):
-            try:
-                parsed = _extract_json(obj)
-                if isinstance(parsed, dict):
-                    _collect(parsed)
-            except Exception:
-                pass
-            return
-        if isinstance(obj, dict):
-            for ob in obj.get("obligations") or []:
-                if isinstance(ob, dict) and isinstance(ob.get("expression"), str):
-                    valid_exprs.add(ob["expression"])
-            if isinstance(obj.get("equations"), dict):
-                for eq in obj["equations"].values():
-                    if isinstance(eq, dict) and isinstance(eq.get("expression"), str):
-                        valid_exprs.add(eq["expression"])
-            for ea in obj.get("environmental_assumptions") or []:
-                if isinstance(ea, str):
-                    valid_exprs.add(ea)
-            for v in obj.values():
-                _collect(v)
-        elif isinstance(obj, list):
-            for v in obj:
-                _collect(v)
-
-    for p in sorted(glob.glob(str(FIXTURES_DIR / "*.json"))):
-        if Path(p).name == "formalization_failures.json":
-            continue
-        _collect(json.loads(Path(p).read_text(encoding="utf-8")))
-
-    checked = 0
-    for s in sorted(valid_exprs):
-        try:
-            m._parse(s)
-        except Exception:
-            continue
-        checked += 1
-        res = normalize_expression(s)
-        assert res.ok and res.canonical == s and res.transforms == ()
-    assert checked >= 100
 
 
 # ---------------------------------------------------------------------------
@@ -356,19 +305,6 @@ def test_typed_channel_rejects_binder_outside_domain():
 # 6. Meaning-lock guard, observability persistence, and HTTP 200 inconclusive
 # ---------------------------------------------------------------------------
 
-def test_meaning_lock_guard_rejects_weakening_and_number_drift():
-    declared = {"Reff", "R0", "e", "pv"}
-    ok, _ = _check_meaning_lock("Reff < 1", "Reff < 1", declared)
-    assert ok
-    # Weakening < to <= MUST be rejected
-    ok_weak, reason = _check_meaning_lock("Reff < 1", "Reff <= 1", declared)
-    assert not ok_weak and "strict" in reason
-    # Dropping numeric literal MUST be rejected
-    ok_num, reason = _check_meaning_lock("R0 * (1 - 0.9 * pv) < 1", "R0 * (1 - 0.85 * pv) < 1", declared)
-    assert not ok_num and "numeric" in reason
-    # Inventing undeclared symbol MUST be rejected
-    ok_sym, reason = _check_meaning_lock("Reff < 1", "Reff < magic_const", declared)
-    assert not ok_sym and "undeclared" in reason
 
 
 def test_diagnostics_persistence_redacts_secrets(tmp_path, monkeypatch):
@@ -386,35 +322,3 @@ def test_diagnostics_persistence_redacts_secrets(tmp_path, monkeypatch):
     assert "[REDACTED]" in saved
 
 
-def test_server_run_returns_http_200_inconclusive_on_formalization_error(tmp_path, monkeypatch):
-    monkeypatch.setenv("INVAR_RESEARCH_SEARCH_LIVE", "0")
-    import invar_agent.server as server
-    monkeypatch.setattr(server, "_STATE", None)
-
-    async def _fail_plan(*args, **kwargs):
-        raise FormalizationError([{
-            "attempt": 1,
-            "error_type": "ValueError",
-            "error": "[UNEXPECTED_TOKEN] obligations[0].expression: prose",
-            "diagnostics": [{"code": "UNEXPECTED_TOKEN", "field": "obligations[0].expression", "column": 5}],
-            "encoding_diagnostics": [],
-        }])
-
-    monkeypatch.setattr(server, "generate_plan_with_feasibility", _fail_plan)
-    from fastapi.testclient import TestClient
-    app = server.create_app(tmp_path / "ws")
-    server._STATE.api_key = "sk-dummy-key-for-test-only-0000"
-    c = TestClient(app)
-    r = c.post("/api/v1/research/run", json={"question": "test prompt"})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["status"] == "inconclusive"
-    assert body["code"] == "PLANNING_VALIDATION_FAILED"
-    assert body["started"] is False
-    run_uid = body["run_uid"]
-    # Verify persisted attempt log + vault inconclusive record
-    assert (tmp_path / "ws" / ".invar" / "diagnostics" / "formalization" / run_uid / "attempt_1.json").exists()
-    from invar_agent.research.vault import ResearchVaultManager
-    vdir = ResearchVaultManager(tmp_path / "ws").run_dir(run_uid)
-    assert (vdir / "meaningfulness_certificate.json").exists()
-    assert (vdir / "metadata.json").exists()

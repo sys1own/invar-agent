@@ -288,20 +288,13 @@ def test_live_regression_round2_universal_fixes() -> None:
 def test_live_regression_round3_cutover_and_report_locks() -> None:
     """Offline regression lock for Sprint 4a batch-3 fixes & v2 cutover safety."""
     from invar_agent.nl import compile_blueprint
-    from invar_agent.nl.engine import DEFAULT_NL_ENGINE, resolve_engine
     from invar_agent.research.claims import ComputationCertificate, ComputedQuantity, seal_computation_certificate
     from invar_agent.research.report import render_meaningfulness_certificate
     from invar_agent.server import ServerState, _nl_llm_callable
     from tests.fixtures.nl.golden_blueprints import claim
     import blake3
 
-    # 1. Default engine is v2, while legacy and shadow remain selectable
-    assert DEFAULT_NL_ENGINE == "v2"
-    assert resolve_engine("legacy") == "legacy"
-    assert resolve_engine("shadow") == "shadow"
-    assert resolve_engine("v2") == "v2"
-
-    # 2. _nl_llm_callable returns None when cloud provider has no API key (offline safety)
+    # 1. _nl_llm_callable returns None when cloud provider has no API key (offline safety)
     st = ServerState.__new__(ServerState)
     st.provider = "gemini"
     st.api_key = ""

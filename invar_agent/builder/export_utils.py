@@ -2,13 +2,11 @@
 from __future__ import annotations
 
 import getpass
-import os
 from pathlib import Path
 import re
 from typing import Any, Mapping
 import zipfile
 
-from invar_agent.redact import sanitize_tree
 
 
 class ExportBlockedError(ValueError):
@@ -252,3 +250,41 @@ def build_verified_export_zip(
             continue
         members[rel_posix] = path
     return write_scanned_zip(members, archive_path, workspace_root=workspace_root or ws)
+
+
+_SOFTWARE_SKIP_DIRS = {
+    ".invar", ".git", ".venv", "venv", "__pycache__", ".pytest_cache",
+    "research", "checkpoints", "node_modules", "target", "dist", "build",
+}
+_SOFTWARE_SKIP_SUFFIXES = (
+    ".so", ".dll", ".dylib", ".o", ".a", ".pyc", ".pyd", ".whl",
+)
+_SOFTWARE_SKIP_NAMES = {"research_report.md", ".env", ".gitignore"}
+
+
+def _is_software_file(path: Path) -> bool:
+    name = path.name
+    if name in _SOFTWARE_SKIP_NAMES or name.endswith(_SOFTWARE_SKIP_SUFFIXES):
+        return False
+    if name.startswith("kernel_") and name.endswith(".cpp"):
+        return False
+    return True
+
+
+def iter_software_files(workspace: Path, limit: int = 400):
+    """Yield non-hidden software project files under ``workspace``."""
+    count = 0
+    for path in sorted(workspace.rglob("*")):
+        if count >= limit:
+            break
+        rel = path.relative_to(workspace)
+        parts = rel.parts
+        if any(part in _SOFTWARE_SKIP_DIRS or part.startswith(".invar") for part in parts[:-1]):
+            continue
+        if any(part.startswith(".") and part != "." for part in parts):
+            continue
+        if path.is_dir() or not _is_software_file(path):
+            continue
+        count += 1
+        yield path
+

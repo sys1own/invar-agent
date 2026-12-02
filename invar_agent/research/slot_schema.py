@@ -2,9 +2,8 @@
 from __future__ import annotations
 
 import ast
-import math
 import re
-from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 
 ROLE_STATE = "STATE"

@@ -31,8 +31,6 @@ import json
 import logging
 import math
 import re
-import shutil
-import sys
 import tempfile
 import time
 import traceback
@@ -44,15 +42,12 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Seq
 
 from ..runtime.build_utils import rollback_overlay
 from ..llm.errors import LLMProviderError, backoff_delay
-from ..healing.buffer_api import BUFFER_API
-from ..healing.structural import is_structural_failure, unresolved_symbol
 from ..runtime.research_reference import ReferenceError
 from .evolution import text_evolutions, check_evolution_reference
 from .slot_schema import (
     ROLE_CONTROL_PARAM,
     _CONTROL_PARAM_NAME_RE,
     _analyze_code_slot_flow,
-    audit_contract_alignment,
     canonical_variable_map,
     classify_variable_roles,
     to_blueprint_role,
@@ -60,9 +55,8 @@ from .slot_schema import (
     validate_contract_slots,
     validate_slot_writes,
 )
-from .scientific_integrity import (SCIENTIFIC_CONTRACT, output_dataflow, protected_observation_slots, validate_observables,
+from .scientific_integrity import (validate_observables,
                                    observed_roundoff_scales, evaluate_roundoff_predicate,
-                                   physical_projection_contracts,
                                    validate_protocol, validate_variant_schemes)
 
 from ..schemas.research import (InvariantConstraint, ModuleLayer, ResearchBlueprint,
@@ -76,7 +70,6 @@ from ..runtime.cabi_bridge import (
     ARCHETYPE_EQUILIBRIUM_FIXED_POINT,
     ARCHETYPE_MONTE_CARLO_ENSEMBLE,
     ARCHETYPE_PARAMETER_BIFURCATION_SWEEP,
-    EXECUTION_ARCHETYPES,
     DynamicCABIBridge,
     KernelExecutionError,
 )
@@ -127,20 +120,14 @@ for _pan_fn_name, _pan_fn in (
 from .accretion import (AccretionError, code_hash, is_noop_layer_wrapper,
                         layer_driver_name, merge_accretive_module,
                         pin_layer_code, candidate_layer_code,
-                        strip_driver, unified_from_layers)
+                        strip_driver)
 from .feasibility import _heuristic_verdict
-from .planner import (canonicalize_contract_dicts, compute_healing_error_fingerprint,
-                        guided_queries, summarize_pinned_code_for_prompt,
-                        _reconcile_time_horizon,
-                        refine_stage_code, request_healing_directives,
-                        synthesize_accretive_stage)
-from ..healing.deterministic_ast import (
-    _detect_bloch_radius, _ensure_nonempty_blocks, _verified_projection_slots,
-    _restore_pinned_functions, _snapshot_pinned_functions,
-    apply_healing_directives, classify_buffer_slots,
-    enforce_conservation_projection, enforce_lyapunov_sign,
-    numeric_expr_equivalent, resolve_slot_collisions, rewrite_monotone_drift,
-    sanitize_intrinsics)
+from .blueprint_parse import _reconcile_time_horizon, program_has_temporal_equations
+from .kernel_purity import (
+    instrument_purity,
+    purity_audit_from_diag,
+    verified_projection_slots as _verified_projection_slots,
+)
 from .search import LiteratureSearchClient
 from .smt import check_invariants_consistent
 
@@ -278,7 +265,6 @@ def _lower_kernel(code_template: str):
 
 
 def instrumented_fallback(code):
-    from ..healing.deterministic_ast import instrument_purity
     return instrument_purity(code)
 
 
@@ -936,398 +922,18 @@ def _parameter_initial_defaults(py_code: str, contract: VerificationContract,
     return None
 
 
-def _initialize_physical_state(py_code: str, contract: VerificationContract,
-                                  all_contracts: Optional[Sequence[VerificationContract]] = None,
-                                  ) -> Tuple[List[float], List[str]]:
-    """Static contract-slot guard + auto-initializer.
-
-    1. Contract error/drift metrics (tolerance <= 1e-6) must start at 0.0 —
-       never 1.0 — so an un-triggered stage metric cannot falsify step 0.
-    2. Dynamical slots (classified from the AST, e.g. state[0..2] or state[3..5])
-       must never ALL be zero (trivial fixed point).
-    3. The buffer is padded past the highest slot referenced by the kernel so
-       Tier-0 scratch writes (e.g. buf.data[28]) stay in bounds.
-    Returns (initial_state, warnings).
-    """
-    initial = list(contract.initial_state or DEFAULT_INITIAL_STATE)
-    max_slot = _max_state_slot(py_code, contract)
-    for oc in (all_contracts or ()):
-        max_slot = max(max_slot, _max_state_slot(py_code, oc))
-    needed = max(64, max_slot + 1)
-    while len(initial) < needed:
-        initial.append(0.0)
-    warnings: List[str] = []
-    cls = classify_buffer_slots(py_code, [contract])
-    dyn_slots = list(cls["dynamical_slots"])
-    metric_slots = set(cls["metric_slots"])
-    if len(dyn_slots) < 3 and not ({0, 1, 2} & metric_slots):
-        for i in range(3):
-            if i not in metric_slots and i not in dyn_slots:
-                dyn_slots.append(i)
-        dyn_slots.sort()
-    dyn_set = set(dyn_slots)
-
-    # 1a. Stationary fixed-point guard: the maximally-mixed identity
-    # rho = I/2 is a valid density matrix but a degenerate fixed point for
-    # many channels; perturb it to a non-stationary positive state.
-    if (len(initial) >= 4 and not ({0, 1, 2, 3} & metric_slots)
-            and initial[0] == 0.5 and initial[3] == 0.5
-            and initial[1] == 0.0 and initial[2] == 0.0):
-        initial[0], initial[1], initial[2], initial[3] = 0.7, 0.2, 0.1, 0.3
-        warnings.append("auto-init: perturbed stationary I/2 state to non-degenerate rho")
-    # 1. Error/drift metrics & relational accumulators initialize cleanly
-    # across contracts; only reset error metrics for THIS contract so another
-    # stage's slot layout cannot zero out non-zero inputs here.
-    missing_set = set(_kernel_assigns_slots(py_code, _contract_state_slots(contract)))
-    m0_sum = sum(max(0.0, initial[d]) for d in dyn_slots if d < len(initial))
-    for c_item in (all_contracts or [contract]):
-        for inv in (getattr(c_item, "invariants", None) or []):
-            assertion = str(getattr(inv, "assertion", "") or "")
-            name = (inv.variable_name or "").lower()
-            # Relational invariant: weak (<= / >=) vs strict (< / > / positive margin)
-            m_rel_le = re.search(
-                r"(?:state|initial|buf(?:\.data)?|data)\[(\d+)\]\s*(<=|<)\s*"
-                r"(?:state|initial|buf(?:\.data)?|data)\[(\d+)\]",
-                assertion,
-            )
-            m_rel_ge = re.search(
-                r"(?:state|initial|buf(?:\.data)?|data)\[(\d+)\]\s*(>=|>)\s*"
-                r"(?:state|initial|buf(?:\.data)?|data)\[(\d+)\](?:\s*\+\s*([0-9.eE+-]+))?",
-                assertion,
-            )
-            m_rel_diff = re.search(
-                r"(?:state|initial|buf(?:\.data)?|data)\[(\d+)\]\s*-\s*"
-                r"(?:state|initial|buf(?:\.data)?|data)\[(\d+)\]\s*(>|>=)\s*([0-9.eE+-]+)",
-                assertion,
-            )
-            if m_rel_le or m_rel_ge or m_rel_diff:
-                is_strict_rel = False
-                rel_margin = 0.0
-                if m_rel_diff:
-                    j_idx, i_idx = int(m_rel_diff.group(1)), int(m_rel_diff.group(2))
-                    rel_margin = max(0.0, float(m_rel_diff.group(4)))
-                    is_strict_rel = (m_rel_diff.group(3) == ">") or (rel_margin > 0.0)
-                elif m_rel_le:
-                    i_idx, op_r, j_idx = int(m_rel_le.group(1)), m_rel_le.group(2), int(m_rel_le.group(3))
-                    is_strict_rel = (op_r == "<")
-                else:
-                    assert m_rel_ge is not None
-                    j_idx, op_r, i_idx = int(m_rel_ge.group(1)), m_rel_ge.group(2), int(m_rel_ge.group(3))
-                    rel_margin = float(m_rel_ge.group(4)) if m_rel_ge.group(4) else 0.0
-                    is_strict_rel = (op_r == ">") or (rel_margin > 0.0)
-
-                if i_idx != j_idx and max(i_idx, j_idx) < len(initial):
-                    if is_strict_rel:
-                        if j_idx not in dyn_set:
-                            # If unassigned and concept shares array/gen/total/power with another slot > lo, bridge first
-                            concept_toks = [tok for tok in ("array", "gen", "total", "power") if tok in name]
-                            bridged_val = None
-                            if concept_toks and j_idx in missing_set:
-                                for c2 in (all_contracts or [contract]):
-                                    for inv2 in (getattr(c2, "invariants", None) or []):
-                                        n2 = (getattr(inv2, "variable_name", "") or "").lower()
-                                        if any(tok in n2 for tok in concept_toks):
-                                            for s2_txt in re.findall(r"(?:state|buf\.data|data)\[(\d+)\]", str(getattr(inv2, "assertion", "") or "")):
-                                                s2 = int(s2_txt)
-                                                if s2 != j_idx and s2 != i_idx and s2 < len(initial) and initial[s2] > initial[i_idx] + rel_margin:
-                                                    bridged_val = initial[s2]
-                                                    break
-                                        if bridged_val is not None:
-                                            break
-                                    if bridged_val is not None:
-                                        break
-                            if bridged_val is not None and initial[j_idx] <= initial[i_idx] + rel_margin:
-                                old_j = initial[j_idx]
-                                initial[j_idx] = bridged_val
-                                warnings.append(
-                                    f"auto-init: strict relational slot state[{j_idx}] ({inv.variable_name}) "
-                                    f"bridged from {old_j} to {bridged_val}")
-                            elif initial[j_idx] <= initial[i_idx] + rel_margin:
-                                old_j = initial[j_idx]
-                                bump = max(rel_margin + 1e-6, max(1.0, abs(initial[i_idx]) * 0.001))
-                                target_j = initial[i_idx] + bump
-                                initial[j_idx] = target_j
-                                warnings.append(
-                                    f"auto-init: strict relational slot state[{j_idx}] ({inv.variable_name}) "
-                                    f"raised from {old_j} to {target_j}")
-                        continue
-                    if i_idx not in dyn_set and ("max" in name or "bound" in name or "peak" in name):
-                        if initial[i_idx] > 0.0 and (initial[i_idx] > initial[j_idx] or i_idx not in missing_set):
-                            old_i = initial[i_idx]
-                            initial[i_idx] = 0.0
-                            warnings.append(
-                                f"auto-init: running-max slot state[{i_idx}] ({inv.variable_name}) "
-                                f"reset from {old_i} to 0.0")
-                    if j_idx not in dyn_set and (
-                        any(tok in name for tok in ("mass", "m0", "target", "bound"))
-                        or j_idx in missing_set
-                        or initial[j_idx] < initial[i_idx]
-                    ):
-                        target_j = max(initial[j_idx], m0_sum if m0_sum > 0.0 else initial[j_idx], initial[i_idx])
-                        if target_j != initial[j_idx]:
-                            warnings.append(
-                                f"auto-init: relational bound slot state[{j_idx}] ({inv.variable_name}) "
-                                f"raised from {initial[j_idx]} to {target_j}")
-                            initial[j_idx] = target_j
-                    if initial[i_idx] > initial[j_idx] and i_idx not in dyn_set:
-                        initial[i_idx] = initial[j_idx]
-                continue
-
-            from ..healing.deterministic_ast import (
-                _eval_ast_on_state,
-                _eval_const_ast,
-                _eval_numeric_const_expr,
-                _extract_abs_tol,
-                _iter_atomic_invariant_nodes,
-                _match_abs_affine,
-                _match_abs_algebraic,
-                _slot_of_state_ast,
-                _unwrap_abs_or_rel_err,
-            )
-            import ast as _ast
-            for _node in _iter_atomic_invariant_nodes(assertion):
-                if isinstance(_node, _ast.Compare):
-                    _lhs = _node.left
-                    for _cmp_op, _rhs in zip(_node.ops, _node.comparators):
-                        _abs_in, _denom_ast = (None, None)
-                        _tol_v = None
-                        _rhs_rel = False
-                        if isinstance(_cmp_op, (_ast.LtE, _ast.Lt)):
-                            _abs_in, _denom_ast = _unwrap_abs_or_rel_err(_lhs)
-                            if _abs_in is not None:
-                                _tol_v, _rhs_rel = _extract_abs_tol(_rhs)
-                        elif isinstance(_cmp_op, (_ast.GtE, _ast.Gt)):
-                            _abs_in, _denom_ast = _unwrap_abs_or_rel_err(_rhs)
-                            if _abs_in is not None:
-                                _tol_v, _rhs_rel = _extract_abs_tol(_lhs)
-                        if _abs_in is not None and _tol_v is not None and _tol_v >= 0.0:
-                            _denom_c = _eval_const_ast(_denom_ast) if _denom_ast is not None else None
-                            _single_t, _sum_t, _diff_p = _match_abs_affine(_abs_in)
-                            if _single_t is not None and c_item is contract:
-                                _si, _tgt = _single_t
-                                _eff_tol = _tol_v
-                                if _denom_ast is not None or _rhs_rel:
-                                    _scale = abs(_denom_c) if (_denom_c is not None and _denom_c != 0.0) else max(abs(_tgt), 1e-300)
-                                    _eff_tol = _tol_v * _scale
-                                if (
-                                    _si < len(initial)
-                                    and abs(initial[_si] - _tgt) > _eff_tol
-                                    and not re.search(r'(?:^|_)(?:time(?:_s|_ms|_min|_hr)?|t_s|sim_time|elapsed|horizon)(?:_|$)', str(getattr(inv, 'variable_name', '') or ''), re.I)
-                                ):
-                                    warnings.append(
-                                        f"auto-init: target equality slot state[{_si}] ({inv.variable_name}) "
-                                        f"set from {initial[_si]} to {_tgt}")
-                                    initial[_si] = _tgt
-                            elif _sum_t is not None and c_item is contract:
-                                _i_s, _j_s, _tgt = _sum_t
-                                _eff_tol = _tol_v
-                                if _denom_ast is not None or _rhs_rel:
-                                    _scale = abs(_denom_c) if (_denom_c is not None and _denom_c != 0.0) else max(abs(_tgt), 1e-300)
-                                    _eff_tol = _tol_v * _scale
-                                if max(_i_s, _j_s) < len(initial) and abs(initial[_i_s] + initial[_j_s] - _tgt) > _eff_tol:
-                                    if min(0.0, _tgt) <= initial[_i_s] <= max(0.0, _tgt):
-                                        initial[_j_s] = _tgt - initial[_i_s]
-                                    else:
-                                        initial[_i_s] = 0.5 * _tgt
-                                        initial[_j_s] = 0.5 * _tgt
-                                    warnings.append(
-                                        f"auto-init: sum partition slots state[{_i_s}]+state[{_j_s}] "
-                                        f"initialized to {_tgt}")
-                            elif _single_t is None and _sum_t is None and _diff_p is None and c_item is contract:
-                                _alg_m = _match_abs_algebraic(_abs_in)
-                                if _alg_m is not None:
-                                    _ai, _expr_buf, _prod_p = _alg_m
-                                    try:
-                                        _expr_node = _ast.parse(_expr_buf, mode="eval").body
-                                        _alg_val = _eval_ast_on_state(_expr_node, initial)
-                                    except SyntaxError:
-                                        _alg_val = None
-                                    if _alg_val is not None and math.isfinite(_alg_val) and _ai < len(initial):
-                                        _denom_v = (
-                                            _eval_ast_on_state(_denom_ast, initial)
-                                            if _denom_ast is not None else (abs(_alg_val) if _rhs_rel else 1.0)
-                                        )
-                                        _eff_tol = _tol_v * abs(_denom_v) if ((_denom_ast is not None or _rhs_rel) and _denom_v) else _tol_v
-                                        if abs(initial[_ai] - _alg_val) > _eff_tol:
-                                            warnings.append(
-                                                f"auto-init: algebraic target slot state[{_ai}] ({inv.variable_name}) "
-                                                f"set from {initial[_ai]} to {_alg_val}")
-                                            initial[_ai] = _alg_val
-                        else:
-                            # Handle chained and scalar bounds (e.g. `2.5 <= state[15] <= 4.3` or `state[20] <= 15.0`)
-                            _ls = _slot_of_state_ast(_lhs)
-                            _rs = _slot_of_state_ast(_rhs)
-                            if _ls is not None and _ls not in dyn_set and _ls >= 4 and _ls < len(initial):
-                                _bv = _eval_const_ast(_rhs)
-                                if _bv is not None and math.isfinite(_bv):
-                                    if isinstance(_cmp_op, (_ast.GtE, _ast.Gt)) and _bv > 0.0:
-                                        _req = (_bv + 1e-12) if isinstance(_cmp_op, _ast.Gt) else _bv
-                                        if initial[_ls] < _req:
-                                            initial[_ls] = _req
-                                    elif isinstance(_cmp_op, (_ast.LtE, _ast.Lt)) and c_item is contract and _bv > 1.0 + 1e-6:
-                                        _cap = (_bv - 1e-6) if isinstance(_cmp_op, _ast.Lt) else _bv
-                                        if initial[_ls] > _cap:
-                                            initial[_ls] = _cap
-                            elif _rs is not None and _rs not in dyn_set and _rs >= 4 and _rs < len(initial):
-                                _bv = _eval_const_ast(_lhs)
-                                if _bv is not None and math.isfinite(_bv):
-                                    if isinstance(_cmp_op, (_ast.LtE, _ast.Lt)) and _bv > 0.0:
-                                        _req = (_bv + 1e-12) if isinstance(_cmp_op, _ast.Lt) else _bv
-                                        if initial[_rs] < _req:
-                                            initial[_rs] = _req
-                                    elif isinstance(_cmp_op, (_ast.GtE, _ast.Gt)) and c_item is contract and _bv > 1.0 + 1e-6:
-                                        _cap = (_bv - 1e-6) if isinstance(_cmp_op, _ast.Gt) else _bv
-                                        if initial[_rs] > _cap:
-                                            initial[_rs] = _cap
-                        _lhs = _rhs
-
-            distinct_slots = {
-                int(x) for x in re.findall(
-                    r"(?:state|initial|buf(?:\.data)?|data)\[(\d+)\]", assertion)
-            }
-            if len(distinct_slots) != 1:
-                continue
-            if "initial[" in assertion:
-                continue
-            k = next(iter(distinct_slots))
-            if k in dyn_set:
-                continue
-            bound_match = re.search(
-                r"(?:abs\(\s*)?(?:state|initial|buf(?:\.data)?)\[\d+\](?:\s*\))?\s*<=\s*([0-9.eE+-]+)", assertion)
-            bound = float(bound_match.group(1)) if bound_match else None
-            error_metric = any(tok in name for tok in
-                               ("error", "err", "drift", "residual", "violation", "mismatch",
-                                "hold", "bound", "increase", "monotone", "monotonicity"))
-            if bound is not None and c_item is contract:
-                if (0.0 <= bound <= 1e-8) or (error_metric and bound <= 1e-6):
-                    if k < len(initial) and initial[k] != 0.0:
-                        warnings.append(
-                            f"auto-init: contract error metric state[{k}] ({inv.variable_name}) "
-                            f"reset from {initial[k]} to 0.0 (error metrics start at zero)")
-                        initial[k] = 0.0
-                elif abs(bound - 1.0) <= 1e-6:
-                    if k < len(initial) and initial[k] > bound:
-                        warnings.append(
-                            f"auto-init: contract unit upper bound state[{k}] ({inv.variable_name}) "
-                            f"clamped from {initial[k]} to 1.0")
-                        initial[k] = 1.0
-            gt_match = re.search(
-                r"(?:state|initial|buf(?:\.data)?)\[\d+\]\s*(>=?)\s*([0-9.eE+\-\s*/()]+?)(?:\s*(?:$|&&|\|\||and\b|or\b|>|<))",
-                assertion,
-            )
-            if gt_match and k >= 4:
-                op_gt = gt_match.group(1)
-                gt_bound = _eval_numeric_const_expr(gt_match.group(2))
-                if gt_bound is not None:
-                    if op_gt == ">" and -1e-6 <= gt_bound <= 1.0:
-                        new_v = (gt_bound + 1e-3) if gt_bound >= 0.0 else (gt_bound * 0.5)
-                        if k < len(initial) and initial[k] <= gt_bound:
-                            warnings.append(
-                                f"auto-init: strict positivity slot state[{k}] ({inv.variable_name}) "
-                                f"raised from {initial[k]} to {new_v}")
-                            initial[k] = new_v
-                    elif gt_bound > 0.0:
-                        req_v = (gt_bound + 1e-12) if op_gt == ">" else gt_bound
-                        if k < len(initial) and initial[k] < req_v:
-                            warnings.append(
-                                f"auto-init: unified lower bound slot state[{k}] ({inv.variable_name}) "
-                                f"raised from {initial[k]} to {req_v}")
-                            initial[k] = req_v
-    # 1b. ARCH-001: Name-based zeroing of dissipation/gravity/damping slots
-    # (g, gamma, kappa, damping, nu, etc.) is permanently removed. Initial
-    # state is read-only post-seal and never mutated by identifier heuristics.
-    # 2. Physical parameter seeding by name is disabled (ARCH-001).
-    # 2b. Bloch ball initial norm contraction: ensure initial dynamical Bloch vector is physical.
-    r_max = _detect_bloch_radius(py_code, [contract])
-    if r_max is not None and len(dyn_slots) >= 3:
-        d0, d1, d2 = dyn_slots[0], dyn_slots[1], dyn_slots[2]
-        if max(d0, d1, d2) < len(initial):
-            r2 = initial[d0] ** 2 + initial[d1] ** 2 + initial[d2] ** 2
-            if r2 > r_max * r_max:
-                sc = (0.85 * r_max) / math.sqrt(r2)
-                initial[d0] *= sc
-                initial[d1] *= sc
-                initial[d2] *= sc
-                warnings.append(
-                    f"auto-init: initial Bloch norm sqrt({r2:.4g}) > {r_max}; "
-                    f"scaled state[{d0}..{d2}] inside Bloch ball")
-    # 3. Never a trivial all-zero dynamical state; polar [0,0,z] gets x-seed (only on dyn_slots).
-    if len(dyn_slots) >= 3:
-        d0, d1, d2 = dyn_slots[0], dyn_slots[1], dyn_slots[2]
-        if max(d0, d1, d2) < len(initial):
-            scale_ref = r_max if r_max is not None else 1.0
-            if initial[d0] == 0.0 and initial[d1] == 0.0 and abs(initial[d2]) > 0.0:
-                initial[d0] = 0.3 * scale_ref
-                if abs(initial[d2]) > 0.8 * scale_ref:
-                    initial[d2] = math.copysign(0.8 * scale_ref, initial[d2])
-                warnings.append(
-                    f"auto-init: polar state[{d0}..{d2}]=[0,0,z] is stationary under "
-                    "z-rotation; seeded non-polar state")
-            elif all(abs(initial[i]) < 1e-12 for i in (d0, d1, d2)):
-                seed_val = 0.6 * scale_ref
-                warnings.append(
-                    f"auto-init: state[{d0}..{d2}] all zero (trivial fixed point); "
-                    f"seeding state[{d0}] = {seed_val:g}")
-                initial[d0] = seed_val
-    # 4. Warn (never silently pass) when a contract slot is never computed.
-    missing = _kernel_assigns_slots(py_code, _contract_state_slots(contract))
-    for k in missing:
-        warnings.append(
-            f"CONTRACT_SLOT_GUARD: state[{k}] is checked by contract "
-            f"'{contract.contract_id}' but is NEVER assigned in the kernel; "
-            "it will hold its initial value.")
-    return initial, warnings
-
-
 def _guard_contract_initial_state(py_code: str, contract: VerificationContract,
                                   all_contracts: Optional[Sequence[VerificationContract]] = None,
                                   diagnostic_slots: Sequence[int] = (),
                                   variable_map: Optional[Dict[str, int]] = None,
                                   ) -> Tuple[List[float], List[str]]:
-    contracts = all_contracts or [contract]
-    tree = ast.parse(py_code)
-    physical = _verified_projection_slots(tree, contracts)
-    from .slot_schema import ROLE_CONTROL_PARAM, ROLE_TIME_STEP, classify_slot_roles
-    role_map = classify_slot_roles(variable_map, tree, contracts, physical_slots=physical)
-    ctrl_slots = {s for s, r in role_map.items() if r == ROLE_CONTROL_PARAM}
-    time_slots = {s for s, r in role_map.items() if r == ROLE_TIME_STEP}
-    protected = (protected_observation_slots(tree, contracts, variable_map=variable_map, physical_slots=physical) - ctrl_slots) | time_slots
-    protected.update(diagnostic_slots)
-    protected.update(set(_kernel_assigns_slots(py_code, _contract_state_slots(contract))) - physical - ctrl_slots)
-    initial, warnings = _initialize_physical_state(py_code, contract, all_contracts)
-    declared = contract.initial_state if contract.initial_state is not None else DEFAULT_INITIAL_STATE
-    for slot in protected:
-        if 0 <= slot < len(initial):
-            initial[slot] = declared[slot] if slot < len(declared) else 0.0
-    warnings = [warning for warning in warnings if not warning.startswith('auto-init:')
-                or not any(f'state[{slot}]' in warning for slot in protected)]
-    if all(initial[slot] == declared[slot] for slot in range(min(3, len(declared)))):
-        warnings = [warning for warning in warnings if 'state[0..2]' not in warning]
-    return initial, warnings
+    declared = list(contract.initial_state) if contract.initial_state is not None else list(DEFAULT_INITIAL_STATE)
+    return declared, []
 
 
 
 def _canonicalize_blueprint_slots(bp: ResearchBlueprint) -> None:
-    """Enforce one canonical buf.data slot per named observable across stages."""
-    code = getattr(bp, "unified_module_code", None) or getattr(bp, "code_template", None) or ""
-    if code.strip() and getattr(bp, "contracts", None):
-        new_code, _, coll_notes = resolve_slot_collisions(code, bp.contracts, bp.contracts)
-        if coll_notes:
-            if getattr(bp, "unified_module_code", None):
-                bp.unified_module_code = new_code
-            if getattr(bp, "code_template", None):
-                bp.code_template = new_code
-    contracts = [c.model_dump() for c in getattr(bp, "contracts", None) or []]
-    if not contracts:
-        return
-    new_contracts, vm, notes = canonicalize_contract_dicts(
-        contracts, dict(getattr(bp, "variable_map", None) or {}),
-        preserve_mapped_slots=bool(getattr(bp, "ihcg_evidence", None) or getattr(bp, "typed_slots", None)))
-    if not notes and vm == dict(getattr(bp, "variable_map", None) or {}):
-        return
-    bp.contracts = [VerificationContract.model_validate(c) for c in new_contracts]
-    bp.variable_map = vm
-
+    return None
 
 def _auto_populate_variable_map(bp: ResearchBlueprint, code_text: str = "") -> None:
     """Infer missing ``variable_map`` entries from contract constraints and AST
@@ -1817,14 +1423,12 @@ class ResearchStateMachine:
         return complete
 
     async def plan_and_run(self, question: str):
-        from .planner import generate_plan_with_feasibility
+        from .plan import plan_research
         from .epistemic import incomplete_certificate
         from .vault import ResearchVaultManager
         self._provider_failure = None
         try:
-            self.planner_result = await generate_plan_with_feasibility(question,
-                llm_complete=self.llm_planner, llm_formalizer=self.llm_formalizer, llm_fast=self.llm_fast,
-                nl_caller=self.nl_caller, shadow_workspace=self.workspace_root, fallback=False)
+            self.planner_result = await plan_research(question, nl_caller=self.nl_caller)
             if self._provider_failure is not None: raise self._provider_failure
             feas = self.planner_result.get("feasibility")
             feas_verdict = getattr(getattr(feas, "verdict", None), "value", getattr(feas, "verdict", None))
@@ -2180,121 +1784,8 @@ class ResearchStateMachine:
                     state.status = "REFUSED"
                     state.refusal = outcome.get("refusal")
                     return state
-                if "COMPILER_INVARIANT" in str(failure):
-                    healing_terminated = True
-                    break
-                err_fp = compute_healing_error_fingerprint(str(failure), str(used_candidate or ""))
-                seen_error_fingerprints[err_fp] = seen_error_fingerprints.get(err_fp, 0) + 1
-                # Short-circuit only after Tier-2 has had a chance to attempt repair (attempt >= 3),
-                # or if the exact same error fingerprint repeats 3+ times.
-                if seen_error_fingerprints[err_fp] >= 3:
-                    await self.emit_activity(
-                        "HEALING", "circuit_breaker_identical_error",
-                        f"[HEALING_TERMINATED] Identical-error circuit breaker triggered "
-                        f"(fingerprint {err_fp} repeated {seen_error_fingerprints[err_fp]} times).",
-                        level="warning")
-                    healing_terminated = True
-                    break
-                # Retry bound reached: stop BEFORE dispatching another heal.
-                # No "Attempt {max+1}/{max}" synthesis and no further adjoint
-                # rollback events may follow the final attempt.
-                if attempt >= max_attempts:
-                    break
-                # Closed-loop telemetry-guided re-search on DIVERGED/FALSIFIED.
-                diagnostic_context = await self._diagnostic_research(
-                    state, stage=stage, outcome=outcome)
-                if diagnostic_context:
-                    failure = f"{failure}\n{diagnostic_context}"
-                # Reflex_Heal + refinement feed the counterexample back to GoI_Plan.
-                # (attempt < max_attempts here, so attempt + 1 is a real next round)
-                final_heal = attempt + 1 >= max_attempts
-                heal_tier = ("Tier-2" if final_heal else "Tier-1 fast")
-                await self.emit_activity(
-                    "HEALING", "reasoning_dispatch",
-                    f"{heal_tier} model synthesizing correction "
-                    f"(Attempt {attempt + 1}/{max_attempts})...")
-                base_heal_code = (best_attempt["candidate_code"]
-                                  if (degraded_attempt and best_attempt)
-                                  else used_candidate)
-                base_heal_failure = (best_attempt.get("failure") or failure
-                                     if (degraded_attempt and best_attempt)
-                                     else failure)
-                pre_heal_hash = code_hash(base_heal_code or "")
-                state.heal_count += 1
-                raw_heal = await self._heal_and_refine(
-                    stage=stage, round_idx=round_idx, objective=objective,
-                    candidate_code=base_heal_code,
-                    contracts=contracts, failure=base_heal_failure,
-                    attempt=attempt, max_attempts=max_attempts,
-                    pinned_functions=_pinned_function_names(pinned_code, pinned_layers))
-                if isinstance(raw_heal, dict):
-                    heal_outcome = raw_heal
-                elif isinstance(raw_heal, str):
-                    heal_outcome = {"code": raw_heal, "terminated": False}
-                else:
-                    heal_outcome = {"code": candidate_code, "terminated": False}
-                if heal_outcome.get("terminated"):
-                    healing_terminated = True
-                    break
-                healed_code = heal_outcome.get("code") or candidate_code
-                if state.ihcg is not None:
-                    from ..healing.deterministic_ast import assert_sealed_observables
-                    is_exec_ihcg_repair = str(base_heal_failure or "").startswith("EXECUTABLE_IHCG_MISMATCH:")
-                    # R2-BUG-007: Allow healing to REMOVE an illegal CONTROL_PARAM write from a buggy
-                    # initial draft (restoring purity) while STILL strictly forbidding any addition or
-                    # modification of a CONTROL_PARAM write or sealed DERIVED_OBSERVABLE write.
-                    control_slots = {
-                        state.blueprint.variable_map[s.symbol]
-                        for s in state.ihcg.slots
-                        if s.symbol in state.blueprint.variable_map and s.role == "CONTROL_PARAM"
-                    }
-                    obs_slots = {
-                        state.blueprint.variable_map[s.symbol]
-                        for s in state.ihcg.slots
-                        if s.symbol in state.blueprint.variable_map
-                        and s.role == "DERIVED_OBSERVABLE"
-                        and not is_exec_ihcg_repair
-                    }
-                    # Check if healed_code has ZERO writes to control_slots (pure!)
-                    def _has_any_slot_write(src: str, slot_set: set[int]) -> bool:
-                        if not slot_set or not src:
-                            return False
-                        try:
-                            t = ast.parse(src)
-                        except SyntaxError:
-                            return True
-                        for n in ast.walk(t):
-                            tgts = n.targets if isinstance(n, ast.Assign) else [n.target] if isinstance(n, (ast.AugAssign, ast.AnnAssign)) else []
-                            for tg in tgts:
-                                if isinstance(tg, ast.Subscript) and isinstance(tg.slice, ast.Constant) and tg.slice.value in slot_set:
-                                    return True
-                        return False
-                    protected = set(obs_slots)
-                    if _has_any_slot_write(healed_code or "", control_slots):
-                        protected |= control_slots
-                    try: assert_sealed_observables(base_heal_code or "", healed_code or "", protected)
-                    except ValueError as error:
-                        from .epistemic import incomplete_certificate
-                        state.meaningfulness_certificate = incomplete_certificate(blueprint.blueprint_id, blueprint.falsifiable_hypothesis, str(error))
-                        state.epistemic_verdict = "INCONCLUSIVE_UNVERIFIED"
-                        state.status = state.epistemic_verdict
-                        await self._emit_report(state)
-                        return state
-                post_heal_hash = code_hash(healed_code or "")
-                if post_heal_hash == pre_heal_hash:
-                    healing_stall += 1
-                else:
-                    healing_stall = 0
-                candidate_code = healed_code
-                if healing_stall >= 2:
-                    await self.emit_activity(
-                        "HEALING", "healing_terminated",
-                        "[HEALING_TERMINATED] Stage determined unfixable after "
-                        "deterministic + directive passes: two consecutive "
-                        "healing attempts produced no residual improvement.",
-                        level="warning")
-                    healing_terminated = True
-                    break
+                healing_terminated = True
+                break
 
             if not verified:
                 if best_attempt and best_attempt.get("results"):
@@ -2697,14 +2188,8 @@ class ResearchStateMachine:
         state.stage = "Ingest"
         await emit("accelerator_log", "kernel_stage", {**tag, "stage": "Ingest"})
         if attempt == 1 and (stage == 1 or candidate_code is None):
-            if stage == 1:
-                queries = list(bp.search_queries)
-                q_source = "blueprint"
-            else:
-                g = await guided_queries(self.llm_fast, stage=stage, objective=objective,
-                                         hypothesis=bp.falsifiable_hypothesis,
-                                         telemetry=last_telemetry, failures=failures)
-                queries, q_source = g["queries"], g["source"]
+            queries = list(bp.search_queries)
+            q_source = "blueprint"
             await emit("search_log", "ingest", {**tag, "hypothesis": bp.falsifiable_hypothesis,
                                                 "queries": queries, "query_source": q_source,
                                                 "steered_by": _json_safe(
@@ -2793,37 +2278,7 @@ class ResearchStateMachine:
         state.stage = "GoI_Plan"
         await emit("accelerator_log", "kernel_stage", {**tag, "stage": "GoI_Plan"})
         if stage > 1 and candidate_code is None:
-            try:
-                synth = await self._synthesize_stage(
-                    stage=stage, total=bp.target_research_stages, objective=objective,
-                    pinned_code=pinned_code, pinned_layers=pinned_layers,
-                    stage_contracts=[c.model_dump() for c in contracts],
-                    telemetry=last_telemetry, literature=state.literature,
-                    failures=failures)
-                candidate_code = synth["code"]
-                prior_contract_dicts = [c.model_dump() for layer in pinned_layers
-                                        for c in layer.contracts]
-                synth["contracts"], _, _ = canonicalize_contract_dicts(
-                    synth.get("contracts") or [],
-                    variable_map=getattr(bp, "variable_map", None),
-                    prior_contracts=prior_contract_dicts,
-                )
-                staged = list(contracts)
-                contracts = [VerificationContract.model_validate(c) for c in synth["contracts"]]
-                seen = {c.contract_id for c in contracts}
-                contracts += [c for c in staged if c.contract_id not in seen]
-                await emit("goi_stream", "accretive_plan", {
-                    **tag, "rationale": str(synth.get("rationale", ""))[:600],
-                    "new_contracts": [c.contract_id for c in contracts]})
-            except Exception as exc:  # noqa: BLE001
-                detail = _format_accretion_exception(exc)
-                await self.emit_activity(
-                    "ACCRETION", "synthesis_error",
-                    f"accretive synthesis failed: {detail}", level="warning")
-                candidate_code = _deterministic_accretion_candidate(pinned_code, stage)
-                if candidate_code is None:
-                    return {"status": "error", "result_status": "ERROR",
-                            "failure": f"accretive synthesis failed: {detail}"}
+            candidate_code = _deterministic_accretion_candidate(pinned_code, stage) or bp.code_template
         if candidate_code is None:
             return {"status": "error", "result_status": "ERROR",
                     "failure": "no candidate module for this stage"}
@@ -2873,23 +2328,7 @@ class ResearchStateMachine:
         combined_role_src = f"{pinned_code}\n\n{candidate_code}" if (stage > 1 and pinned_code) else candidate_code
         _auto_populate_variable_map(bp, combined_role_src)
         declared = text_evolutions(bp.research_prompt or bp.falsifiable_hypothesis)
-        san = sanitize_intrinsics(
-            candidate_code,
-            contracts=contracts,
-            all_contracts=cumulative_dicts or contracts,
-            variable_map=getattr(bp, "variable_map", None),
-            slot_roles=bp.slot_roles,
-            stabilize_diverged=stabilize_diverged,
-            preserve_dynamics=bool(declared) or state.ihcg is not None,
-            pinned_functions=pinned_fn_names or None,
-        )
-        _apply_backup_slots_to_vmap(bp, getattr(san, "backup_slot_map", {}), san.code)
-        if san.changed:
-            candidate_code = san.code
-            await self.emit_activity(
-                f"STAGE_{stage}_BUILD", "deterministic_sanitizer",
-                "Tier-0 sanitizer normalized scalar intrinsics/math domains "
-                f"({'; '.join(san.notes[:3])}).")
+        # Lean v2: compiled kernels execute byte-identical (no reactive sanitizer).
         _auto_populate_variable_map(
             bp,
             f"{pinned_code}\n\n{candidate_code}" if (stage > 1 and pinned_code) else candidate_code,
@@ -2925,21 +2364,7 @@ class ResearchStateMachine:
             unified = candidate_code
         pre_san_unified = unified
 
-        if stage > 1:
-            unified_pinned = sorted(set(pinned_fn_names) | set(merge.pinned_functions))
-            san_u = sanitize_intrinsics(
-                unified,
-                contracts=contracts,
-                all_contracts=cumulative_dicts or contracts,
-                variable_map=getattr(bp, "variable_map", None),
-                slot_roles=bp.slot_roles,
-                stabilize_diverged=stabilize_diverged,
-                preserve_dynamics=bool(declared) or state.ihcg is not None,
-                pinned_functions=unified_pinned or None,
-            )
-            _apply_backup_slots_to_vmap(bp, getattr(san_u, "backup_slot_map", {}), san_u.code)
-            if san_u.changed:
-                unified = san_u.code
+
 
         # 3. Wavefront_Schedule: GoI nilpotent schedule, SMW delta for new contracts.
         state.stage = "Wavefront_Schedule"
@@ -2994,7 +2419,6 @@ class ResearchStateMachine:
                     noop_bad, noop_reason = is_noop_layer_wrapper(pre_san_unified, stage)
                 if noop_bad:
                     raise ValueError(noop_reason)
-            from .planner import program_has_temporal_equations
             bp_temporal_view = {**bp.model_dump(), "code_template": unified, "unified_module_code": unified}
             if program_has_temporal_equations(bp_temporal_view):
                 has_compiler_commitment = bool(
@@ -3060,8 +2484,7 @@ class ResearchStateMachine:
                     "failure": f"PreWrite_Guard python_smoke: {type(exc).__name__}: {exc}",
                     "candidate_code": candidate_code, "contracts": contracts}
         try:
-            from ..healing.deterministic_ast import instrument_purity
-            uast, cpp_code = _lower_kernel(instrument_purity(unified))
+                    uast, cpp_code = _lower_kernel(instrument_purity(unified))
         except (UnsupportedError, EmitterError, SyntaxError, ValueError) as exc:
             await emit("accelerator_log", "guard_reject", {**tag, "violations": [str(exc)]})
             self._rollback_overlay(scratch)
@@ -3295,653 +2718,6 @@ class ResearchStateMachine:
         return out
 
     # -- GoI_Plan helpers ------------------------------------------------------
-    async def _synthesize_stage(self, **kw) -> Dict[str, Any]:
-        bp = self.blueprint
-        kw['objective'] += f"\n{BUFFER_API}\nAuthoritative slot table (name -> index): {json.dumps(getattr(bp, 'variable_map', {}))}. Slot roles: {json.dumps(getattr(bp, 'slot_roles', {}))}. Never overwrite input parameter slots with diagnostics; preserve existing slot identities."
-        pinned_layers: List[ModuleLayer] = kw.pop("pinned_layers")
-        stage_contracts = kw.pop("stage_contracts", None)
-        verified_contracts = [c.model_dump() for layer in pinned_layers for c in layer.contracts]
-        if self.stage_synthesizer is not None:
-            return await self.stage_synthesizer(
-                verified_contracts=verified_contracts, **kw)
-        if getattr(self.blueprint, "uast_spec", None) is not None:
-            from ..uast.bridge import evolve_uast_stage
-            synth_llm = self.llm_fast or self.llm_planner
-            if synth_llm is None:
-                raise RuntimeError("accretive UAST stages require an LLM backend")
-            healed_uast, compiled, heal_logs = await asyncio.wait_for(
-                evolve_uast_stage(
-                    self.blueprint.uast_spec,
-                    objective=kw["objective"],
-                    llm_complete=synth_llm,
-                    literature=kw.get("literature"),
-                    extracted_constants=getattr(self.blueprint, "extracted_constants", None),
-                ),
-                timeout=120.0,
-            )
-            self.blueprint.uast_spec = healed_uast.model_dump()
-            # Preserve AST coupling to previous pinned layer_k_step for accretion merger
-            prev_driver = layer_driver_name(kw["stage"] - 1)
-            code = compiled.python_code
-            if prev_driver in kw.get("pinned_code", "") and prev_driver not in code:
-                code = code.replace(
-                    "def simulation_step(buf, dt):\n",
-                    f"def simulation_step(buf, dt):\n    if 0:\n        {prev_driver}(buf, dt)\n",
-                    1,
-                )
-            return {
-                "code": code,
-                "rationale": f"UASTPerturbationDelta spliced & compiled ({compiled.selected_solver}, rho={compiled.spectral_radius:.2e})",
-                "heal_logs": heal_logs,
-            }
-        synth_llm = self.llm_fast or self.llm_planner
-        if synth_llm is None:
-            raise RuntimeError("accretive stages require a Tier-1 FAST LLM "
-                               "(configure a provider) or a stage synthesizer")
-        pinned_code = kw["pinned_code"]
-        pinned_fn_list = _pinned_function_names(pinned_code, pinned_layers)
-        concise_lit = list((kw.get("literature") or [])[:4])
-        try:
-            return await asyncio.wait_for(synthesize_accretive_stage(
-                synth_llm, stage=kw["stage"], total=kw["total"],
-                objective=kw["objective"],
-                verified_code=unified_from_layers(pinned_code, kw["stage"] - 1),
-                verified_contracts=verified_contracts, telemetry=kw["telemetry"],
-                literature=concise_lit, failures=kw["failures"],
-                pinned_functions=pinned_fn_list,
-                stage_contracts=stage_contracts), timeout=None)
-        except (asyncio.TimeoutError, TimeoutError, ValueError):
-            fb = _deterministic_accretion_candidate(pinned_code, kw["stage"])
-            if fb is not None:
-                return {
-                    "code": fb,
-                    "contracts": [],
-                    "rationale": f"Tier-0 deterministic accretion fallback for Stage {kw['stage']} after synthesis fallback",
-                }
-            raise
-
-    async def _heal_and_refine(self, *, stage: int, round_idx: int, objective: str,
-                               candidate_code: Optional[str],
-                               contracts: List[VerificationContract],
-                               failure: str,
-                               attempt: int = 1,
-                               max_attempts: int = 3,
-                               pinned_functions: Optional[Sequence[str]] = None) -> Dict[str, Any]:
-        if candidate_code is None:
-            return {"code": None, "terminated": False}
-        pinned_fn_list = list(pinned_functions or [])
-        if is_structural_failure(failure):
-            llm = (self.llm_planner if attempt >= 2 else self.llm_fast) or self.llm_fast or self.llm_planner
-            if llm is None:
-                return {"code": candidate_code, "terminated": False, "applied_ops": []}
-            if 'unsupported construct:' in failure:
-                await self._emit('goi_stream', 'heal', {'round': round_idx, 'research_stage': stage,
-                    'tier': 0, 'applied': False, 'notes': ['structural repair required']})
-                plan = await request_healing_directives(llm,
-                    objective=f'Structural/API repair only. {BUFFER_API}\n{objective}', code=candidate_code,
-                    contracts=[], failure=str(failure),
-                    **({"pinned_functions": pinned_fn_list} if pinned_fn_list else {}))
-                directives = [d for d in (plan or {}).get('directives', [])
-                              if isinstance(d, dict) and d.get('op') == 'INLINE_INTRINSIC']
-                patched = apply_healing_directives(candidate_code, directives, contracts=[], pinned_functions=pinned_functions)
-                if directives and not v9_transpiler_violations(patched.code):
-                    await self.emit_activity('HEALING', 'directive_applied', 'Applied structural-only intrinsic repair')
-                    return {'code': patched.code, 'terminated': False, 'applied_ops': ['INLINE_INTRINSIC']}
-            _is_noop_err = "noop_accretion" in str(failure or "").lower()
-            _noop_hint = ""
-            if _is_noop_err:
-                _pinned_src = str(getattr(getattr(self, "blueprint", None), "unified_module_code", "") or "")
-                _used_slots = [int(x) for x in re.findall(r"buf\.data\[(\d+)\]", f"{_pinned_src}\n{candidate_code}")]
-                _vmap_slots = [int(v) for v in (getattr(getattr(self, "blueprint", None), "variable_map", None) or {}).values() if isinstance(v, int)]
-                _next_free = max(_used_slots + _vmap_slots + [15]) + 1
-                _noop_hint = (
-                    f"\nCRITICAL NO-OP REPAIR (Stage {stage}): PreWrite_Guard rejected `layer_{stage}_step(buf, dt)` as a bare forwarding "
-                    f"wrapper (or with only trivial clamps) around `layer_{max(1, stage - 1)}_step(buf, dt)`. "
-                    f"Keep pinned functions ({', '.join(pinned_functions or []) or 'none'}) UNTOUCHED verbatim, AND inside `def layer_{stage}_step(buf, dt):` "
-                    f"(not merely inside `simulation_step`) add >= 2 substantive computational assignment statements addressing `{objective}` — such as computing Stage {stage} "
-                    f"regime/corridor feasibility margins, conservation residuals, or auxiliary control/coupling calculations into Stage {stage}'s assigned slots or free diagnostic slots starting at `buf.data[{_next_free}]`."
-                )
-            _name_err_hint = (
-                "\nCRITICAL NAME/SCOPE REPAIR: You referenced an undefined local identifier (such as a pinned helper's local variable). "
-                "Define every local variable inside the current function from its canonical `buf.data[idx]` slot in the Global State Slot Table."
-                if any(tok in str(failure or "").lower() for tok in ("nameerror", "unboundlocalerror")) else ""
-            )
-            _repair_contracts = [c.model_dump() if hasattr(c, "model_dump") else c for c in (contracts or [])]
-            _compact_source = summarize_pinned_code_for_prompt(candidate_code, pinned_fn_list)
-            _src_lines = _compact_source.splitlines()
-            if len(_src_lines) > 60:
-                _m_ln = re.search(r"\bline\s+(\d+)\b", str(failure or ""))
-                _center = int(_m_ln.group(1)) if _m_ln else 15
-                _lo = max(1, _center - 12)
-                _hi = min(len(_src_lines), _center + 12)
-                _numbered_compact = "\n".join(f"{i}: {_src_lines[i - 1]}" for i in range(_lo, _hi + 1))
-            else:
-                _numbered_compact = "\n".join(f"{i}: {line}" for i, line in enumerate(_src_lines, 1))
-            _repair_obj = (
-                f"Structural/API repair only, no bound conditioning. {BUFFER_API}\n{objective}{_noop_hint}{_name_err_hint}\n"
-                f"Authoritative slots: {json.dumps(getattr(self.blueprint, 'variable_map', {}) or {}, sort_keys=True)}. "
-                f"Roles: {json.dumps(getattr(self.blueprint, 'slot_roles', {}) or {}, sort_keys=True)}.\n"
-                f"Numbered source:\n{_numbered_compact}"
-            )
-            try:
-                repaired = await asyncio.wait_for(refine_stage_code(
-                    llm, objective=_repair_obj, code=candidate_code, contracts=_repair_contracts,
-                    failure=str(failure), **({"pinned_functions": pinned_fn_list} if pinned_fn_list else {})), timeout=None)
-            except (asyncio.TimeoutError, TimeoutError):
-                repaired = None
-            if (not repaired or repaired.strip() == candidate_code.strip()) and _is_noop_err and self.llm_planner and self.llm_planner is not llm:
-                try:
-                    repaired = await asyncio.wait_for(refine_stage_code(
-                        self.llm_planner, objective=_repair_obj, code=candidate_code, contracts=_repair_contracts,
-                        failure=str(failure), **({"pinned_functions": pinned_fn_list} if pinned_fn_list else {})), timeout=None)
-                except (asyncio.TimeoutError, TimeoutError):
-                    repaired = None
-            if not repaired or repaired.strip() == candidate_code.strip():
-                return {"code": candidate_code, "terminated": attempt >= max_attempts, "applied_ops": []}
-            violations = v9_transpiler_violations(repaired)
-            unresolved = unresolved_symbol(failure, repaired)
-            if unresolved:
-                violations.append(unresolved)
-            if violations:
-                return {"code": candidate_code, "terminated": True, "applied_ops": [], "failure": '; '.join(violations)}
-            return {"code": repaired, "terminated": False, "applied_ops": ["STRUCTURAL_API_REPAIR"]}
-        if "VAULT_REFERENCE_" in str(failure):
-            llm = self.llm_planner or self.llm_fast
-            if llm is None:
-                return {"code": candidate_code, "terminated": False}
-            bp = getattr(self, "blueprint", None)
-            reference_objective = (
-                f"{objective}\nDeclared governing model: {getattr(bp, 'research_prompt', '') or getattr(bp, 'falsifiable_hypothesis', '')}\n"
-                f"State/observable slots: {json.dumps(getattr(bp, 'variable_map', {}) or {}, sort_keys=True)}\n"
-                "Repair the executed derivative/RHS to match the declared ODEs, preserving a valid integration scheme. "
-                "Remove projections that contradict those laws; do not satisfy a counterexample "
-                "by clamping state values or modifying immutable parameters. Preserve pinned functions."
-            )
-            try:
-                refined = await asyncio.wait_for(refine_stage_code(
-                    llm, objective=reference_objective, code=candidate_code,
-                    contracts=[c.model_dump() if hasattr(c, 'model_dump') else c for c in contracts],
-                    failure=str(failure), **({"pinned_functions": pinned_fn_list} if pinned_fn_list else {})), timeout=None)
-            except (asyncio.TimeoutError, TimeoutError):
-                refined = None
-            return {"code": refined or candidate_code, "terminated": False,
-                    "applied_ops": ["ODE_REFERENCE_REFINE"] if refined else []}
-        # Normalize to plain dicts so deterministic healing passes read
-        # tolerances/assertions uniformly (pydantic objects hide ``tolerance``).
-        all_bp_contracts = (getattr(self, "blueprint", None) and getattr(self.blueprint, "contracts", None)) or contracts
-        all_contract_dicts = [
-            c.model_dump() if hasattr(c, "model_dump") else c for c in (all_bp_contracts or [])
-        ]
-        contract_dicts = [
-            c.model_dump() if hasattr(c, "model_dump") else c for c in (contracts or [])]
-        seed_directives: List[Dict[str, Any]] = []
-        m_name_err = re.search(
-            r"NameError:\s*name\s*'((?:_invar_|safe_)\w+|div_eps|smooth_clamp)'\s+is\s+not\s+defined",
-            str(failure or ""),
-        )
-        if m_name_err:
-            seed_directives.append({"op": "INLINE_INTRINSIC", "name": m_name_err.group(1)})
-        bp_vmap = getattr(getattr(self, "blueprint", None), "variable_map", None)
-        bp_roles = getattr(getattr(self, "blueprint", None), "slot_roles", None)
-        try:
-            physics_contracts = physical_projection_contracts(
-                ast.parse(candidate_code), all_contract_dicts or contract_dicts, bp_vmap,
-                _verified_projection_slots(ast.parse(candidate_code), all_contract_dicts or contract_dicts), bp_roles)
-        except SyntaxError:
-            physics_contracts = []
-        det = apply_healing_directives(
-            candidate_code, seed_directives,
-            contracts=all_contract_dicts or contract_dicts,
-            variable_map=bp_vmap,
-            slot_roles=bp_roles,
-            pinned_functions=pinned_functions,
-        )
-        healed, notes = candidate_code, list(det.notes)
-        if det.changed:
-            healed = det.code
-        lowered_failure = str(failure or "").lower()
-        allow_egg = not ("transpiler:" in lowered_failure or "compile_error" in lowered_failure
-                         or "compilation failed" in lowered_failure or "syntaxerror" in lowered_failure)
-        fixed, fix_notes = tier0_heal(healed, allow_egg=allow_egg, pinned_functions=pinned_functions)
-        if fix_notes:
-            healed, notes = fixed, notes + fix_notes
-        # Deterministic monotone/drift fallback for tightly bounded state slots
-        # (e.g. entropy_monotone <= 1e-15) falsified with a Step-0 history spike.
-        fail_text = str(failure or "").lower()
-        seen_slots = set()
-        for contract in contracts or []:
-            for inv in getattr(contract, "invariants", None) or []:
-                name = str(getattr(inv, "variable_name", "") or "").lower()
-                if not any(tok in name for tok in
-                           ("monotone", "drift", "entropy", "error", "err",
-                            "residual", "violation", "mismatch")):
-                    continue
-                text = f"{getattr(inv, 'variable_name', '')} {getattr(inv, 'assertion', '')}"
-                m = re.search(r"(?:state|buf(?:\.data)?|data)\[(\d+)\]\s*<=\s*([0-9.eE+-]+)", text)
-                if not m:
-                    continue
-                slot, bound = int(m.group(1)), float(m.group(2))
-                if bound > 1e-8 or slot in seen_slots:
-                    continue
-                if slot in protected_observation_slots(ast.parse(healed), contract_dicts, bp_vmap, roles=bp_roles):
-                    continue
-                if not ("falsified" in fail_text or name in fail_text
-                        or f"state[{slot}]" in fail_text):
-                    continue
-                rw = rewrite_monotone_drift(healed, slot=slot, direction="non_increasing")
-                if rw.changed:
-                    healed, notes = rw.code, notes + rw.notes
-                    seen_slots.add(slot)
-        none_lowering = {"return None lowered", "None assignment lowered to 0.0",
-                         "is None comparison lowered"}
-        applied_ops = [n for n in notes if n and n not in none_lowering]
-        await self._emit("goi_stream", "heal", {
-            "round": round_idx, "research_stage": stage, "tier": 0,
-            "applied": bool(applied_ops), "notes": applied_ops or ["no Tier-0 repair applicable"]})
-        if applied_ops and not (attempt >= 2 and "falsified" in fail_text):
-            await self.emit_activity(
-                "HEALING", "deterministic_reflex",
-                "[HEALING_DIRECTIVE] Applied deterministic ops: "
-                + json.dumps(applied_ops[:12]))
-            return {"code": healed, "terminated": False, "applied_ops": applied_ops}
-
-        llm = self.llm_fast or self.llm_planner
-        if llm is None:
-            return {"code": candidate_code, "terminated": False}
-        _refine_stage_guidance = (
-            f"{objective}\n"
-            + (
-                f"CRITICAL (Stage {stage}): Keep pinned functions ({', '.join(pinned_functions or [])}) UNTOUCHED verbatim. "
-                f"Preserve ALL governing physical ODE equations and swept CONTROL_PARAM dependencies (e.g., conductance, forcing, coupling); "
-                f"NEVER replace coupled dynamics with fixed constant-target relaxation or bypass swept parameters. "
-                f"If a pinned layer uses miscalibrated rate parameters causing FALSIFIED targets in Stage {stage}, calibrate the physical "
-                f"rate constants inside Stage {stage}'s ODE step while preserving conservation, positivity, and regression."
-                if stage > 1 else
-                "Calibrate any unphysical model rate/conductance parameters or stiffness stability from the counterexample while preserving governing ODE physics, swept parameter dependencies, conservation, and positivity."
-            )
-        )
-        refine_called = False
-        if (attempt >= max_attempts and self.llm_planner is not None
-                and ("falsified" in fail_text or "diverged" in fail_text or "non-finite" in fail_text)):
-            refine_called = True
-            refined = None
-            try:
-                refined = await asyncio.wait_for(
-                    refine_stage_code(
-                        self.llm_planner,
-                        objective=_refine_stage_guidance,
-                        code=healed,
-                        contracts=contract_dicts,
-                        failure=str(failure),
-                        **({"pinned_functions": pinned_fn_list} if pinned_fn_list else {}),
-                    ),
-                    timeout=None,
-                )
-            except (asyncio.TimeoutError, TimeoutError):
-                refined = None
-            if refined and refined.strip() and refined.strip() != candidate_code.strip():
-                await self.emit_activity(
-                    "HEALING", "tier2_refine",
-                    "[TIER2_REFINE] Tier-2 planner synthesized full-kernel repair from counterexample.")
-                return {"code": refined, "terminated": False,
-                        "applied_ops": ["TIER2_REFINE_STAGE_CODE"]}
-        plan = await request_healing_directives(
-            llm, objective=objective, code=candidate_code,
-            contracts=[c.model_dump() for c in contracts], failure=str(failure),
-            **({"pinned_functions": pinned_fn_list} if pinned_fn_list else {}))
-        if plan is None:
-            fb_code, fb_notes = _deterministic_physics_guard_fallback(
-                candidate_code, physics_contracts)
-            if fb_code != candidate_code:
-                return {"code": fb_code, "terminated": False,
-                        "applied_ops": fb_notes or ["timeout_physics_guard_fallback"]}
-            san_fb = sanitize_intrinsics(
-                candidate_code,
-                contracts=all_contract_dicts or contract_dicts,
-                all_contracts=all_contract_dicts or contract_dicts,
-                variable_map=bp_vmap,
-                slot_roles=bp_roles,
-                stabilize_diverged=("diverged" in str(failure or "").lower() or "non-finite" in str(failure or "").lower()),
-                pinned_functions=pinned_functions,
-            )
-            if san_fb.changed and san_fb.code != candidate_code:
-                return {"code": san_fb.code, "terminated": False,
-                        "applied_ops": san_fb.notes or ["timeout_slot_conditioner"]}
-            return {"code": candidate_code, "terminated": False}
-        # Fix 5: when the directive pass would apply 0 ops (or an identical
-        # result) on a FALSIFIED attempt, run the deterministic
-        # conservation/Lyapunov/monotone projection passes before declaring the
-        # stage unfixable.
-        directives = plan.get("directives") or []
-        if not isinstance(directives, list):
-            directives = []
-        if stage > 1 and all_contract_dicts:
-            prior_slots: Set[int] = set()
-            for _cd in all_contract_dicts:
-                if _contract_stage_index(str(_cd.get("contract_id") or "")) < stage:
-                    for _iv in (_cd.get("invariants") or []):
-                        for _m_s in re.findall(r"(?:state|buf\.data|data)\[(\d+)\]", str(_iv.get("assertion") or "")):
-                            prior_slots.add(int(_m_s))
-            filtered_dirs = []
-            for _d in directives:
-                if isinstance(_d, dict) and str(_d.get("op") or "") in ("BIND_SLOT_TO_VAR", "UNIFY_CONCEPT_SLOTS"):
-                    try:
-                        _dslot = int(_d.get("slot", -1))
-                    except (TypeError, ValueError):
-                        _dslot = -1
-                    if _dslot in prior_slots:
-                        continue
-                filtered_dirs.append(_d)
-            directives = filtered_dirs
-        if is_structural_failure(str(failure or "")):
-            # Never apply bound-conditioning directives that re-inject projections on SCIENTIFIC_INTEGRITY / structural failures
-            directives = [
-                _d for _d in directives
-                if not (
-                    isinstance(_d, dict)
-                    and str(_d.get("op") or "").upper().startswith(("CLAMP_", "CONDITION_", "PROJECT_"))
-                )
-            ]
-        patched = apply_healing_directives(
-            candidate_code, directives,
-            contracts=all_contract_dicts or contract_dicts,
-            variable_map=getattr(getattr(self, "blueprint", None), "variable_map", None),
-            slot_roles=bp_roles,
-            pinned_functions=pinned_functions,
-        )
-        ops = [str(d.get("op")) for d in directives if isinstance(d, dict) and d.get("op")]
-        _is_code_level_fail = is_structural_failure(str(failure or "")) or any(
-            tok in fail_text
-            for tok in (
-                "transpiler:",
-                "prewrite_guard",
-                "scientific_integrity",
-                "noop_accretion",
-                "contract_faithfulness",
-                "slot_alignment",
-                "syntaxerror",
-                "nameerror",
-                "typeerror",
-                "attributeerror",
-                "compile_error",
-                "compilation failed",
-                "unsupported",
-            )
-        )
-        _is_final_heal = (attempt + 1 >= max_attempts)
-        _blind_scaling_only = bool(ops) and set(ops) <= {
-            "REDUCE_RATE_COEFFICIENT",
-            "SCALE_STEP_DT",
-            "CLAMP_STEP_DELTA",
-        }
-        _missing_eq_slot = (
-            _is_final_heal
-            and (plan.get("fixable") is not False or _is_code_level_fail)
-            and any(
-                f"buf.data[{m.group(1)}] =" not in (patched.code or "")
-                and f"buf.data[{m.group(1)}]=" not in (patched.code or "")
-                for m in re.finditer(r"abs\(state\[(\d+)\]\s*-", str(failure or ""))
-            )
-        )
-        _eq_target_falsified = (
-            self.llm_planner is not None
-            and "falsified" in str(failure or "").lower()
-            and "ENFORCE_CONSERVATION_PROJECTION" not in set(ops)
-            and "REWRITE_MONOTONE_DRIFT" not in set(ops)
-            and (not ops or _blind_scaling_only or not patched.changed or patched.code == candidate_code)
-            and (_is_final_heal or plan.get("fixable") is False)
-        )
-        _diverged_fail = ("diverged" in fail_text or "non-finite" in fail_text)
-        _need_source_repair_on_code_fail = (
-            _is_code_level_fail
-            and (
-                not ops
-                or not patched.changed
-                or patched.code == candidate_code
-                or plan.get("fixable") is False
-            )
-        )
-        fallback_needed = (
-            (
-                "falsified" in fail_text
-                or _diverged_fail
-                or _is_code_level_fail
-            )
-            and (
-                not ops
-                or _blind_scaling_only
-                or not patched.changed
-                or patched.code == candidate_code
-                or _missing_eq_slot
-                or _eq_target_falsified
-                or _diverged_fail
-                or _need_source_repair_on_code_fail
-            )
-        )
-        if fallback_needed:
-            if not refine_called and (_eq_target_falsified or _missing_eq_slot or _diverged_fail or _need_source_repair_on_code_fail) and (
-                plan.get("fixable") is not False or _is_code_level_fail or _diverged_fail
-            ):
-                # Re-run full Tier-0 lowering before invoking full-source LLM repair
-                san_pre = sanitize_intrinsics(
-                    healed,
-                    contracts=all_contract_dicts or contract_dicts,
-                    all_contracts=all_contract_dicts or contract_dicts,
-                    variable_map=getattr(getattr(self, "blueprint", None), "variable_map", None),
-                    slot_roles=bp_roles,
-                    stabilize_diverged=_diverged_fail,
-                    pinned_functions=pinned_functions,
-                )
-                if san_pre.changed and san_pre.code != candidate_code:
-                    return {"code": san_pre.code, "terminated": False,
-                            "applied_ops": san_pre.notes or ["tier0_scalar_ir_lowering"]}
-                refine_called = True
-                tier2_llm = (self.llm_planner if _is_final_heal else (self.llm_fast or self.llm_planner)) or llm
-                refined = None
-                try:
-                    refined = await asyncio.wait_for(
-                        refine_stage_code(
-                            tier2_llm,
-                            objective=_refine_stage_guidance,
-                            code=healed,
-                            contracts=contract_dicts,
-                            failure=str(failure),
-                            **({"pinned_functions": pinned_fn_list} if pinned_fn_list else {}),
-                        ),
-                        timeout=None,
-                    )
-                except (asyncio.TimeoutError, TimeoutError):
-                    refined = None
-                if refined and refined.strip() and refined.strip() != candidate_code.strip():
-                    san_ref = sanitize_intrinsics(
-                        refined,
-                        contracts=all_contract_dicts or contract_dicts,
-                        all_contracts=all_contract_dicts or contract_dicts,
-                        variable_map=getattr(getattr(self, "blueprint", None), "variable_map", None),
-                        slot_roles=bp_roles,
-                        pinned_functions=pinned_functions,
-                    )
-                    final_ref = san_ref.code if san_ref.changed else refined
-                    await self.emit_activity(
-                        "HEALING", "tier2_refine",
-                        "[TIER2_REFINE] Tier-2 planner synthesized full-kernel repair from counterexample.")
-                    return {"code": final_ref, "terminated": False,
-                            "applied_ops": ["TIER2_REFINE_STAGE_CODE"]}
-            fb_code, fb_notes = _deterministic_physics_guard_fallback(
-                candidate_code, physics_contracts)
-            if fb_notes:
-                await self.emit_activity(
-                    "HEALING", "deterministic_fallback",
-                    "[HEALING_FALLBACK] Directive pass produced 0 changes; "
-                    "applying deterministic conservation/Lyapunov projection "
-                    "passes.",
-                    level="warning")
-            if fb_code != candidate_code:
-                return {"code": fb_code, "terminated": False,
-                        "applied_ops": fb_notes or ["physics_guard_fallback"]}
-            # Zero-Diff Guard: synthesize a deterministic post-step slot guard
-            # targeting the exact falsified slot(s) in `failure` so identical code
-            # is never re-executed.
-            san_fb = sanitize_intrinsics(
-                candidate_code,
-                contracts=all_contract_dicts or contract_dicts,
-                all_contracts=all_contract_dicts or contract_dicts,
-                variable_map=getattr(getattr(self, "blueprint", None), "variable_map", None),
-                slot_roles=bp_roles,
-                stabilize_diverged=("diverged" in fail_text or "non-finite" in fail_text),
-                pinned_functions=pinned_functions,
-            )
-            if san_fb.changed and san_fb.code != candidate_code:
-                return {"code": san_fb.code, "terminated": False,
-                        "applied_ops": san_fb.notes or ["zero_diff_slot_conditioner"]}
-            if not refine_called and (
-                plan.get("fixable") is not False or _is_code_level_fail
-            ):
-                refine_called = True
-                tier2_llm = (self.llm_planner if _is_final_heal else (self.llm_fast or self.llm_planner)) or self.llm_planner
-                refined = None
-                try:
-                    refined = await asyncio.wait_for(
-                        refine_stage_code(
-                            tier2_llm,
-                            objective=_refine_stage_guidance,
-                            code=healed,
-                            contracts=contract_dicts,
-                            failure=str(failure),
-                            **({"pinned_functions": pinned_fn_list} if pinned_fn_list else {}),
-                        ),
-                        timeout=None,
-                    )
-                except (asyncio.TimeoutError, TimeoutError):
-                    refined = None
-                if refined and refined.strip() and refined.strip() != candidate_code.strip():
-                    san_ref = sanitize_intrinsics(
-                        refined,
-                        contracts=all_contract_dicts or contract_dicts,
-                        all_contracts=all_contract_dicts or contract_dicts,
-                        variable_map=getattr(getattr(self, "blueprint", None), "variable_map", None),
-                        slot_roles=bp_roles,
-                        pinned_functions=pinned_functions,
-                    )
-                    final_ref = san_ref.code if san_ref.changed else refined
-                    await self.emit_activity(
-                        "HEALING", "tier2_refine",
-                        "[TIER2_REFINE] Tier-2 planner synthesized full-kernel repair from counterexample.")
-                    return {"code": final_ref, "terminated": False,
-                            "applied_ops": ["TIER2_REFINE_STAGE_CODE"]}
-        if plan.get("fixable") is False and not _is_code_level_fail:
-            reason = str(plan.get("unfixable_reason") or "unsatisfiable contract").strip()
-            await self.emit_activity(
-                "HEALING", "healing_terminated",
-                "[HEALING_TERMINATED] Stage determined unfixable after "
-                f"deterministic + directive passes: {reason}",
-                level="warning")
-            return {"code": candidate_code, "terminated": True,
-                    "unfixable_reason": reason}
-        if ops:
-            await self.emit_activity(
-                "HEALING", "directive_applied",
-                "[HEALING_DIRECTIVE] Applied deterministic ops: "
-                + json.dumps(ops[:12]))
-        if patched.changed:
-            return {"code": patched.code, "terminated": False,
-                    "applied_ops": ops or patched.notes}
-        return {"code": candidate_code, "terminated": False, "applied_ops": ops}
-
-    async def _diagnostic_research(self, state: ResearchRunState, *, stage: int,
-                                   outcome: Dict[str, Any]) -> str:
-        """Closed-loop re-search on FALSIFIED/DIVERGED outcomes.
-
-        Formulates targeted diagnostic queries, runs a bounded literature
-        re-search, detects SI unit-scaling mismatches, and returns extra
-        healing context (unit correction + fresh evidence summary). Emits a
-        ``HEALING_SEARCH`` activity event. Never raises.
-        """
-        failed_status = str(outcome.get("failed_status") or "").upper()
-        if failed_status not in ("FALSIFIED", "DIVERGED"):
-            return ""
-        blueprint = state.blueprint
-        failure_text = str(outcome.get("failure") or "")
-        # Build a failure payload for the diagnostic helpers.
-        last_result = next((r for r in reversed(state.results)
-                            if r.status == failed_status), None)
-        failure_result: Dict[str, Any] = {
-            "status": failed_status,
-            "telemetry": dict(last_result.telemetry) if last_result else {},
-            "counterexample": (last_result.failure_counterexample if last_result
-                               else failure_text),
-        }
-        from .search import strip_internal_diagnostic_tokens
-        queries = [
-            strip_internal_diagnostic_tokens(q)
-            for q in formulate_diagnostic_search_query(blueprint, failure_result)
-        ]
-        queries = [q for q in queries if q]
-        await self.emit_activity(
-            "HEALING_SEARCH", "diagnostic_query",
-            f"Triggered targeted re-search for stability/unit closure: "
-            f"{queries}")
-        context_parts: List[str] = []
-        # Unit-scaling diagnostic: exact conversion correction for the healer.
-        diag = unit_scaling_diagnostic(
-            blueprint, failure_result.get("telemetry") or {},
-            str(failure_result.get("counterexample") or ""))
-        if diag:
-            factor = diag.get("factor")
-            direction = diag.get("direction")
-            si_unit = diag.get("si_unit") or ""
-            if factor and direction:
-                op = "divide" if direction == "divide" else "multiply"
-                by = {1e-3: "1e3", 1e3: "1e-3", 1e-6: "1e6", 1e6: "1e-6",
-                      1e-9: "1e9", 1e9: "1e-9", 180.0 / math.pi: "180/pi",
-                      9.80665: "9.80665"}.get(float(factor), str(factor))
-                context_parts.append(
-                    "UNIT SCALING DIAGNOSTIC: the observed metric "
-                    f"'{diag.get('variable', 'value')}' appears to be in {si_unit or 'raw SI'} "
-                    f"while the invariant bound expects a scaled unit. "
-                    f"{op.upper()} the observed value by {by} before comparing "
-                    f"(observed={diag.get('observed'):.6g}, bound={diag.get('bound'):.6g}, "
-                    f"scaled={diag.get('scaled'):.6g}). Fix the kernel's unit "
-                    "conversion (e.g. W/m^2 -> MW/m^2 divides by 1e6) rather than "
-                    "the invariant.")
-        # Fresh evidence from the targeted re-search (offline-safe).
-        if self.search_client is not None and queries:
-            try:
-                hits = await asyncio.to_thread(
-                    self.search_client.search, queries[0], 3, None,
-                    f"{blueprint.research_prompt} {blueprint.title} {queries[0]}")
-            except TypeError:
-                try:
-                    hits = await asyncio.to_thread(
-                        self.search_client.search, queries[0], 3)
-                except Exception:  # noqa: BLE001
-                    hits = []
-            except Exception:  # noqa: BLE001
-                hits = []
-            if hits:
-                try:
-                    from .extractor import QuantitativeInsightExtractor, merge_evidence
-                    evidence = QuantitativeInsightExtractor().extract(
-                        blueprint.falsifiable_hypothesis, hits)
-                    merged = merge_evidence(
-                        getattr(blueprint, "structured_evidence", None), evidence)
-                    if merged is not None:
-                        state.blueprint = blueprint.model_copy(update={
-                            "structured_evidence": merged,
-                            "extracted_constants": {
-                                **(getattr(blueprint, "extracted_constants", None) or {}),
-                                **{n: float(p.si_value)
-                                   for n, p in evidence.parameters.items()}}})
-                except Exception:  # noqa: BLE001
-                    pass
-                top = "; ".join(f"{h.title[:60]}" for h in hits[:3])
-                context_parts.append(
-                    f"DIAGNOSTIC RE-SEARCH ({len(hits)} hits): {top}. "
-                    "Prefer stabilizing step bounds / damping closures and "
-                    "SI unit conversions from these sources.")
-        return "\n".join(context_parts)
-
-    # -- Sandbox_Execute -------------------------------------------------------
     async def _sandbox_execute(self, bp: ResearchBlueprint, uast: Dict[str, Any],
                                cpp_code: str, py_code: str,
                                contracts: List[VerificationContract],
@@ -4078,7 +2854,6 @@ class ResearchStateMachine:
                     run["trace_max"][target] = max(initial[target],value)
             telemetry = _telemetry(run, initial)
             if "diag" in run:
-                from ..healing.deterministic_ast import purity_audit_from_diag
                 domain_tag = f"stage{stage}/{kernel_mode}/{contract.contract_id}"
                 audit = purity_audit_from_diag(run["diag"], domain_tag=domain_tag, static_purity_passed=False,
                     violations=("ARENA_PURITY_NOT_CERTIFIED",))
@@ -4296,159 +3071,3 @@ def _extract_insights(text: str, limit: int = 2) -> List[str]:
 
 # -- Tier-0 deterministic heal ------------------------------------------------
 
-def _deterministic_physics_guard_fallback(code: str, contracts: List[Any]
-                                          ) -> Tuple[str, List[str]]:
-    """ARCH-001: Invariant-forcing projection fallbacks are forbidden in research."""
-    _ = contracts
-    return code, []
-
-
-def tier0_heal(code: str, *, allow_egg: bool = True,
-               pinned_functions: Optional[Sequence[str]] = None) -> Tuple[str, List[str]]:
-    """Deterministic, semantics-preserving source repairs + egg simplification.
-
-    Returns ``(code, notes)``; ``notes`` is empty when nothing applied.
-    """
-    notes: List[str] = []
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return code, notes
-
-    pinned_snaps = _snapshot_pinned_functions(tree, pinned_functions)
-    pinned_set = set(pinned_snaps)
-
-    class _Fix(ast.NodeTransformer):
-        def visit_Import(self, node):
-            keep = [a for a in node.names if a.name.split(".")[0] in ALLOWED_IMPORTS]
-            if len(keep) != len(node.names):
-                notes.append("removed forbidden imports: " + ", ".join(
-                    a.name for a in node.names if a not in keep))
-            if not keep:
-                return None
-            node.names = keep
-            return node
-
-        def visit_ImportFrom(self, node):
-            if (node.module or "").split(".")[0] not in ALLOWED_IMPORTS:
-                notes.append(f"removed forbidden import: from {node.module}")
-                return None
-            return node
-
-        def visit_Expr(self, node):
-            if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) \
-                    and node.value.func.id == "print":
-                notes.append("removed print() call")
-                return None
-            return self.generic_visit(node)
-
-        def visit_FunctionDef(self, node):
-            if node.name in pinned_set:
-                return node
-            self.generic_visit(node)
-            if not node.body:
-                node.body = [ast.Pass()]
-            return node
-
-    tree = _Fix().visit(tree)
-    if pinned_snaps:
-        _restore_pinned_functions(tree, pinned_snaps)
-    _ensure_nonempty_blocks(tree)
-    ast.fix_missing_locations(tree)
-    healed = ast.unparse(tree) + "\n"
-    try:
-        ast.parse(healed)
-    except SyntaxError:
-        return code, []
-    if allow_egg:
-        healed2, egg_notes = _egg_simplify(healed)
-        if pinned_snaps and egg_notes:
-            try:
-                t2 = ast.parse(healed2)
-                _restore_pinned_functions(t2, pinned_snaps)
-                _ensure_nonempty_blocks(t2)
-                healed2 = ast.unparse(t2) + "\n"
-            except SyntaxError:
-                healed2, egg_notes = healed, []
-    else:
-        healed2, egg_notes = healed, []
-    return healed2, notes + egg_notes
-
-
-def _egg_simplify(code: str) -> Tuple[str, List[str]]:
-    """Equality-saturation simplification of pure-arithmetic right-hand sides."""
-    try:
-        from invar_agent._native import repair_uast_expression
-    except ImportError:
-        return code, []
-    tree = ast.parse(code)
-    notes: List[str] = []
-
-    def to_uast(e: ast.AST) -> Optional[Dict[str, Any]]:
-        if isinstance(e, ast.Constant) and isinstance(e.value, (int, float)) \
-                and not isinstance(e.value, bool):
-            return {"type": "literal", "value": float(e.value)}
-        if isinstance(e, ast.Name):
-            return {"type": "reference", "name": e.id}
-        if isinstance(e, ast.BinOp):
-            op = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}.get(type(e.op))
-            l, r = to_uast(e.left), to_uast(e.right)
-            if op and l and r:
-                return {"type": "binop", "op": op, "left": l, "right": r}
-        if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.USub):
-            o = to_uast(e.operand)
-            return {"type": "unaryop", "op": "-", "operand": o} if o else None
-        return None
-
-    def from_uast(u: Dict[str, Any]) -> Optional[ast.AST]:
-        t = u.get("type")
-        if t == "literal":
-            return ast.Constant(float(u["value"]))
-        if t == "reference":
-            return ast.Name(id=u["name"], ctx=ast.Load())
-        if t == "call":
-            fn = u.get("function")
-            args = [from_uast(a) for a in u.get("arguments", [])]
-            if any(a is None for a in args):
-                return None
-            ops = {"+": ast.Add, "-": ast.Sub, "*": ast.Mult, "/": ast.Div}
-            if fn in ops and len(args) == 2:
-                return ast.BinOp(args[0], ops[fn](), args[1])
-            if fn == "neg" and len(args) == 1:
-                return ast.UnaryOp(ast.USub(), args[0])
-        return None
-
-    def size(e: ast.AST) -> int:
-        return sum(1 for _ in ast.walk(e))
-
-    def has_reducible(e: ast.AST) -> bool:
-        for sub in ast.walk(e):
-            if isinstance(sub, ast.Constant) and isinstance(sub.value, (int, float)) \
-                    and not isinstance(sub.value, bool) and float(sub.value) in (0.0, 1.0):
-                return True
-            if isinstance(sub, ast.UnaryOp) and isinstance(sub.op, ast.USub) \
-                    and isinstance(sub.operand, ast.UnaryOp) and isinstance(sub.operand.op, ast.USub):
-                return True
-            if isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.Sub, ast.Div)) \
-                    and ast.dump(sub.left) == ast.dump(sub.right):
-                return True
-        return False
-
-    class _Simplify(ast.NodeTransformer):
-        def visit_Assign(self, node):
-            u = to_uast(node.value) if has_reducible(node.value) else None
-            if u is not None and u["type"] == "binop":
-                try:
-                    out = json.loads(repair_uast_expression(json.dumps(u)))
-                    new = from_uast(out)
-                except BaseException:  # noqa: BLE001 - pyo3 PanicException is BaseException
-                    new = None
-                if new is not None and size(new) < size(node.value) \
-                        and numeric_expr_equivalent(node.value, new):
-                    notes.append(f"egg: {ast.unparse(node.value)} -> {ast.unparse(new)}")
-                    node.value = new
-            return node
-
-    tree = _Simplify().visit(tree)
-    ast.fix_missing_locations(tree)
-    return (ast.unparse(tree) + "\n", notes) if notes else (code, [])

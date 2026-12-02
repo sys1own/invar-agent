@@ -5,13 +5,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from invar_agent.research.planner import (
-    _extract_json,
-    generate_expert_research_prompt,
-    generate_plan_with_feasibility,
-    normalize_blueprint_payload,
-    parse_blueprint,
-)
+from invar_agent.research.blueprint_parse import normalize_blueprint_payload, parse_blueprint
 from invar_agent.research.report import build_research_report, extract_observables
 from invar_agent.schemas.research import ResearchBlueprint
 from invar_agent.server import create_app
@@ -19,13 +13,8 @@ from invar_agent.server import create_app
 
 # -- JSON extraction / think blocks -------------------------------------------
 
-def test_extract_json_strips_think_blocks_and_fences():
-    text = "<think>reasoning about the problem...</think>\n```json\n{\"a\": 1}\n```"
-    assert _extract_json(text) == {"a": 1}
 
 
-def test_extract_json_plain_object():
-    assert _extract_json('prefix {"b": [1, 2]} suffix') == {"b": [1, 2]}
 
 
 # -- schema-drift coercion ------------------------------------------------------
@@ -82,78 +71,14 @@ _COMBINED_JSON = (
 )
 
 
-@pytest.mark.asyncio
-async def test_generate_plan_with_feasibility_single_call():
-    calls = []
-
-    async def llm(prompt: str):
-        calls.append(prompt)
-        return _COMBINED_JSON
-
-    out = await generate_plan_with_feasibility("how hot does the shield get?", llm_complete=llm)
-    assert len(calls) == 1  # feasibility + blueprint in ONE Tier-2 call
-    assert out["source"] == "llm"
-    assert out["feasibility"].verdict == "REFORMULATED_SURROGATE"
-    assert out["blueprint"]["blueprint_id"] == "bp_combined"
-    assert out["blueprint"]["variable_map"] == {"temperature_K": 0}
 
 
-@pytest.mark.asyncio
-async def test_combined_plan_retains_original_equations_without_llm_restatement():
-    question = 'Follow dx/dt = -k*x; k = 0.2 1/s; x(0) = 1.'
-    async def llm(prompt):
-        return _COMBINED_JSON
-    out = await generate_plan_with_feasibility(question,llm_complete=llm)
-    assert out['blueprint']['research_prompt'] == question
-    assert 'dx/dt' not in out['blueprint']['falsifiable_hypothesis']
 
 
-@pytest.mark.asyncio
-async def test_generate_plan_with_feasibility_refusal_fast_path():
-    # Offline (no LLM): heuristic refusal triggers with assessed_by='heuristic_offline'.
-    out_offline = await generate_plan_with_feasibility(
-        "design a perpetual motion machine with COP = 1.25", llm_complete=None)
-    assert out_offline["blueprint"] is None
-    assert out_offline["feasibility"].verdict.startswith("REFUSED")
-    assert out_offline["feasibility"].assessed_by == "heuristic_offline"
-
-    # Online (LLM configured): heuristic is passed as an advisory hint to the LLM interpreter.
-    seen = []
-
-    async def llm(prompt: str):
-        seen.append(prompt)
-        return (
-            '{"feasibility": {"verdict": "REFUSED_IMPOSSIBLE", '
-            '"rationale": "Perpetual motion violates thermodynamics", '
-            '"violated_boundary": "conservation", "reformulation": "bound efficiency"}, '
-            '"blueprint": null}'
-        )
-
-    out_online = await generate_plan_with_feasibility(
-        "design a perpetual motion machine with COP = 1.25", llm_complete=llm)
-    assert len(seen) == 1
-    assert "ADVISORY HEURISTIC PRE-CHECK" in seen[0]
-    assert out_online["blueprint"] is None
-    assert out_online["feasibility"].verdict.startswith("REFUSED")
 
 
-@pytest.mark.asyncio
-async def test_generate_plan_with_feasibility_no_fallback_raises():
-    async def llm(prompt: str):
-        return "no json here"
-
-    with pytest.raises(RuntimeError):
-        await generate_plan_with_feasibility("quantify drag on a magnetic sail",
-                                             llm_complete=llm, fallback=False)
 
 
-@pytest.mark.asyncio
-async def test_generate_plan_with_feasibility_offline_fallback_stub():
-    # Explicit offline (no-key) mode is the ONLY place the canned stub may appear.
-    out = await generate_plan_with_feasibility("quantify drag on a magnetic sail",
-                                               llm_complete=None, fallback=True)
-    assert out["source"] == "fallback"
-    assert out["blueprint"]["blueprint_id"] == "kdv_soliton_scaling"
 
 
 # -- expert prompt (Plan Mode) ---------------------------------------------------
@@ -167,45 +92,8 @@ _EXPERT_JSON = (
 )
 
 
-@pytest.mark.asyncio
-async def test_generate_expert_research_prompt():
-    async def llm(prompt: str):
-        assert "ResearchBlueprint JSON" in prompt or "expert_prompt" in prompt
-        return _EXPERT_JSON
-
-    out = await generate_expert_research_prompt("0.25c spacecraft shield", llm_complete=llm)
-    assert out["feasibility"].verdict == "REFORMULATED_SURROGATE"
-    assert "Objective & Quantitative Targets" in out["expert_prompt"]
-    assert out["source"] == "llm"
 
 
-@pytest.mark.asyncio
-async def test_generate_expert_research_prompt_refused():
-    # Offline (no LLM): heuristic refusal triggers with assessed_by='heuristic_offline'.
-    out_offline = await generate_expert_research_prompt(
-        "COP = 1.25 heat pump", llm_complete=None)
-    assert out_offline["expert_prompt"] == ""
-    assert out_offline["feasibility"].verdict.startswith("REFUSED")
-    assert out_offline["feasibility"].assessed_by == "heuristic_offline"
-
-    # Online (LLM configured): heuristic is passed as an advisory hint to the LLM interpreter.
-    seen = []
-
-    async def llm(prompt: str):
-        seen.append(prompt)
-        return (
-            '{"feasibility": {"verdict": "REFUSED_IMPOSSIBLE", '
-            '"rationale": "Over-unity claim", '
-            '"violated_boundary": "thermodynamics", "reformulation": "compute Carnot COP"}, '
-            '"expert_prompt": ""}'
-        )
-
-    out_online = await generate_expert_research_prompt(
-        "COP = 1.25 heat pump", llm_complete=llm)
-    assert len(seen) == 1
-    assert "ADVISORY HEURISTIC PRE-CHECK" in seen[0]
-    assert out_online["expert_prompt"] == ""
-    assert out_online["feasibility"].verdict.startswith("REFUSED")
 
 
 # -- observables + quantitative report -------------------------------------------
@@ -283,18 +171,8 @@ def client(tmp_path):
     return TestClient(create_app(workspace_root=str(tmp_path)))
 
 
-def test_plan_prompt_requires_llm_key(client):
-    resp = client.post("/api/v1/research/plan-prompt",
-                       json={"question": "quantify 0.25c drag"})
-    assert resp.status_code == 400
 
 
-def test_plan_prompt_refusal_without_key_short_circuits(client):
-    # Heuristic refusals are answered even without a key (no LLM needed).
-    resp = client.post("/api/v1/research/plan-prompt",
-                       json={"question": "COP = 1.25 heat pump"})
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "refused"
 
 
 def test_run_endpoint_refuses_impossible(client):
@@ -333,82 +211,24 @@ def test_plan_endpoint_offline_fallback_stub(client):
 
 # -- robust JSON extraction (Task: plan-prompt 502 fix) ---------------------------
 
-def test_extract_json_trailing_prose_with_braces():
-    text = 'Plan: {"a": 1} — note {"b": 2} appears only in prose afterwards.'
-    assert _extract_json(text) == {"a": 1}
 
 
-def test_extract_json_braces_inside_strings():
-    text = '{"note": "use {curly} and \\"quoted\\" braces", "a": 1}'
-    assert _extract_json(text) == {"note": 'use {curly} and "quoted" braces', "a": 1}
 
 
-def test_extract_json_multiple_fences_first_wins():
-    text = '```json\n{"a": 1}\n```\nprose\n```json\n{"b": 2}\n```'
-    assert _extract_json(text) == {"a": 1}
 
 
-def test_extract_json_think_block_json_ignored():
-    text = '<think>{"secret": true}</think>\n{"a": 1}'
-    assert _extract_json(text) == {"a": 1}
 
 
-def test_extract_json_no_object_returns_none():
-    assert _extract_json("just plain markdown, no json at all") is None
-    assert _extract_json("") is None
 
 
 # -- expert prompt Markdown fallback (never 502 on parse drift) -------------------
 
-@pytest.mark.asyncio
-async def test_expert_prompt_plain_markdown_fallback():
-    async def llm(prompt: str):
-        return ("# Expert Deep Research Prompt\n\n## 1. Objective & Quantitative Targets\n"
-                "Compute the magnetic field in Tesla for the 0.25c spacecraft.")
-
-    out = await generate_expert_research_prompt("0.25c spacecraft shield", llm_complete=llm)
-    assert out["source"] == "llm_text"
-    assert out["expert_prompt"].startswith("# Expert Deep Research Prompt")
-    assert out["feasibility"].verdict == "OPTIMAL_DIRECT"
 
 
-@pytest.mark.asyncio
-async def test_expert_prompt_fenced_markdown_fallback_unwraps():
-    async def llm(prompt: str):
-        return "```markdown\n# Expert Deep Research Prompt\n\nCompute drag in Newtons.\n```"
-
-    out = await generate_expert_research_prompt("0.25c drag", llm_complete=llm)
-    assert out["source"] == "llm_text"
-    assert out["expert_prompt"].startswith("# Expert Deep Research Prompt")
-    assert "```" not in out["expert_prompt"]
 
 
-@pytest.mark.asyncio
-async def test_expert_prompt_empty_response_still_raises():
-    async def llm(prompt: str):
-        return ""
-
-    with pytest.raises(RuntimeError):
-        await generate_expert_research_prompt("0.25c drag", llm_complete=llm)
 
 
-def test_plan_prompt_markdown_fallback_returns_200(client, monkeypatch):
-    import invar_agent.server as server
-    state = server._STATE
-    assert state is not None
-    state.api_key = "sk-fake"
-
-    async def fake(state_arg, question, max_tokens=8192):
-        return "# Expert Deep Research Prompt\n\n## 1. Objective\nCompute B in Tesla."
-
-    monkeypatch.setattr(server, "_plan_llm_callable", fake)
-    resp = client.post("/api/v1/research/plan-prompt",
-                       json={"question": "quantify 0.25c magnetic drag"})
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["status"] == "ok"
-    assert data["source"] == "llm_text"
-    assert "Expert Deep Research Prompt" in data["expert_prompt"]
 
 
 # -- epistemic heuristic hardening ------------------------------------------------
@@ -443,34 +263,8 @@ def test_heuristic_still_refuses_true_impossibles():
 
 # -- prior feasibility approval (Plan Mode -> execution) ---------------------------
 
-@pytest.mark.asyncio
-async def test_assume_feasible_bypasses_heuristic_refusal():
-    """Approval bypasses heuristics, not subsequent formal-evidence validation."""
-    calls = []
-    async def llm(prompt: str):
-        calls.append(prompt)
-        return _COMBINED_JSON
-
-    with pytest.raises(ValueError,match='FORMALIZATION_VALIDATION_FAILED'):
-        await generate_plan_with_feasibility(
-            "perpetual motion COP = 1.25 approved expert prompt",
-            llm_complete=llm, fallback=False, assume_feasible=True)
-    # BUG-030: identical-fingerprint circuit breaker stops on formalization attempt 2 (1 plan + 2 formalization = 3).
-    assert len(calls) == 3
 
 
-@pytest.mark.asyncio
-async def test_assume_feasible_llm_refusal_still_wins():
-    async def llm(prompt: str):
-        return ('{"feasibility": {"verdict": "REFUSED_IMPOSSIBLE",'
-                ' "rationale": "overunity", "violated_boundary": "",'
-                ' "reformulation": "bound the gain"}}')
-
-    out = await generate_plan_with_feasibility(
-        "perpetual motion COP = 1.25 approved expert prompt",
-        llm_complete=llm, fallback=False, assume_feasible=True)
-    assert out["blueprint"] is None
-    assert out["feasibility"].verdict == "REFUSED_IMPOSSIBLE"
 
 
 def test_run_endpoint_prior_feasibility_reaches_llm(client, monkeypatch):
