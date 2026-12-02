@@ -376,8 +376,7 @@ def test_ui_pulsing_border_and_markdown_rendering():
     assert "renderMarkdown(bp.falsifiable_hypothesis)" in html
     assert re.search(r"renderMarkdown\(String\(e\)\)", html)
 
-    # Builder card: all action shapes + client-side truncated JSON recovery.
-    assert "function recoverBuildActionFromText(" in html
-    assert "function extractBuildAction(" in html
-    assert "SUGGEST_RESEARCH_PROMPT" in html
+    # Builder Studio ingest & Research Plan Mode routes present in UI.
+    assert "/api/v1/builder/ingest" in html
+    assert "/api/v1/research/plan" in html
     assert "⚡ Send to Builder &amp; Run" in html or "⚡ Send to Builder & Run" in html

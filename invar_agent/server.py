@@ -709,7 +709,7 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(zf.read(info))
                 imported.append(name)
-        state.last_ingest = state.agent.ingest_workspace() if state.agent else {}
+        state.last_ingest = {"imported_count": len(imported)}
         return {"status": "imported", "filename": filename,
                 "files_imported": imported, "file_count": len(imported)}
 

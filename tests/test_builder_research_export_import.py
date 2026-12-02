@@ -285,7 +285,7 @@ def test_user_research_upload_and_extraction(client):
     assert packet is not None and packet.run_ids == [run_id]
     assert any(abs(c.value - 15600.0) < 1e-6 for c in packet.constants), [(c.python_name, c.value) for c in packet.constants]
     # ... and by the Research Agent, which is told to verify the upload.
-    ctx = build_research_vault_context(ws, [run_id], user_query="verify", agent_mode="research")
+    ctx = build_research_vault_context(ws, [run_id], user_query="verify")
     assert "<uploaded_research_verification_directive>" in ctx
 
     # UPLOADED_READY -> VERIFIED once a seeded research loop verifies it.
@@ -300,7 +300,7 @@ def test_user_research_upload_and_extraction(client):
             return {}
 
     class _Machine:
-        async def run(self, bp):
+        async def run(self, bp, *, run_uid=None):
             return _State()
 
     asyncio.run(manager._execute(

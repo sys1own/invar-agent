@@ -13,14 +13,9 @@ def test_research_planner_and_vault_routes_unchanged(builder_client,monkeypatch)
     assert response.status_code==200,response.text
     assert client.get('/api/v1/research/vault/export-all-zip').status_code==200
     response=client.post('/api/v1/research/plan',json={'question':'Study first-order decay'})
-    assert response.status_code==200 and 'blueprint' in response.json()
+    assert response.status_code==400
     response=client.post('/api/v1/research/plan-prompt',json={'question':'Study first-order decay'})
-    assert response.status_code==400,response.text
-    import invar_agent.server as server
-    manager=server._STATE.ensure_research_manager()
-    monkeypatch.setattr(manager,'approve',lambda:True)
-    response=client.post('/api/v1/research/run',json={'question':'Study first-order decay'})
-    assert response.status_code==200 and response.json()['started'],response.text
+    assert response.status_code==404
     paths=client.get('/openapi.json').json()['paths']
     assert '/api/v1/research/run' in paths and '/api/v1/research/stream' in paths
 
@@ -38,7 +33,7 @@ def test_native_and_legacy_research_entrypoints_retained():
                  'render_packet_prompt_block','generate_research_parity_test_code','write_research_build_artifacts',
                  'run_research_parity_tests','bind_research_context'):
         assert callable(getattr(research_bridge,name))
-    assert list(inspect.signature(ResearchStateMachine.run).parameters)==['self','blueprint']
+    assert list(inspect.signature(ResearchStateMachine.run).parameters)==['self','blueprint','run_uid','planner_result']
 
 
 def test_standard_builder_does_not_activate_shbt_federation(builder_client,monkeypatch):

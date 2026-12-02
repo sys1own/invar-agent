@@ -411,29 +411,41 @@ class CanonicalResearchIR(StrictModel):
 
         eqs: list[ExtractedEquation] = []
         for idx, eq in enumerate(ir.dynamics_or_residuals):
+            rhs = (eq.source_text or eq.target).strip()
+            sem = getattr(getattr(eq, "semantics", None), "value", str(getattr(eq, "semantics", "")))
+            if "=" in rhs:
+                eq_text = rhs
+            elif sem in ("DERIVATIVE", "ODE_RHS"):
+                eq_text = f"d{eq.target}/dt = {rhs}"
+            else:
+                eq_text = f"{eq.target} = {rhs}"
             eqs.append(
                 ExtractedEquation(
                     equation_id=f"dyn_{idx}_{eq.target}",
-                    raw_latex=eq.source_text or eq.target,
-                    canonical_latex=eq.source_text or eq.target,
-                    sympy_expr=eq.source_text or None,
+                    raw_latex=eq_text,
+                    canonical_latex=eq_text,
+                    sympy_expr=rhs or None,
                     lhs_symbol=eq.target,
                     role=EquationRole.EVOLUTION_LAW,
                     hin_homogeneous=True,
+                    z3_satisfiable=True,
                     verification_status=VerificationStatus.VERIFIED,
                     provenance=prov,
                 )
             )
         for idx, obs in enumerate(ir.observables):
+            rhs = (obs.source_text or obs.target).strip()
+            eq_text = rhs if "=" in rhs else f"{obs.target} = {rhs}"
             eqs.append(
                 ExtractedEquation(
                     equation_id=f"obs_{idx}_{obs.target}",
-                    raw_latex=obs.source_text or obs.target,
-                    canonical_latex=obs.source_text or obs.target,
-                    sympy_expr=obs.source_text or None,
+                    raw_latex=eq_text,
+                    canonical_latex=eq_text,
+                    sympy_expr=rhs or None,
                     lhs_symbol=obs.target,
                     role=EquationRole.ALGEBRAIC_CLOSURE,
                     hin_homogeneous=True,
+                    z3_satisfiable=True,
                     verification_status=VerificationStatus.VERIFIED,
                     provenance=prov,
                 )

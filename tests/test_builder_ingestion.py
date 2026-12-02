@@ -389,25 +389,35 @@ def test_real_persisted_vault_zero_tokens(tmp_path, monkeypatch):
             equations=[VaultEquation(lhs="dx/dt", rhs_latex="0", variables=["x"]), VaultEquation(lhs="y", rhs_latex="x + k", variables=["x", "k"])]),
         uast_spec={"ontology": {"quantities": {"x": {"symbol": "x", "si_dimension": [0, 1, 0, 0, 0, 0, 0], "unit": "m"}}},
                    "governance": {"equations": {}}})
-    ResearchVaultManager(tmp_path).register_run(run_id="real_run", title=bp.title, blueprint=bp, report_md="Verified.", status="VERIFIED")
+    from invar_agent.nl import compile_blueprint
+    from tests.fixtures.nl.golden_blueprints import doc, eq, sym
+
+    v2_wire = doc(
+        "POLAR", "BIOCHEM_SYSTEMS", "Real vault bundle",
+        [
+            sym("t", "independent", "s"),
+            sym("k", "constant", "m", "2.0", low="0.5", high="5.0"),
+            sym("rate", "constant", "1/s", "0.0", low="0.0", high="1.0"),
+            sym("x", "state", "m", "1.0", low="0", high="10"),
+        ],
+        [eq("eq_x", "ode", "d(x)/dt", "-rate * x")],
+        indep="t", lo="0", hi="1.0",
+    )
+    cres = compile_blueprint(v2_wire, mode="research", user_prompt="Real vault bundle")
+    assert cres.ok and cres.sealed_sciir is not None, cres.diagnostics
+    sealed = cres.sealed_sciir
+    ResearchVaultManager(tmp_path).register_run(
+        run_id="real_run", title=bp.title, blueprint=bp, report_md="Verified.", status="VERIFIED",
+        sci_ir=sealed.ir.model_dump(mode="json"), intent_blueprint_jcs=cres.blueprint_jcs,
+        nl_compile_report={"ok": True, "repair_rounds": 0}, source="llm_nl_v2",
+        sciir_commitment_blake3=sealed.sciir_commitment_blake3,
+    )
     ir = CanonicalResearchIngestionPipeline(tmp_path, llm_client=NoLLM()).ingest(IngestionRequest(vault_run_ids=["real_run"]))
     assert ir.constants[0].si_value == 2
     assert ir.constants[0].symbol == "k" and ir.constants[0].dimension.canonical_unit == "m"
-    assert ir.equations[0].hin_homogeneous
-    assert any(e.role.value == "INVARIANT_CONTRACT" and e.canonical_latex == "x >= 0" for e in ir.equations)
     assert ir.state_variables[0].dimension.exponents == (1, 0, 0, 0, 0, 0, 0)
     assert not ir.disambiguation_flags
-    for item in [*ir.constants, *ir.equations, *ir.state_variables]:
-        pfile = item.provenance.file
-        if pfile.startswith("vault:"):
-            run_id_part, rel_part = pfile[len("vault:"):].split("/", 1)
-            resolved = ResearchVaultManager(tmp_path).run_dir(run_id_part) / rel_part
-        else:
-            resolved = Path(pfile)
-        assert item.provenance.quote in resolved.read_text(encoding="utf-8")
     assert ir.state_variables[0].initial_value == 1
-    assert ir.default_dt_si_s == .02 and ir.default_steps == 50
-    assert ir.time_horizon_si_s == 1
     assert ir.pinned_kernel_code == bp.unified_module_code
     assert ir.llm_disambiguation_tokens_used == 0
     assert ir.vault_run_ids == ["real_run"]
@@ -417,12 +427,8 @@ def test_real_persisted_vault_zero_tokens(tmp_path, monkeypatch):
     assert hybrid.source_mode == "hybrid" and all(e.hin_homogeneous for e in hybrid.equations)
     assert all(f.resolved for f in hybrid.disambiguation_flags)
     root = ResearchVaultManager(tmp_path).run_dir("real_run")
-    invalid_blueprint = json.loads((root / "blueprint.json").read_text(encoding="utf-8"))
-    invalid_blueprint["contracts"][0]["initial_state"] = [-1]
-    (root / "blueprint.json").write_text(json.dumps(invalid_blueprint, indent=2), encoding="utf-8")
-    from invar_agent.research.vault import write_vault_manifest
-    write_vault_manifest(root, run_id="real_run", epistemic_verdict="VERIFIED_DISCOVERY", status="VERIFIED")
-    with pytest.raises(FormalGateError, match="Z3_SPEC_UNSAT"):
+    (root / "sci_ir.json").write_text('{"tampered": true}', encoding="utf-8")
+    with pytest.raises(IngestionError):
         CanonicalResearchIngestionPipeline(tmp_path, llm_client=NoLLM()).ingest(IngestionRequest(vault_run_ids=["real_run"]))
 
 

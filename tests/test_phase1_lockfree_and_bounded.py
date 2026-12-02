@@ -75,7 +75,40 @@ def _make_real_verified_vault_entry(ws: Path, run_id: str = "fx_rk4_ode") -> str
         ],
         max_feedback_rounds=1,
     )
-    state = asyncio.run(ResearchStateMachine(ws, workspace_root=ws).run(bp))
+    from invar_agent.nl import compile_blueprint
+    from tests.fixtures.nl.golden_blueprints import doc, eq, sym
+
+    v2_wire = doc(
+        "POLAR", "BIOCHEM_SYSTEMS", "Coupled relaxation",
+        [
+            sym("t", "independent", "s"),
+            sym("drive", "constant", "1", "1.5", low="0.0", high="100.0"),
+            sym("rate", "constant", "1/s", "1.0", low="0.1", high="10.0"),
+            sym("x", "state", "1", "0.0", low="0", high="3"),
+            sym("z", "state", "1", "0.0", low="0", high="3"),
+        ],
+        [
+            eq("eq_x", "ode", "d(x)/dt", "rate*(drive-x)"),
+            eq("eq_z", "ode", "d(z)/dt", "rate*(x-z)"),
+        ],
+        indep="t", lo="0", hi="0.5",
+    )
+    cres = compile_blueprint(v2_wire, mode="research", user_prompt="Coupled relaxation")
+    assert cres.ok and cres.sealed_sciir is not None, cres.diagnostics
+    sealed = cres.sealed_sciir
+    bp = bp.model_copy(update={"sciir_commitment_blake3": sealed.sciir_commitment_blake3})
+    state = asyncio.run(
+        ResearchStateMachine(ws, workspace_root=ws).run(
+            bp,
+            planner_result={
+                "source": "llm_nl_v2",
+                "sci_ir": sealed.ir.model_dump(mode="json"),
+                "intent_blueprint_jcs": cres.blueprint_jcs,
+                "nl_report": {"ok": True, "repair_rounds": 0},
+                "sciir_commitment_blake3": sealed.sciir_commitment_blake3,
+            },
+        )
+    )
     assert state.epistemic_verdict.startswith("VERIFIED_"), f"Expected VERIFIED_*, got {state.epistemic_verdict}"
     return run_id
 

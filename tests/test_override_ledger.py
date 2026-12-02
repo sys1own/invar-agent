@@ -59,11 +59,34 @@ def _make_verified_vault_run(tmp_path: Path, monkeypatch, *, certified_valid_dom
         json.dumps(cert_payload),
         encoding="utf-8",
     )
+    from invar_agent.nl import compile_blueprint
+    from tests.fixtures.nl.golden_blueprints import doc, eq, sym
+
+    v2_wire = doc(
+        "POLAR", "BIOCHEM_SYSTEMS", "Override ledger reference ODE",
+        [
+            sym("t", "independent", "s"),
+            sym("k", "constant", "1/s", "0.5", low="0.0", high="100.0"),
+            sym("x", "state", "1", "1.0", low="0", high="2"),
+        ],
+        [eq("eq_x", "ode", "d(x)/dt", "-k*x")],
+        indep="t", lo="0", hi="1.0",
+    )
+    cres = compile_blueprint(v2_wire, mode="research", user_prompt="Override ledger ODE")
+    assert cres.ok and cres.sealed_sciir is not None, cres.diagnostics
+    sealed = cres.sealed_sciir
+    (root / "sci_ir.json").write_text(json.dumps(sealed.ir.model_dump(mode="json"), indent=2), encoding="utf-8")
+    (root / "intent_blueprint.json").write_text(cres.blueprint_jcs or "{}", encoding="utf-8")
+    (root / "nl_compile_report.json").write_text(json.dumps({"ok": True, "repair_rounds": 0}), encoding="utf-8")
+    metadata["source"] = "llm_nl_v2"
+    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     write_vault_manifest(
         root,
         run_id=run_id,
         epistemic_verdict="VERIFIED_DISCOVERY",
         status="VERIFIED_DISCOVERY",
+        source="llm_nl_v2",
+        sciir_commitment_blake3=sealed.sciir_commitment_blake3,
     )
 
     def _fake_validate(raw, module_code=None, bp=None):

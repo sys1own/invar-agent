@@ -8,9 +8,6 @@
 <script src="/static/vendor/marked.min.js"></script>
 <link rel="stylesheet" href="/static/vendor/katex/katex.min.css">
 <script defer src="/static/vendor/katex/katex.min.js"></script>
-<link rel="stylesheet" href="/static/vendor/xterm.min.css" />
-<script src="/static/vendor/xterm.min.js"></script>
-<script src="/static/vendor/addon-fit.min.js"></script>
 <style>
   :root { --bg:#0f1217; --bg-workspace:#0f1217; --bg-panel:#161b22; --bg-card:#1a202c; --bg-surface:#1e2430; --border:#2d3748; --text:#f8fafc; --text2:#cbd5e1; --muted:#94a3b8; --faint:#64748b; --accent:#38bdf8; --green:#34d399; --amber:#fbbf24; --red:#f87171; }
   #view-builder { overflow:auto; padding:24px; gap:18px; flex-direction:column; }
@@ -114,16 +111,6 @@
   .runtime-drawer.expanded .drawer-body { display:flex; }
   .drawer-pane { display:none; flex:1; min-width:0; overflow:auto; padding:8px 12px; font-size:11px; font-family:ui-monospace,monospace; white-space:pre-wrap; color:var(--muted); }
   .drawer-pane.active { display:block; }
-  /* Embedded workspace terminal (xterm.js) */
-  .drawer-pane.terminal-pane { display:none; flex-direction:column; padding:0; background:#0f1217; overflow:hidden; }
-  .drawer-pane.terminal-pane.active { display:flex; }
-  .terminal-bar { display:flex; align-items:center; gap:8px; padding:4px 12px; background:#12161f; border-bottom:1px solid #283142; flex:none; height:34px; }
-  .terminal-status-dot { width:8px; height:8px; border-radius:50%; background:#64748b; flex:none; }
-  .terminal-status-dot.connected { background:#34d399; }
-  .terminal-status-dot.disconnected { background:#f87171; }
-  .terminal-btn { background:#242c3d; border:1px solid #3b475d; color:#cbd5e1; border-radius:6px; padding:2px 10px; font-size:11px; cursor:pointer; }
-  .terminal-btn:hover { background:#2d374d; color:#f8fafc; }
-  #terminal-container { flex:1; min-height:0; padding:6px 10px; background:#0f1217; overflow:hidden; }
   /* Research action cards rendered inside the chat flow */
   .rcard { align-self:flex-start; width:min(760px, 92%); background:#161b24; border:1px solid #2d3748; border-radius:8px; padding:16px; margin:12px 0; box-shadow:0 4px 12px rgba(0,0,0,.3); }
   .rcard h4 { margin:0 0 8px; font-size:13px; color:var(--text); display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
@@ -470,7 +457,6 @@
           <button class="drawer-tab active" data-tab="search-log" onclick="event.stopPropagation();switchDrawerTab('search-log')">🔍 Literature Search <span id="search-count" class="tab-badge">0</span></button>
           <button class="drawer-tab" data-tab="goi-stream" onclick="event.stopPropagation();switchDrawerTab('goi-stream')">⚡ GoI / HIN Stream</button>
           <button class="drawer-tab" data-tab="accelerator-log" onclick="event.stopPropagation();switchDrawerTab('accelerator-log')">⚙️ Accelerator <span id="accel-count" class="tab-badge">0</span></button>
-          <button class="drawer-tab" data-tab="terminal" onclick="event.stopPropagation();switchDrawerTab('terminal')">⌨ Terminal</button>
         </div>
         <div class="drawer-actions">
           <span id="drawer-status-summary" class="status-summary">Idle</span>
@@ -481,16 +467,6 @@
         <div id="tab-search-log" class="drawer-pane active"></div>
         <div id="tab-goi-stream" class="drawer-pane"></div>
         <div id="tab-accelerator-log" class="drawer-pane"></div>
-        <div id="tab-terminal" class="drawer-pane terminal-pane">
-          <div class="terminal-bar">
-            <span class="terminal-status-dot" id="term-dot"></span>
-            <span class="status-text" id="term-status-text">Disconnected</span>
-            <span style="flex:1"></span>
-            <button class="terminal-btn" id="btn-term-clear" title="Clear Terminal">⌫ Clear</button>
-            <button class="terminal-btn" id="btn-term-fit" title="Fit Window">⤢ Fit</button>
-          </div>
-          <div id="terminal-container"></div>
-        </div>
       </div>
     </div>
     <div id="view-builder" class="workspace-view">
@@ -754,67 +730,9 @@ function copyEditorContent() {
 async function sendCopilot() {
   const text = input.value.trim();
   if (!text || builderRunning) return;
-  if (executionMode === 'direct') {
-    // Direct Mode: bypass the plan-approval card, run the Builder immediately.
-    addMsg('user', text);
-    input.value = '';
-    runBuild(text);
-    return;
-  }
   addMsg('user', text);
-  copilotHistory.push({role: 'user', content: text});
   input.value = '';
-  setComposerEnabled(false);
-  statusEl.textContent = '';
-  const thinking = el('<div class="thinking"><span class="spinner"></span>Thinking…</div>');
-  chat.appendChild(thinking); scrollChat();
-  try {
-    const data = await api('/api/copilot/chat', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({message: text, history: copilotHistory.slice(0, -1),
-                            attached_research_ids: attachedResearchIds()})
-    });
-    thinking.remove();
-    // Defense-in-depth: recover a Builder Action Card even when the backend
-    // reply dumped raw (possibly truncated) plan JSON into the chat text.
-    let replyText = data.reply || '(empty reply)';
-    let action = data.action;
-    const rawPlanKeys = /"?(display_text|clean_prompt|build_prompt|expert_prompt)"\s*:/;
-    const actionPrompt = action && action.params && typeof action.params.prompt === 'string'
-      ? action.params.prompt : '';
-    if (!action || rawPlanKeys.test(actionPrompt)) {
-      const fromReply = recoverBuildActionFromText(replyText);
-      const recovered = fromReply || recoverBuildActionFromText(actionPrompt);
-      if (recovered) {
-        replyText = fromReply ? recovered.reply
-          : (recovered.action.params.rationale || replyText);
-        action = recovered.action;
-      }
-    }
-    addCopilotMsg(replyText);
-    copilotHistory.push({role: 'assistant', content: replyText});
-    const buildAction = extractBuildAction(data, action);
-    if (buildAction) {
-      addActionCard(buildAction);
-    } else if (action && (action.type === 'SUGGEST_RESEARCH_PLAN' ||
-                         action.type === 'SUGGEST_RESEARCH_PROMPT')) {
-      addResearchCardAction(action);
-    }
-    if (data.llm_state === 'provider_error') {
-      const err = data.llm_error || '';
-      showLlmBanner('Last LLM call failed' + (err ? ': ' + err : '') +
-        '\nCheck the provider/key in settings (⚙) and use "Test connection".');
-    } else if (data.llm_state === 'ok') {
-      showLlmBanner(null);
-    }
-  } catch (e) {
-    thinking.remove();
-    addMsg('system', 'Copilot error: ' + e);
-  } finally {
-    setComposerEnabled(true);
-    input.focus();
-  }
+  await runBuild(text);
 }
 function unescapeJsonString(s) {
   try { return JSON.parse('"' + s + '"'); }
@@ -1058,39 +976,32 @@ async function runBuild(prompt, extraResearchIds) {
   if (!text) { addMsg('system', 'Build prompt is empty.'); return; }
   builderRunning = true;
   setComposerEnabled(false);
-  statusEl.textContent = 'builder running…';
-  resetRunLogCard('Builder Agent Execution Log');
-  appendActivity({stage: 'BUILDER', step: 'run_build', message: 'Builder run started: ' + text.slice(0, 120), timestamp: new Date().toISOString()});
-  addMsg('system', '▶ Builder run started: ' + text.slice(0, 120));
+  statusEl.textContent = 'ingesting spec into Builder Studio…';
+  resetRunLogCard('Builder Studio Ingestion Log');
+  appendActivity({stage: 'BUILDER', step: 'ingest', message: 'Builder Studio ingest started: ' + text.slice(0, 120), timestamp: new Date().toISOString()});
+  addMsg('system', '▶ Builder Studio ingest started: ' + text.slice(0, 120));
   let buildFailed = false;
   try {
-    const resp = await fetch('/api/copilot/run-build', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({prompt: text, execution_mode: 'direct',
-        attached_research_ids: Array.from(new Set([...(attachedResearchIds() || []), ...(extraResearchIds || [])]))})
-    });
-    if (!resp.ok || !resp.body) throw new Error('run-build -> ' + resp.status);
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (true) {
-      const {done, value} = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, {stream: true});
-      let idx;
-      while ((idx = buffer.indexOf('\n\n')) >= 0) {
-        const frame = buffer.slice(0, idx); buffer = buffer.slice(idx + 2);
-        for (const line of frame.split('\n')) {
-          if (!line.startsWith('data:')) continue;
-          let msg; try { msg = JSON.parse(line.slice(5).trim()); } catch { continue; }
-          handleBuilderEvent(msg);
-        }
-      }
+    const fd = new FormData();
+    fd.append('spec_text', text);
+    const ids = Array.from(new Set([...(attachedResearchIds() || []), ...(extraResearchIds || [])]));
+    fd.append('vault_ids', JSON.stringify(ids));
+    const resp = await fetch('/api/v1/builder/ingest', { method: 'POST', body: fd });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      buildFailed = true;
+      const errDetail = (data && (data.detail && (data.detail.message || data.detail))) || ('HTTP ' + resp.status);
+      addMsg('system', 'Builder ingest failed: ' + (typeof errDetail === 'string' ? errDetail : JSON.stringify(errDetail)));
+      return;
+    }
+    const ir = data.ir || data;
+    addMsg('assistant', `Ingested Builder IR \`${ir.ir_id || 'draft'}\` (${(ir.equations || []).length} equation(s), ${(ir.constants || []).length} constant(s)). Open **Builder Studio** to generate proposals and run the verified build.`);
+    if (typeof window.builderApplyIngestedIR === 'function') {
+      window.builderApplyIngestedIR(data);
     }
   } catch (e) {
     buildFailed = true;
-    addMsg('system', 'Builder stream error: ' + e);
+    addMsg('system', 'Builder Studio ingest error: ' + e);
   } finally {
     finishRunLogCard(buildFailed ? 'HALTED' : 'COMPLETED');
     builderRunning = false;
@@ -1159,10 +1070,6 @@ function toggleDrawer() {
   d.classList.toggle('expanded', drawerExpanded);
   d.classList.toggle('collapsed', !drawerExpanded);
   document.getElementById('drawer-toggle-btn').textContent = drawerExpanded ? '▼' : '▲';
-  if (drawerExpanded) {
-    const active = document.querySelector('.drawer-pane.active');
-    if (active && active.id === 'tab-terminal') { initTerminal(); syncTerminalSize(); }
-  }
 }
 function switchDrawerTab(tab) {
   const wasActive = document.querySelector('.drawer-tab.active')?.dataset.tab === tab;
@@ -1170,91 +1077,7 @@ function switchDrawerTab(tab) {
   if (!drawerExpanded) toggleDrawer();  // opening a tab always expands the drawer
   document.querySelectorAll('.drawer-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll('.drawer-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + tab));
-  if (tab === 'terminal') {
-    initTerminal();
-    // Fit after the pane becomes visible (next frame).
-    requestAnimationFrame(syncTerminalSize);
-  }
 }
-
-/* ---- embedded workspace terminal (xterm.js + PTY WebSocket) ---- */
-let term = null, fitAddon = null, termSocket = null, termReconnectTimer = null;
-let termReady = false;
-function termWsUrl() { return (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/api/v1/terminal/ws'; }
-function setTermStatus(state) {
-  const dot = document.getElementById('term-dot');
-  const txt = document.getElementById('term-status-text');
-  if (dot) dot.className = 'terminal-status-dot ' + state;
-  if (txt) txt.textContent = state === 'connected' ? 'Connected' : (state === 'connecting' ? 'Connecting…' : 'Disconnected');
-}
-function initTerminal() {
-  if (termReady || typeof Terminal === 'undefined') return;
-  termReady = true;
-  term = new Terminal({
-    cursorBlink: true,
-    theme: {
-      background: '#0f1217', foreground: '#e2e8f0', cursor: '#38bdf8',
-      selectionBackground: '#283347',
-      black: '#12161f', brightBlack: '#475569',
-      red: '#f87171', green: '#34d399', yellow: '#fbbf24',
-      blue: '#60a5fa', magenta: '#c084fc', cyan: '#38bdf8', white: '#f1f5f9'
-    },
-    fontFamily: "'JetBrains Mono', 'Fira Code', Menlo, monospace",
-    fontSize: 13,
-    lineHeight: 1.4
-  });
-  fitAddon = new FitAddon.FitAddon();
-  term.loadAddon(fitAddon);
-  term.open(document.getElementById('terminal-container'));
-  term.onData(data => {
-    if (termSocket && termSocket.readyState === WebSocket.OPEN) termSocket.send(data);
-  });
-  document.getElementById('btn-term-clear').onclick = () => term && term.clear();
-  document.getElementById('btn-term-fit').onclick = () => syncTerminalSize();
-  connectTerminal();
-}
-function connectTerminal() {
-  if (!termReady || termSocket) return;
-  setTermStatus('connecting');
-  try {
-    termSocket = new WebSocket(termWsUrl());
-  } catch (e) {
-    termSocket = null;
-    scheduleTerminalReconnect();
-    return;
-  }
-  termSocket.onopen = () => {
-    setTermStatus('connected');
-    syncTerminalSize();
-  };
-  termSocket.onmessage = event => { if (term) term.write(event.data); };
-  termSocket.onclose = () => {
-    termSocket = null;
-    setTermStatus('disconnected');
-    // Reconnect only while the drawer is open; each connection spawns an
-    // independent shell, never a research/agent process, so reconnecting can
-    // not disturb running agent work.
-    scheduleTerminalReconnect();
-  };
-  termSocket.onerror = () => { try { termSocket.close(); } catch (e) {} };
-}
-function scheduleTerminalReconnect() {
-  if (termReconnectTimer || !drawerExpanded) return;
-  termReconnectTimer = setTimeout(() => {
-    termReconnectTimer = null;
-    connectTerminal();
-  }, 2000);
-}
-function syncTerminalSize() {
-  if (!term || !drawerExpanded || !fitAddon) return;
-  const active = document.querySelector('.drawer-pane.active');
-  if (!active || active.id !== 'tab-terminal') return;
-  try { fitAddon.fit(); } catch (e) {}
-  if (termSocket && termSocket.readyState === WebSocket.OPEN) {
-    termSocket.send(JSON.stringify({type: 'resize', cols: term.cols, rows: term.rows}));
-  }
-}
-window.addEventListener('resize', syncTerminalSize);
 function pulseBadge(id) {
   const b = document.getElementById(id);
   if (!b) return;
@@ -1275,16 +1098,18 @@ async function sendResearch() {
 }
 async function planResearch(text) {
   setComposerEnabled(false);
-  statusEl.textContent = 'planning research prompt…';
+  statusEl.textContent = 'planning research blueprint…';
   try {
-    const data = await api('/api/v1/research/plan-prompt', {
+    const data = await api('/api/v1/research/plan', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({question: text, attached_research_ids: attachedResearchIds()})
     });
     if (data.status === 'refused') {
       renderResearchRefusal(data.feasibility);
+    } else if (data.status === 'inconclusive' || !data.blueprint) {
+      renderNlDiagnosticCard(data.diagnostics || data.diagnostics_summary || {});
     } else {
-      renderExpertPromptCard(data.feasibility, data.expert_prompt || '', text);
+      renderIntentBlueprintCard(data.feasibility, data.intent_blueprint || null, data.blueprint, text);
     }
   } catch (e) {
     addMsg('system', 'Research plan error: ' + e);
@@ -1293,6 +1118,39 @@ async function planResearch(text) {
     statusEl.textContent = '';
     input.focus();
   }
+}
+function renderNlDiagnosticCard(diag) {
+  const nlRep = (diag && diag.nl_report) || {};
+  const items = Array.isArray(nlRep.diagnostics) ? nlRep.diagnostics : (Array.isArray(diag && diag.diagnostics) ? diag.diagnostics : []);
+  const repairs = nlRep.repair_rounds != null ? nlRep.repair_rounds : (diag && diag.compile_repair_count != null ? diag.compile_repair_count : 0);
+  const rows = items.map(d => `<li><code>${esc(d.error_code || 'DIAG')}</code> (<code>${esc(d.offending_id || 'root')}</code>): ${esc(d.math_explanation || d.message || '')}</li>`).join('');
+  const card = el(`<div class="rcard"><h4>⚠ INCONCLUSIVE_UNVERIFIED <span class="badge-surrogate">compile_repair_count=${repairs}</span></h4><div class="rcard-sub">${esc((diag && diag.message) || 'Research plan could not be verified.')}</div>${rows ? '<ul>' + rows + '</ul>' : ''}</div>`);
+  chat.appendChild(card); scrollChat();
+}
+function renderIntentBlueprintCard(feas, intentBp, bp, originalText) {
+  const syms = (intentBp && Array.isArray(intentBp.symbols)) ? intentBp.symbols.map(s => `${s.name} (${s.role}, ${s.unit})`).join(', ') : Object.keys((bp && bp.variable_map) || {}).join(', ');
+  const eqCount = (intentBp && Array.isArray(intentBp.equations)) ? intentBp.equations.length : 0;
+  const jsonText = intentBp ? JSON.stringify(intentBp, null, 2) : '';
+  const card = el(`<div class="rcard"><h4>🧭 Research Plan Ready <span class="badge-optimal">${esc((feas && feas.verdict) || 'OPTIMAL_DIRECT')}</span></h4><div class="rcard-sub"><strong>${esc((bp && bp.title) || originalText)}</strong> · ${eqCount} equation(s) · Symbols: ${esc(syms)}</div>${jsonText ? '<textarea class="rcard-ta" id="intent-bp-editor"></textarea>' : ''}<div class="row"><button class="btn-primary" id="btn-approve-intent">▶ Approve & Run</button><button class="btn" id="btn-cancel-intent">Cancel</button></div></div>`);
+  chat.appendChild(card);
+  const ta = card.querySelector('#intent-bp-editor');
+  if (ta) ta.value = jsonText;
+  card.querySelector('#btn-cancel-intent').onclick = () => card.remove();
+  card.querySelector('#btn-approve-intent').onclick = async () => {
+    const body = {action: 'approve_plan'};
+    if (ta && ta.value.trim() && ta.value.trim() !== jsonText.trim()) {
+      try { body.intent_blueprint = JSON.parse(ta.value); } catch (err) { addMsg('system', 'Invalid IntentBlueprint JSON: ' + err); return; }
+    }
+    try {
+      const res = await api('/api/v1/research/action', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      card.querySelector('#btn-approve-intent').disabled = true;
+      addMsg('system', '▶ Approved plan — running (run_uid=' + (res.run_uid || '') + ')');
+      if (typeof openResearchStream === 'function') openResearchStream(res.run_uid);
+    } catch (err) {
+      addMsg('system', 'Approve failed: ' + err);
+    }
+  };
+  scrollChat();
 }
 function finishResearch(verdict) {
   if (researchSource) { researchSource.close(); researchSource = null; }
@@ -1982,7 +1840,7 @@ input.addEventListener('keydown', (e) => {
     if (researchMode) sendResearch(); else sendCopilot();
   }
 });
-function downloadWorkspace() { window.location = '/api/export/workspace_zip'; }
+function downloadWorkspace() { window.location = '/api/v1/workspace/export-zip'; }
 /* ---- settings modal ---- */
 const KEY_PLACEHOLDERS = {
   gemini: 'Gemini API key (AIza…)',

@@ -85,11 +85,9 @@ def test_single_zip_writer_authority() -> None:
 def test_single_si_vector_authority() -> None:
     """SI dimension tuple literals are allowed ONLY in invar_agent/ir/units.py (T2)."""
     allowed = (PKG_ROOT / "ir" / "units.py").resolve()
-    # builder/ingestion/vault_adapter.py is migrated to v2 from_sci_ir in Sprint 2; remove exemption in S2.1.
-    sprint2_pending = (PKG_ROOT / "builder" / "ingestion" / "vault_adapter.py").resolve()
     violations: List[str] = []
     for path in sorted(PKG_ROOT.rglob("*.py")):
-        if "__pycache__" in path.parts or path.resolve() in (allowed, sprint2_pending):
+        if "__pycache__" in path.parts or path.resolve() == allowed:
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for m in SI_TUPLE_RE.finditer(text):

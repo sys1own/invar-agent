@@ -312,34 +312,15 @@ def test_playwright_5_builder_ui_e2e(live_ui_server: tuple[str, Path]) -> None:
             assert any(n.endswith("build_receipt.json") for n in names), f"Missing build_receipt.json in {names}"
 
 
-def test_playwright_6_terminal_echo(live_ui_server: tuple[str, Path]) -> None:
-    """Gate 6: Terminal executes `echo x` and prints `x`."""
+def test_playwright_6_terminal_removed_and_builder_ingest_wired(live_ui_server: tuple[str, Path]) -> None:
+    """Gate 6: Legacy terminal drawer is removed and Builder chat routes to /api/v1/builder/ingest."""
     base_url, _ = live_ui_server
     with _browser() as browser:
         page = browser.new_page()
         page.goto(base_url, wait_until="domcontentloaded")
-        # Open terminal drawer tab and verify WebSocket executes echo with CR
-        page.evaluate("switchDrawerTab('terminal')")
-        output = page.evaluate("""async () => {
-            const wsUrl = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/api/v1/terminal/ws';
-            return await new Promise((resolve, reject) => {
-                const ws = new WebSocket(wsUrl);
-                let buf = '';
-                const timer = setTimeout(() => { ws.close(); resolve(buf); }, 6000);
-                ws.onopen = () => {
-                    ws.send('echo PW_TERM_MARKER_99\\r');
-                };
-                ws.onmessage = (ev) => {
-                    buf += ev.data;
-                    const lines = buf.replace(/\\r/g, '\\n').split('\\n').map(s => s.trim());
-                    if (lines.includes('PW_TERM_MARKER_99')) {
-                        clearTimeout(timer);
-                        ws.close();
-                        resolve(buf);
-                    }
-                };
-                ws.onerror = (err) => { clearTimeout(timer); reject(String(err)); };
-            });
-        }""")
-        lines = [ln.strip() for ln in output.replace("\r", "\n").splitlines() if ln.strip()]
-        assert "PW_TERM_MARKER_99" in lines, f"Expected PW_TERM_MARKER_99 in terminal output lines: {lines!r}"
+        assert page.locator("#tab-terminal").count() == 0
+        assert page.locator('[data-tab="terminal"]').count() == 0
+        html = page.content()
+        assert "/api/v1/builder/ingest" in html
+        assert "/api/copilot/" not in html
+        assert "/api/v1/terminal/ws" not in html

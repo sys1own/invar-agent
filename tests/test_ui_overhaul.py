@@ -91,7 +91,7 @@ async def test_state_machine_persists_report_and_emits_completed(tmp_path):
     state = ResearchRunState(blueprint=bp)
     state.status = "VERIFIED"
     state.results = [_result()]
-    await machine._emit_report(state)
+    await machine._seal(state, {})
 
     # Reports are archived exclusively into the Research Vault now; the
     # software root stays clean. The blueprint id is slugified by the schema.

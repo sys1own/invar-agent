@@ -35,7 +35,7 @@ def test_plan_clarification_returns_200(tmp_path: Path) -> None:
     )
     fake_outcome = {"feasibility": clarification, "blueprint": None, "source": "feasibility_gate"}
 
-    with patch("invar_agent.server.generate_plan_with_feasibility", new=AsyncMock(return_value=fake_outcome)):
+    with patch("invar_agent.server.plan_research", new=AsyncMock(return_value=fake_outcome)):
         with TestClient(app) as client:
             resp = client.post(
                 "/api/v1/research/plan",
