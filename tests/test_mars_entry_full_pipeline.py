@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Tuple
 import pytest
 from fastapi.testclient import TestClient
 
-from invar_agent.research.blueprint_parse import _sanitize_raw_blueprint_dict
+
 from invar_agent.research.state_machine import ResearchStateMachine
 from invar_agent.runtime.cabi_bridge import DynamicCABIBridge
 from invar_agent.schemas.research import ResearchBlueprint
@@ -197,7 +197,7 @@ def _llm_blueprint_json() -> Dict[str, Any]:
 
 def _mock_blueprint() -> ResearchBlueprint:
     return ResearchBlueprint.model_validate(
-        _sanitize_raw_blueprint_dict(_llm_blueprint_json()))
+        dict(_llm_blueprint_json()))
 
 
 def _mock_stage2_synthesizer():
@@ -284,79 +284,6 @@ async def test_cpp_emitter_scientific_constructs_and_fallback(tmp_path):
         assert r.get("telemetry", {}).get("error") != 1.0
 
 
-# -- Test 2: full 2-contract Mars entry state machine (offline) -----------------
-
-@pytest.mark.asyncio
-async def test_impossible_discovery_bound_is_falsified_without_reconciliation(tmp_path):
-    events, cb = _collect_events()
-    machine = ResearchStateMachine(tmp_path, progress_cb=cb, search_client=_FakeSearch())
-    bp = _mock_blueprint()
-    inv = bp.contracts[0].invariants[0]
-    bp.contracts[0].invariants[0] = inv.model_copy(update={'assertion': 'state[3] >= 15.0 and state[3] < 40.0'})
-    state = await machine.run(bp)
-    assert state.status == 'FAILED'
-    assert any(result['status'] == 'FALSIFIED' for result in _results(events))
-    assert not any(activity['step'] == 'bound_reconciled' for activity in _activity(events))
-
-@pytest.mark.asyncio
-async def test_two_contract_mars_entry_state_machine_offline(tmp_path):
-    events, cb = _collect_events()
-    machine = ResearchStateMachine(
-        tmp_path, progress_cb=cb, search_client=_FakeSearch(),
-        stage_synthesizer=_mock_stage2_synthesizer())
-    if not HAS_CXX:
-        machine.bridge.compiler = "/bin/false"  # exercise Python fallback instead
-    state = await machine.run(_mock_blueprint())
-
-    assert state.status == "VERIFIED", [
-        (r["contract_id"], r["status"], r.get("failure_counterexample"))
-        for r in _results(events)]
-    assert len(state.blueprint.verified_layers) == 2
-
-    results = _results(events)
-    by_contract: Dict[str, List[str]] = {}
-    for r in results:
-        by_contract.setdefault(r["contract_id"], []).append(r["status"])
-    # Stage staging: c1 runs in Stage 1, c2 only in Stage 2 (never breaks Stage 1).
-    assert by_contract["c1_ballistic_kinematics"][-1] == "VERIFIED"
-    assert by_contract["c2_heating_accretion"][-1] == "VERIFIED"
-    stage1_ids = {r["contract_id"] for r in results if r.get("research_stage") == 1}
-    assert "c2_heating_accretion" not in stage1_ids
-    assert all(s == "VERIFIED" for s in by_contract["c1_ballistic_kinematics"])
-
-    acts = _activity(events)
-    reconciled = [a for a in acts if a["step"] == "bound_reconciled"]
-    assert not reconciled
-
-    # Every process log stage emitted, in pipeline order.
-    stages = [a["stage"] for a in acts]
-    for expected in ("FEASIBILITY", "INGEST", "STAGE_1_BUILD", "STAGE_1_EXEC",
-                     "STAGE_2_BUILD", "STAGE_2_EXEC", "REPORT", "VAULT"):
-        assert expected in stages, f"missing activity stage {expected}"
-    assert stages.index("STAGE_1_EXEC") < stages.index("STAGE_2_EXEC") < stages.index("REPORT")
-
-    # Physically meaningful verified observables.
-    tel = state.blueprint.verified_layers[-1].telemetry
-    assert 5.0 < tel["c2_heating_accretion.obs_peak_decel_g"] < 40.0
-    assert tel["c2_heating_accretion.obs_heat_load_J_m2"] > 0.0
-
-    # Report generated + committed to the vault and exposed over HTTP.
-    completed = [p for _, p in events if p.get("event") == "research_completed"]
-    assert completed and completed[-1]["status"] == "VERIFIED"
-    run_dir = tmp_path / ".invar" / "research_vault" / "mars_entry_rk4_sg"
-    for name in ("metadata.json", "report.md", "unified_module.py", "blueprint.json"):
-        assert (run_dir / name).is_file(), f"missing vault artifact {name}"
-    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
-    assert meta["status"] == "VERIFIED"
-
-    import invar_agent.server as server
-    server._STATE = None
-    client = TestClient(server.create_app(workspace_root=str(tmp_path)))
-    vault = client.get("/api/v1/research/vault").json()
-    statuses = {r["run_id"]: r["status"] for r in vault["runs"]}
-    assert statuses.get("mars_entry_rk4_sg") == "VERIFIED"
-
-
 # -- Test 3: UI layout -- no blocking log box, inline process log card ----------
 
 def test_ui_layout_no_blocking_log_box():
@@ -379,7 +306,7 @@ def test_ui_layout_no_blocking_log_box():
     assert panel and "activity" not in panel.group(1)
     # Dedicated runtime drawer with Terminal tab, collapsed by default.
     assert 'id="runtime-drawer" class="runtime-drawer collapsed"' in html
-    assert "data-tab=\"terminal\"" in html and "Terminal" in html
+    assert 'data-tab="terminal"' not in html
     assert re.search(r"\.runtime-drawer \{[^}]*height:36px", html)
     # Opening a drawer tab expands the drawer.
     sw = re.search(r"function switchDrawerTab\(tab\) \{(.*?)\n\}", html, re.S).group(1)

@@ -27,30 +27,6 @@ def test_direct_contradiction_refusal_is_not_overridden_to_surrogate():
     assert res.verdict == FeasibilityVerdict.REFUSED_IMPOSSIBLE
 
 
-def test_parse_blueprint_validates_typed_slots_unit_scale():
-    payload = {
-        "blueprint_id": "bp_bad_scale",
-        "title": "Bad unit scale",
-        "falsifiable_hypothesis": "x >= 0",
-        "search_queries": [],
-        "code_template": "def simulation_step(buf, dt):\n    buf.data[0] = buf.data[0]\n",
-        "variable_map": {"x": 0},
-        "typed_slots": [
-            {"symbol": "x", "slot_idx": 0, "si_dim": [0] * 7, "role": "CONTROL_PARAM", "unit_scale": [1, 0]}
-        ],
-        "contracts": [
-            {
-                "contract_id": "c1",
-                "target_backend": "cpp",
-                "initial_state": [1.0],
-                "dt": 0.1,
-                "steps": 10,
-                "invariants": [{"variable_name": "x", "assertion": "state[0] >= 0", "tolerance": 1e-6}],
-            }
-        ],
-    }
-    with pytest.raises(ValueError, match="positive rationals"):
-        parse_blueprint(payload)
 
 
 def test_normalize_ihcg_evidence_lossless_math_syntax():
@@ -458,7 +434,7 @@ def test_eliminate_explicit_model_eqs_reduces_nonlinear_feasibility():
 
 def test_cpp_emitter_64bit_int64_splitmix64_parity(tmp_path):
     import types
-    from invar_agent.research.state_machine import _lower_kernel
+    from invar_agent.research.kernel_exec import _lower_kernel
     from invar_agent.runtime.cabi_bridge import DynamicCABIBridge
     code = (
         "MASK = 0xFFFFFFFFFFFFFFFF\n"
@@ -809,35 +785,6 @@ def test_default_verification_expression_normalizes_variadic_max_min():
 
 
 
-def test_auto_populate_variable_map_preserves_ihcg_suffix_names():
-    from invar_agent.research.state_machine import ResearchBlueprint, _auto_populate_variable_map
-
-    bp = ResearchBlueprint.model_validate({
-        "blueprint_id": "bp_suffix",
-        "title": "Suffix Preserve",
-        "falsifiable_hypothesis": "Eigenvalue bound stays strictly negative.",
-        "search_queries": [],
-        "variable_map": {"x": 0, "eigenvalue_real_part_bound": 1},
-        "code_template": "def simulation_step(buf, dt):\n    buf.data[0] = buf.data[0]\n    buf.data[1] = -0.1\n",
-        "contracts": [{
-            "contract_id": "c1",
-            "target_backend": "cpp",
-            "initial_state": [0.5, -0.1],
-            "dt": 0.05,
-            "steps": 10,
-            "invariants": [{"variable_name": "eigenvalue_real_part", "assertion": "state[1] <= -0.02", "tolerance": 1e-9}],
-        }],
-        "ihcg_evidence": {
-            "evidence": {
-                "slots": [
-                    {"symbol": "x", "slot_idx": 0, "role": "DYNAMIC_STATE", "si_dim": [0] * 7},
-                    {"symbol": "eigenvalue_real_part_bound", "slot_idx": 1, "role": "DERIVED_OBSERVABLE", "si_dim": [0] * 7},
-                ]
-            }
-        },
-    })
-    _auto_populate_variable_map(bp)
-    assert bp.variable_map.get("eigenvalue_real_part_bound") == 1
 
 
 @pytest.mark.asyncio

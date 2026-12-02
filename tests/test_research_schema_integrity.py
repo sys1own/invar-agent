@@ -11,13 +11,11 @@ from invar_agent.research.extractor import (
     QuantitativeInsightExtractor, classify_macro_scientific_domains,
     extract_parameters_from_text, normalize_to_si,
 )
-from invar_agent.research.blueprint_parse import apply_concept_bucket_remap, canonicalize_contract_dicts
 from invar_agent.research.report import build_research_report, extract_observables
 from invar_agent.research.search import LiteratureSearchClient, _channels_for_prompt
 from invar_agent.research.slot_schema import canonical_variable_map, validate_contract_slots, validate_slot_writes
-from invar_agent.research.state_machine import (
-    ResearchStateMachine, _BufView, _auto_populate_variable_map, v9_transpiler_violations,
-)
+from invar_agent.research.state_machine import ResearchStateMachine
+from invar_agent.research.kernel_exec import _BufView, v9_transpiler_violations
 from invar_agent.runtime.cabi_bridge import DynamicCABIBridge
 from invar_agent.schemas.research import ResearchBlueprint, SimulationResult, VerificationContract
 from invar_agent.transpiler.emitters.cpp_emitter import CppEmitter
@@ -34,34 +32,8 @@ from invar_agent.transpiler.frontend import python_source_to_uast
 
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('failure', ["PreWrite_Guard python_smoke: AttributeError: '_BufView' object has no attribute 'bad'", "PreWrite_Guard python_smoke: NameError: name 'missing' is not defined"])
-async def test_structural_healing_bypasses_bound_conditioning(tmp_path, monkeypatch, failure):
-    prompts = []
-    async def llm(prompt):
-        prompts.append(prompt)
-        return json.dumps({'code': 'def simulation_step(buf, dt):\n    buf.data[0] = dt\n'})
-    async def forbidden(*args, **kwargs):
-        raise AssertionError('Numerical directive routing must not execute')
-    monkeypatch.setattr('invar_agent.research.state_machine.request_healing_directives', forbidden)
-    machine = ResearchStateMachine(tmp_path, llm_fast=llm)
-    out = await machine._heal_and_refine(stage=1, round_idx=1, objective='repair', contracts=[], failure=failure,
-                                         candidate_code='def simulation_step(buf, dt):\n    buf.data[0] = buf.bad + missing\n')
-    assert out['applied_ops'] == ['STRUCTURAL_API_REPAIR']
-    assert len(prompts) == 1
-    assert failure in prompts[0] and '2: ' in prompts[0] and 'ONLY buf.data[i] and buf.size' in prompts[0]
 
 
-@pytest.mark.asyncio
-async def test_structural_repair_rejects_unresolved_symbol_without_retry(tmp_path):
-    async def llm(prompt):
-        return json.dumps({'code': 'def simulation_step(buf, dt):\n    buf.data[0] = missing + 1.0\n'})
-    out = await ResearchStateMachine(tmp_path, llm_fast=llm)._heal_and_refine(
-        stage=1, round_idx=1, objective='repair', contracts=[],
-        failure="PreWrite_Guard: NameError: name 'missing' is not defined",
-        candidate_code='def simulation_step(buf, dt):\n    buf.data[0] = missing\n')
-    assert out['terminated'] and not out['applied_ops']
-    assert 'Unresolved offending symbol missing' in out['failure']
 
 
 def pool_contracts():
@@ -74,18 +46,6 @@ def pool_contracts():
     ]}]
 
 
-def test_distinct_pools_and_canonical_variable_map():
-    contracts, vm, _ = canonicalize_contract_dicts(pool_contracts())
-    validate_contract_slots(contracts)
-    mapping = canonical_variable_map(contracts, vm)
-    assert len(mapping) == len(set(mapping.values())) == 9
-    assert {mapping[name] for name in ['a', 'b', 'c', 'd', 'e']} == {2, 3, 4, 5, 6}
-    bp = ResearchBlueprint(blueprint_id='pools', title='Two coupled pools', falsifiable_hypothesis='Conserved pools',
-                           search_queries=[], code_template='def simulation_step(buf, dt):\n    pass\n',
-                           contracts=[VerificationContract.model_validate(c) for c in contracts])
-    _auto_populate_variable_map(bp)
-    assert bp.variable_map and set(bp.slot_roles) == set(bp.variable_map)
-    assert canonical_variable_map([], {'C_m': 0}) == {'C_m': 0}
 
 
 @pytest.mark.parametrize('invariants', [
@@ -98,9 +58,6 @@ def test_semantic_slot_errors_precede_smt(invariants):
         validate_contract_slots([{'invariants': invariants}])
 
 
-def test_remap_cannot_make_duplicate_conservation_operands():
-    with pytest.raises(ValueError, match='merge distinct operands'):
-        apply_concept_bucket_remap(pool_contracts(), {6: 5})
 
 
 
@@ -160,32 +117,6 @@ def test_alias_indices_and_extrema_collisions_are_rejected(invariants):
         validate_contract_slots([{'invariants': invariants}])
 
 
-@pytest.mark.asyncio
-async def test_search_source_diagnostics_and_original_context_survive_sse(tmp_path):
-    class Search:
-        offline = False
-        last_query_meta = {'by_source': {'europe_pmc': {'count': 0, 'error': 'TimeoutError'}},
-                           'arxiv_categories': ['q-bio.*']}
-
-        def search(self, query, limit, sources, context):
-            assert 'membrane physiology electrochemistry' in context
-            return []
-
-    events = []
-
-    async def callback(channel, data):
-        events.append(data)
-
-    machine = ResearchStateMachine(tmp_path, progress_cb=callback, search_client=Search())
-    machine.blueprint = ResearchBlueprint(blueprint_id='probe', title='Probe', falsifiable_hypothesis='H',
-        search_queries=[],
-        research_prompt='membrane physiology electrochemistry', code_template='def simulation_step(buf, dt):\n    pass\n',
-        contracts=[VerificationContract(contract_id='c', target_backend='cpp',
-            invariants=[{'variable_name': 'x', 'assertion': 'state[0] >= 0'}])])
-    assert await machine._literature_search(['generic model'], {}) == []
-    done = next(event for event in events if event.get('event') == 'query_done')
-    assert done['by_source']['europe_pmc']['error'] == 'TimeoutError'
-    assert done['arxiv_categories'] == ['q-bio.*']
 
 
 def test_report_only_verified_finite_mapped_observables():

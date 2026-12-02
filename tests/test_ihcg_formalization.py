@@ -54,16 +54,6 @@ def test_empty_evidence_fails_precisely(raw):
 
 
 
-def replay_cases():
-    root = Path(__file__).parent/'fixtures'
-    run2 = json.loads((root/'live_carnot_shbt_raw_plans.json').read_text(encoding="utf-8"))
-    run2['seir'] = json.loads((root/'live_seir_raw_plans.json').read_text(encoding="utf-8"))
-    run3 = json.loads((root/'live_run3_raw_plans.json').read_text(encoding="utf-8"))
-    return [(run,name,index,item['prompt'],response) for run,data in [(2,run2),(3,run3)] for name,item in data.items() for index,response in enumerate(item['responses'])]
-
-
-
-
 @pytest.mark.parametrize('diagnostics',[{}, {'validation_attempts':[{'attempt':1,'error':'invalid expression'}]}])
 def test_incomplete_receipts_bind_diagnostics_and_accept_legacy_certificates(diagnostics):
     certificate = incomplete_certificate('diagnostic-run','claim','PLANNING_VALIDATION_FAILED',diagnostics=diagnostics)
@@ -78,11 +68,6 @@ def test_incomplete_receipts_bind_diagnostics_and_accept_legacy_certificates(dia
     assert parse_run_certificate(legacy).diagnostics == {}
 
 
-
-
-
-
-RUN4 = json.loads((Path(__file__).parent/'fixtures'/'live_run4_raw_plans.json').read_text(encoding="utf-8"))
 
 
 

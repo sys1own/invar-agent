@@ -74,7 +74,7 @@ def test_plan_endpoint_persists_telemetry_on_refusal(tmp_path: Path):
             "invar_agent.research.search.retrieve_before_sealing",
             new=AsyncMock(return_value=([], "deadbeef" * 8, "EMPTY")),
         ),
-        patch("invar_agent.server.generate_plan_with_feasibility", side_effect=fake_plan),
+        patch("invar_agent.server.plan_research", side_effect=fake_plan),
     ):
         client = TestClient(app)
         resp = client.post("/api/v1/research/plan", json={"question": "Perpetual motion"})

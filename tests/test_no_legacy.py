@@ -39,6 +39,9 @@ def _iter_source_files() -> List[Path]:
             if "__pycache__" in p.parts:
                 continue
             files.append(p)
+    readme = REPO_ROOT / "README.md"
+    if readme.is_file():
+        files.append(readme)
     return files
 
 

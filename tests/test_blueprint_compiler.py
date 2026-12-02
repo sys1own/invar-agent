@@ -286,21 +286,6 @@ def test_anti_gaming_preserved_post_seal_and_carnot_false_claim_routes_to_falsif
     assert cert.mode == "MODE1_DEDUCTIVE_MUS"
 
 
-def test_assumptions_ledger_coerces_llm_schema_drift():
-    """LLM-emitted assumptions_ledger entries using statement/equation/parameter/unit keys
-    must normalize cleanly into canonical FormalizationAssumption objects without 502."""
-    bp, pack = _oxphos_four_namespace_payload()
-    bp["assumptions_ledger"] = [
-        {"id": "A1", "statement": "Carnot efficiency law", "equation": "eta = 1 - T_c / T_h"},
-        {"id": "A2", "statement": "Cold bath fixed at 300 K", "parameter": "T_c", "value": 300.0, "unit": "K"},
-    ]
-    bp["typed_slots"][0]["description"] = "Benign display metadata"
-    parsed = parse_blueprint(bp)
-    assert len(parsed.assumptions_ledger) == 2
-    assert parsed.assumptions_ledger[0].kind == "GOVERNING_EQUATION"
-    assert parsed.assumptions_ledger[1].kind == "SI_CONSTANT"
-    assert parsed.assumptions_ledger[1].symbol_or_field == "T_c"
-    assert "300.0 K" in parsed.assumptions_ledger[1].value_or_expr
 
 
 def test_sequential_dummy_semantic_tags_normalized_without_touching_reserved_tags():

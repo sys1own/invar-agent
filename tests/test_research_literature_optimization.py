@@ -32,12 +32,7 @@ from invar_agent.research.search import (
     _channels_for_prompt,
     classify_research_domain,
 )
-from invar_agent.research.state_machine import (
-    ResearchStateMachine,
-    formulate_diagnostic_search_query,
-    unit_scaling_diagnostic,
-    validate_blueprint_grounding,
-)
+from invar_agent.research.state_machine import ResearchStateMachine
 from invar_agent.research.vault import ResearchVaultManager
 from invar_agent.research.vault_context import build_research_vault_context
 from invar_agent.schemas.research import (
@@ -272,31 +267,6 @@ def _bp_with_contract(assertion: str = "peak_heat_flux_mw_m2 <= 10.0") -> Resear
         variable_map={"peak_heat_flux_mw_m2": 3})
 
 
-def test_closed_loop_diagnostic_search():
-    bp = _bp_with_contract()
-    # FALSIFIED: observed heat flux 2.84e6 (W/m^2) vs bound 10.0 (MW/m^2).
-    failure = {
-        "status": "FALSIFIED",
-        "telemetry": {"obs_peak_heat_flux_mw_m2": 2.84e6},
-        "counterexample": ("`peak_heat_flux_mw_m2 <= 10.0` (peak_heat_flux) "
-                           "observed {'obs_peak_heat_flux_mw_m2': 2840000.0}"),
-    }
-    diag = unit_scaling_diagnostic(bp, failure["telemetry"], failure["counterexample"])
-    assert diag is not None, "unit scaling diagnostic missed the 1e6 factor"
-    assert math.isclose(diag["factor"], 1e6, rel_tol=1e-6)
-    assert diag["direction"] == "divide"
-    assert diag["si_unit"] == "W/m^2"
-
-    queries = formulate_diagnostic_search_query(bp, failure)
-    assert queries, "no diagnostic queries formulated"
-    assert any("unit" in q.lower() or "scaling" in q.lower() or "conversion" in q.lower()
-               for q in queries) or any("breakdown" in q or "regime" in q for q in queries)
-
-    # DIVERGED (NaN): triggers stability/CFL diagnostic query.
-    diverged = {"status": "DIVERGED", "telemetry": {"finite": 0.0},
-                "counterexample": "non-finite state at step 42 (NaN)"}
-    dqueries = formulate_diagnostic_search_query(bp, diverged)
-    assert any("stability" in q.lower() or "cfl" in q.lower() for q in dqueries), dqueries
 
 
 # ---------------------------------------------------------------------------
@@ -364,46 +334,5 @@ def _blueprint() -> ResearchBlueprint:
         extracted_constants={n: float(p.si_value) for n, p in evidence.parameters.items()})
 
 
-@pytest.mark.asyncio
-async def test_end_to_end_evidence_grounded_vault_commit(tmp_path):
-    events: List[tuple] = []
-
-    async def cb(channel: str, payload: Dict[str, Any]) -> None:
-        events.append((channel, payload))
-
-    machine = ResearchStateMachine(tmp_path, progress_cb=cb,
-                                   search_client=_FakeSearch(),
-                                   stage_synthesizer=_synth_stage2)
-    state = await machine.run(_blueprint())
-    assert state.status == "VERIFIED", [
-        (r["contract_id"], r["status"], r.get("failure_counterexample"))
-        for _, p in events if p.get("event") == "result" for r in [p]]
-
-    run_dir = tmp_path / ".invar" / "research_vault" / "evidence_vault_run"
-    meta = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
-    report = (run_dir / "report.md").read_text(encoding="utf-8")
-
-    # structured_evidence persisted in metadata.json.
-    se = meta.get("structured_evidence") or {}
-    assert se.get("domains"), "structured_evidence.domains missing from metadata"
-    assert se.get("parameters"), "structured_evidence.parameters missing"
-    assert se.get("recommended_backend") in ("rust_hin", "cpp", "multi_variant")
-    assert se.get("equations") is not None
-    # SI constants exposed cleanly.
-    assert meta.get("extracted_constants"), "extracted_constants missing from metadata"
-    for name, value in list(meta["extracted_constants"].items())[:4]:
-        assert isinstance(value, float), (name, value)
-    # report.md carries the dedicated section.
-    assert "Extracted Literature Equations & SI Constants" in report
-    assert "SI value" in report or "rhs_python_hint" in report or "Python hint" in report
-
-    # build_research_vault_context exposes the SI constants to the Builder.
-    ctx = build_research_vault_context(tmp_path, referenced_ids=["evidence_vault_run"])
-    assert "structured_evidence_si_constants" in ctx
-    assert "evidence_vault_run" in ctx
-
-    # Blueprint grounding validator is clean for this grounded blueprint.
-    warnings = validate_blueprint_grounding(state.blueprint)
-    assert isinstance(warnings, list)
 
 

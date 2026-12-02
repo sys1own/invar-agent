@@ -5,12 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from invar_agent.research.blueprint_parse import _reconcile_time_horizon
 from invar_agent.research.scientific_integrity import (
     output_dataflow, physical_projection_contracts, validate_observables, validate_protocol, validate_variant_schemes,
     prove_nonnegative, _bounded_nonnegative_proof, observed_roundoff_scales,
 )
-from invar_agent.research.state_machine import _BufView, _eval_invariant, _guard_contract_initial_state
+from invar_agent.research.kernel_exec import _BufView, _eval_invariant
 from invar_agent.schemas.research import VerificationContract
 from invar_agent.runtime.research_reference import ReferenceError, _safe_namespace
 
@@ -22,11 +21,6 @@ def contract(assertion='state[0] >= 0', **kwargs):
 
 
 
-def test_initial_conditions_are_not_seeded_or_projected_to_outcome_bounds():
-    c = VerificationContract.model_validate({**contract('state[1] >= 0.78'), 'initial_state': [0.0, 0.0, 0.5]})
-    initial, warnings = _guard_contract_initial_state('def simulation_step(buf, dt):\n    buf.data[0] = buf.data[0] + dt\n', c)
-    assert initial[:3] == c.initial_state
-    assert warnings and 'NEVER assigned' in warnings[0]
 
 
 @pytest.mark.parametrize('source', [
@@ -48,27 +42,8 @@ def test_computed_boolean_outcome_and_empty_contracts():
     validate_observables('def simulation_step(buf, dt):\n    pass\n', [], {}, {})
 
 
-def test_seconds_horizon_overrides_hallucinated_duration_and_preserves_grid():
-    bp = {'code_template': '', 'contracts': [dict(dt=0.5, steps=1800)]}
-    result = _reconcile_time_horizon(bp, 'Simulate a 600 s time-phased protocol.')
-    assert result['contracts'][0] == {'dt': 0.5, 'steps': 1200}
-    assert bp['contracts'][0]['steps'] == 1800
-    assert _reconcile_time_horizon(bp, 'No stated horizon.') is bp
-    assert _reconcile_time_horizon(bp, 'Simulate a 600-second protocol.') == result
 
 
-@pytest.mark.parametrize('switch,valid', [(0.5, True), (1.0, False), (2.0, False)])
-def test_all_time_phases_must_execute_inside_horizon(switch, valid):
-    code = f'def simulation_step(buf, dt):\n    t = buf.data[0]\n    rate = 1.0\n    if t < {switch}:\n        rate = 0.2\n    buf.data[1] = buf.data[1] + dt * rate\n    buf.data[0] = t + dt\n'
-    c = contract()
-    c['initial_state'] = [0., 0., 0.]
-    if valid:
-        coverage = validate_protocol(code, c, 'Simulate a phased protocol.')
-        assert coverage and all(min(counts.values()) > 0 for counts in coverage.values())
-    else:
-        with pytest.raises(ValueError, match='unreachable protocol phases'):
-            validate_protocol(code, c, 'Simulate a phased protocol.')
-    assert validate_protocol(code, c, 'A stationary experiment.') == {}
 
 
 def test_relabelled_euler_does_not_pass_as_rk4():

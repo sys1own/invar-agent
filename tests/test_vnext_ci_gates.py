@@ -12,34 +12,7 @@ from scipy.stats import beta as scipy_beta
 from invar_agent import _native
 from invar_agent.builder.ingestion.schemas import CanonicalResearchIR as BuilderCanonicalIR
 from invar_agent.compiler.hole_verifier import verify_bespoke_hole_source
-from invar_agent.ir import (
-    AbsorbingVerdictState,
-    Archetype,
-    FrozenSymbolTable,
-    InconclusiveReasonCode,
-    IntervalBound,
-    LyapunovBudget,
-    ModelBodyDraft,
-    OdePdeConfig,
-    RawEquationDraft,
-    RawLetDraft,
-    RawObligationDraft,
-    ScientificDomain,
-    SiDimension,
-    SlotRole,
-    StagedSciIRSynthesizer,
-    SymbolDecl,
-    TotalBoundaryAdapter,
-    VerdictReceipt,
-    domain_commit_json,
-    domain_commit_raw,
-    from_macro_domain,
-    jcs_canonicalize,
-    lower_sciir_to_builder_uast,
-    scope_check_and_lower,
-    seal_sciir_ihcg,
-    to_macro_domain,
-)
+from invar_agent.ir import AbsorbingVerdictState, Archetype, FrozenSymbolTable, InconclusiveReasonCode, IntervalBound, LyapunovBudget, ModelBodyDraft, OdePdeConfig, RawEquationDraft, RawLetDraft, RawObligationDraft, ScientificDomain, SiDimension, SlotRole, SymbolDecl, TotalBoundaryAdapter, VerdictReceipt, domain_commit_json, domain_commit_raw, from_macro_domain, jcs_canonicalize, lower_sciir_to_builder_uast, scope_check_and_lower, seal_sciir_ihcg, to_macro_domain
 from invar_agent.ir.ihcg_bridge import (
     DOMAIN_EVIDENCE_RECORD,
     DOMAIN_IHCG_V1,
@@ -290,53 +263,4 @@ def test_ci_gate_builder_unification_and_macro_domain_bijection():
     assert builder_ir.ir_blake3_digest == sealed.sciir_commitment_blake3
 
 
-def test_ci_gate_pass2_structural_normalization_for_non_ode_and_zero_tol():
-    table = FrozenSymbolTable(
-        ir_id="carnot_sweep",
-        archetype=Archetype.PARAM_SWEEP,
-        domain=ScientificDomain.PHYSICS_THERMO,
-        symbols=[
-            SymbolDecl(
-                name="T_C",
-                role=SlotRole.CONTROL_PARAM,
-                initial_or_default=300.0,
-                domain=IntervalBound(lo=250.0, hi=350.0),
-            ),
-            SymbolDecl(name="T_H", role=SlotRole.CONSTANT, initial_or_default=600.0),
-            SymbolDecl(name="eta", role=SlotRole.DERIVED_OBSERVABLE),
-        ],
-    ).assign_canonical_slot_indices()
-    raw_pass2 = {
-        "rationale": "Carnot efficiency sweep",
-        "let_bindings": [],
-        "dynamics_or_residuals": [],
-        "observables": [{"target": "eta", "expr_text": "1.0 - T_C / T_H"}],
-        "obligations": [
-            {
-                "id": "ob_carnot",
-                "quantifier": "FORALL",
-                "lhs_text": "eta",
-                "comparator": ">=",
-                "rhs_text": "0.75",
-                "tolerance": 0.0,
-                "epistemic_origin": "USER_PROMPT",
-                "source_text": "eta >= 0.75",
-            }
-        ],
-        # Spurious ode_pde keys accidentally copied from exemplar into param_sweep
-        "config": {
-            "kind": "param_sweep",
-            "t_span": [0.0, 1.0],
-            "rtol": 1e-7,
-            "points_per_axis": 11,
-        },
-    }
-    norm = StagedSciIRSynthesizer._normalize_pass2_structural_fields(raw_pass2, table)
-    body = ModelBodyDraft.model_validate(norm)
-    assert body.config.kind == "param_sweep"
-    assert body.obligations[0].tolerance == 1e-9
-    out = scope_check_and_lower(table, body)
-    assert out.ok and out.sci_ir is not None
-    sweep = json.loads(_native.py_solve_sciir_sweep(out.sci_ir.to_rust_json()))
-    assert sweep["all_obligations_satisfied"] is False
 

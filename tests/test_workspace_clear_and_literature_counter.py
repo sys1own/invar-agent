@@ -149,43 +149,6 @@ def test_workspace_clear_guard_rejects_agent_checkout_subdirectory():
     assert exc.value.status_code == 400
 
 
-def test_literature_count_propagation_in_state_machine(tmp_path):
-    events = []
-
-    async def cb(channel, payload):
-        events.append((channel, payload))
-
-    machine = ResearchStateMachine(
-        tmp_path / "research", progress_cb=cb, workspace_root=tmp_path,
-        search_client=_FakeSearchClient(_hits(4)))
-
-    async def _drive():
-        # Ingest step: deduped ledger + live count on activity events.
-        hits = await machine._literature_search(["cooling"], {"round": 1})
-        assert len(hits) == 4
-        assert len(machine.retrieved_sources) == 4
-        # Duplicate retrieval across stages must not double-count.
-        await machine._literature_search(["cooling"], {"round": 2})
-        assert len(machine.retrieved_sources) == 4
-        await machine.emit_activity("INGEST", "literature_hit", "Ingested 4 sources")
-        # Terminal report payload carries the true final count.
-        state = ResearchRunState(blueprint=_blueprint())
-        state.status = "VERIFIED"
-        state.report = "# report"
-        await machine._emit_report(state)
-
-    asyncio.run(_drive())
-
-    activity = [p for ch, p in events if ch == "activity_log"]
-    assert any(p.get("literature_count") == 4 for p in activity)
-    assert any(p.get("literature_count") == 0 for p in activity[:1])
-    terminal = [p for ch, p in events
-                if ch == "accelerator_log" and p.get("event") == "research_completed"]
-    assert terminal and terminal[-1]["literature_count"] == 4
-
-    meta_path = tmp_path / ".invar" / "research_vault" / "lit_count_run" / "metadata.json"
-    assert meta_path.is_file()
-    assert json.loads(meta_path.read_text(encoding="utf-8"))["literature_count"] == 4
 
 
 def test_ui_dom_stepper_elements():

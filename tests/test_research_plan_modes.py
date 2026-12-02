@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from invar_agent.research.blueprint_parse import normalize_blueprint_payload, parse_blueprint
+from invar_agent.research.blueprint_parse import parse_blueprint
 from invar_agent.research.report import build_research_report, extract_observables
 from invar_agent.schemas.research import ResearchBlueprint
 from invar_agent.server import create_app
@@ -19,37 +19,6 @@ from invar_agent.server import create_app
 
 # -- schema-drift coercion ------------------------------------------------------
 
-def test_normalize_blueprint_payload_coerces_drift():
-    raw = {
-        "blueprint_id": "bp1",
-        "title": "Thermal shield surrogate",
-        "falsifiable_hypothesis": "H",
-        "code_template": "def simulation_step(buf, ctx):\n    return None\n",
-        "unknown_key": "drop me",
-        "search_queries": "single query",
-        "contracts": [{
-            "contract_id": "c1",
-            "target_backend": "bogus-backend",
-            "initial_state": [1, 2, 3],
-            "dt": "0.01",
-            "steps": "100",
-            "invariants": [{"variable_name": "x", "assertion": "x > 0", "tolerance": "1e-6"}],
-            "extra": "drop",
-        }],
-        "variable_map": {"magnetic_field_B_tesla": "4", "bad": "nan", "neg": -1},
-    }
-    out = normalize_blueprint_payload(raw)
-    assert "unknown_key" not in out
-    assert out["search_queries"] == ["single query"]
-    contract = out["contracts"][0]
-    assert contract["target_backend"] == "cpp"  # unknown backend coerced
-    assert contract["initial_state"] == [1.0, 2.0, 3.0]
-    assert contract["dt"] == 0.01 and contract["steps"] == 100
-    assert "extra" not in contract
-    # "nan" coerced away, negative index dropped, string index coerced
-    assert out["variable_map"] == {"magnetic_field_B_tesla": 4}
-    bp = parse_blueprint(out)
-    assert isinstance(bp, ResearchBlueprint)
 
 
 # -- combined feasibility + blueprint (single call) ----------------------------
@@ -191,22 +160,17 @@ def test_plan_endpoint_never_returns_kdv_stub_when_llm_fails(client, monkeypatch
     assert state is not None
     state.api_key = "sk-fake"
 
-    async def _boom(state_arg, question):  # noqa: ANN001
-        raise RuntimeError("upstream exploded")
+    def _boom_factory(state_arg):  # noqa: ANN001
+        async def _call(*_a, **_kw):
+            raise RuntimeError("upstream exploded")
+        return _call
 
-    monkeypatch.setattr(server, "_plan_llm_callable", _boom)
+    monkeypatch.setattr(server, "_nl_llm_callable", _boom_factory)
     resp = client.post("/api/v1/research/plan", json={"question": "quantify drag"})
     assert resp.status_code == 502
     assert "kdv_soliton_scaling" not in resp.text
 
 
-def test_plan_endpoint_offline_fallback_stub(client):
-    """No key -> explicit offline unit-test mode may use the deterministic stub."""
-    resp = client.post("/api/v1/research/plan", json={"question": "quantify drag"})
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["blueprint"]["blueprint_id"] == "kdv_soliton_scaling"
-    assert data["source"] == "fallback"
 
 
 # -- robust JSON extraction (Task: plan-prompt 502 fix) ---------------------------
@@ -276,10 +240,12 @@ def test_run_endpoint_prior_feasibility_reaches_llm(client, monkeypatch):
     assert state is not None
     state.api_key = "sk-fake"
 
-    async def _boom(state_arg, question, max_tokens=8192):  # noqa: ANN001
-        raise RuntimeError("upstream exploded")
+    def _boom_factory(state_arg):  # noqa: ANN001
+        async def _call(*_a, **_kw):
+            raise RuntimeError("upstream exploded")
+        return _call
 
-    monkeypatch.setattr(server, "_plan_llm_callable", _boom)
+    monkeypatch.setattr(server, "_nl_llm_callable", _boom_factory)
     resp = client.post("/api/v1/research/run", json={
         "question": "perpetual motion COP = 1.25 approved expert prompt",
         "prior_feasibility": {"verdict": "OPTIMAL_DIRECT", "rationale": "approved"},

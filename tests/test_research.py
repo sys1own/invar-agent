@@ -7,12 +7,8 @@ import json
 import pytest
 
 from invar_agent.algorithms.prng import splitmix64, uniform_f64, xoshiro256plusplus_next
-from invar_agent.research.state_machine import (
-    PreWriteGuardError,
-    ResearchStateMachine,
-    _eval_invariant,
-    shacl_chiasmus_firewall,
-)
+from invar_agent.research.state_machine import ResearchStateMachine
+from invar_agent.research.kernel_exec import _eval_invariant
 from invar_agent.runtime.cabi_bridge import DynamicCABIBridge, SimulationBuffer
 from invar_agent.schemas.research import (
     InvariantConstraint,
@@ -115,22 +111,8 @@ def test_hin_emitter_arena_json():
     assert "x" in arena["outputs"]
 
 
-def test_shacl_chiasmus_firewall():
-    assert shacl_chiasmus_firewall("import os\neval('1')\n") == [
-        "forbidden import: os", "forbidden call: eval()",
-    ]
-    assert shacl_chiasmus_firewall("import math\nx = math.sqrt(2.0)\n") == []
-    assert any("unbounded" in v for v in shacl_chiasmus_firewall("while True:\n    pass\n"))
 
 
-def test_eval_invariant():
-    state = [1.0, 2.0]
-    tel = {"final_max": 3.0}
-    assert _eval_invariant("len(state) == 2", state, tel)
-    assert _eval_invariant("telemetry['final_max'] > 0.0", state, tel)
-    assert not _eval_invariant("telemetry['final_max'] < 0.0", state, tel)
-    with pytest.raises(PreWriteGuardError):
-        _eval_invariant("__import__('os')", state, tel)
 
 
 def test_dynamic_cabi_bridge_execution(tmp_path):
@@ -180,15 +162,6 @@ def test_prng_deterministic():
 
 
 
-@pytest.mark.asyncio
-async def test_state_machine_cpp_commit(tmp_path):
-    """Offline research run: cpp backend verifies the decay kernel."""
-    bp = _blueprint(DECAY_CPP_TEMPLATE, contracts=[_contract()])
-    machine = ResearchStateMachine(tmp_path)
-    state = await machine.run(bp)
-    assert state.stage == "Adjoint_Commit_or_Rollback"
-    assert state.results
-    assert state.results[0].status in ("VERIFIED", "FALSIFIED", "ERROR")
 
 
 @pytest.mark.asyncio
@@ -254,43 +227,3 @@ def test_native_healer_extraction_uses_eclass_root():
     assert repair_uast_expression(unsupported) == unsupported
 
 
-@pytest.mark.asyncio
-async def test_heal_and_refine_routes_guard_failures_to_directives(tmp_path, monkeypatch):
-    """Guard failures Tier-0 cannot fix escalate to the directive-only LLM."""
-    from invar_agent.research.state_machine import ResearchStateMachine
-
-    events = []
-
-    async def cb(channel, payload):
-        events.append((channel, payload))
-
-    directive_calls = []
-
-    async def fake_directives(llm_complete, *, objective, code, contracts, failure):
-        directive_calls.append({"objective": objective, "code": code,
-                                "contracts": contracts, "failure": failure})
-        return {"fixable": True,
-                "directives": [{"op": "INLINE_INTRINSIC", "name": "clamp"}]}
-
-    machine = ResearchStateMachine(tmp_path / "research", progress_cb=cb,
-                                   llm_planner=lambda prompt: "{}")
-    machine.workspace_root = tmp_path
-
-    import invar_agent.research.state_machine as sm
-    monkeypatch.setattr(sm, "request_healing_directives", fake_directives)
-    out = await machine._heal_and_refine(
-        stage=1, round_idx=1, objective="obj",
-        candidate_code="def simulation_step(buf, dt):\n    a, b = 1, 2\n    return None\n",
-        contracts=[], failure="PreWrite_Guard: unsupported construct: tuples")
-
-    assert len(directive_calls) == 1
-    assert directive_calls[0]["failure"].endswith(
-        "PreWrite_Guard: unsupported construct: tuples")
-    assert out["terminated"] is False
-    assert "def clamp" in out["code"]
-    heal_events = [p for c, p in events if p.get("event") == "heal"]
-    assert heal_events and heal_events[0]["tier"] == 0
-    assert heal_events[0]["applied"] is False
-    directive_events = [p for c, p in events
-                        if c == "activity_log" and p.get("step") == "directive_applied"]
-    assert directive_events

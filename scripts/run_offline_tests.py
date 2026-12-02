@@ -295,6 +295,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Verify exact test count partition and that every collected node reports completion.",
     )
     parser.add_argument(
+        "--gates",
+        action="store_true",
+        help="Run structural release gates (cargo test + DAG/wiring/no-legacy/byte-identity/wire-schema) before the two lanes.",
+    )
+    parser.add_argument(
         "--extra-pytest-args",
         nargs=argparse.REMAINDER,
         default=[],
@@ -303,8 +308,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     env = os.environ.copy()
-    env.pop("PYTHONUTF8", None)
+    env.pop("PYTEST_ADDOPTS", None)
+    env["PYTHONUTF8"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
+    for _tvar in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "RAYON_NUM_THREADS"):
+        env.setdefault(_tvar, "1")
     idle_limit = _idle_timeout_s()
 
     pytest_exe = str(Path(sys.executable).parent / ("pytest.exe" if os.name == "nt" else "pytest"))
@@ -317,11 +325,28 @@ def main(argv: list[str] | None = None) -> int:
     cargo_s: float | None = None
     cargo_rc = 0
 
-    if not args.pytest_only:
-        cargo_rc, cargo_s, _, cargo_to = _run_step("cargo test", ["cargo", "test"], env, idle_timeout_s=idle_limit)
+    if not args.pytest_only or args.gates:
+        cargo_rc, cargo_s, _, cargo_to = _run_step("cargo test --workspace", ["cargo", "test", "--workspace"], env, idle_timeout_s=idle_limit)
         if cargo_to or cargo_rc != 0:
             print(f"\n[FAIL] cargo test exited with {cargo_rc} after {cargo_s:.2f}s")
             return 3 if cargo_to else cargo_rc
+
+    if args.gates:
+        gate_cmd = [
+            *pytest_prefix,
+            "tests/test_import_dag.py",
+            "tests/nl/test_wiring.py",
+            "tests/test_no_legacy.py",
+            "tests/test_v2_kernel_byte_identity.py",
+            "tests/nl/test_contracts_wire.py",
+            "-q",
+            "-n",
+            "0",
+        ]
+        gate_rc, gate_s, _, gate_to = _run_step("structural gates (-n 0)", gate_cmd, env, idle_timeout_s=idle_limit)
+        if gate_to or gate_rc != 0:
+            print(f"\n[FAIL] structural gates exited with {gate_rc} after {gate_s:.2f}s")
+            return 3 if gate_to else gate_rc
 
     collected_total: list[str] | None = None
     if args.verify_partition:

@@ -1182,7 +1182,15 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
             literature_digest=plan_ctx.literature_digest,
             planner_result=outcome,
         )
-        intent_bp = (outcome.get("nl_report") or {}).get("blueprint") if isinstance(outcome.get("nl_report"), dict) else None
+        intent_bp = None
+        raw_ib_jcs = outcome.get("intent_blueprint_jcs")
+        if isinstance(raw_ib_jcs, str) and raw_ib_jcs.strip():
+            try:
+                intent_bp = json.loads(raw_ib_jcs)
+            except Exception:
+                intent_bp = None
+        if intent_bp is None and isinstance(outcome.get("nl_report"), dict):
+            intent_bp = outcome["nl_report"].get("blueprint")
         return {
             "status": "pending_approval",
             "intent_blueprint": intent_bp,

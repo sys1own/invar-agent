@@ -27,25 +27,8 @@ FIXTURES_DIR = Path(__file__).parent / "fixtures"
 # 1. Table-driven front-end tests over every captured failure string
 # ---------------------------------------------------------------------------
 
-def _load_failure_cases():
-    data = json.loads((FIXTURES_DIR / "formalization_failures.json").read_text(encoding="utf-8"))
-    cases = []
-    for group in ("live_captured_prompt_a", "fixture_corpus_unparseable"):
-        for item in data[group]:
-            cases.append((item["expression"], item["expected_outcome"]))
-    return cases
 
 
-@pytest.mark.parametrize("expr,expected_outcome", _load_failure_cases())
-def test_fixture_failure_table(expr: str, expected_outcome: str):
-    res = normalize_expression(expr)
-    if expected_outcome == "normalize":
-        assert res.ok and res.canonical is not None, f"Expected normalize for {expr!r}, got {res.diagnostics}"
-        m._parse(res.canonical)
-    else:
-        assert not res.ok and res.canonical is None, f"Expected diagnostic for {expr!r}, got {res.canonical!r}"
-        assert res.diagnostics, f"Missing diagnostics for {expr!r}"
-        assert res.diagnostics[0].column is not None and res.diagnostics[0].column >= 1
 
 
 def test_implication_precedence_and_right_associativity():

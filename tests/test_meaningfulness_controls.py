@@ -77,13 +77,11 @@ async def test_p1_seir_v_herd_immunity_boundary(tmp_path):
     safe = certificate.certified_valid_domain
     assert safe["pv"][0] > (1-1/4)/.85
     assert certificate.domain_compression_bits > 0
+    from invar_agent.builder.ingestion.archive_guard import IngestionError
     from invar_agent.builder.ingestion.vault_adapter import load_vault_bundle
-    from invar_agent.builder.ingestion.pipeline import seal_ir
-    from invar_agent.builder.research_bridge import validate_research_ir
-    bundle = load_vault_bundle(tmp_path,bp.blueprint_id)
-    seal_ir(bundle)
-    validate_research_ir(bundle)
-    assert bundle.certified_valid_domain == safe
+    with pytest.raises(IngestionError) as exc_info:
+        load_vault_bundle(tmp_path, bp.blueprint_id)
+    assert exc_info.value.code == "VAULT_PRE_V2_UNSUPPORTED"
 
 
 @pytest.mark.asyncio

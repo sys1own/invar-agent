@@ -219,6 +219,7 @@ async def test_live_lr1_and_lb1_verified_discovery_and_vault_builder() -> None:
     bp = ResearchBlueprint.model_validate(plan["blueprint"])
 
     machine = ResearchStateMachine(ws / "scratch", workspace_root=ws, nl_caller=caller)
+    machine.planner_result = plan
     state = await machine.run(bp)
     assert state.epistemic_verdict == "VERIFIED_DISCOVERY", (
         f"L-R1 expected VERIFIED_DISCOVERY, got {state.epistemic_verdict} (status={state.status}, "
@@ -265,6 +266,7 @@ async def test_live_lr2_trace2_verified_falsification_heal_zero() -> None:
     assert plan["blueprint"] is not None
     bp = ResearchBlueprint.model_validate(plan["blueprint"])
     machine = ResearchStateMachine(ws / "scratch", workspace_root=ws, nl_caller=caller)
+    machine.planner_result = plan
     state = await machine.run(bp)
     assert state.epistemic_verdict == "VERIFIED_FALSIFICATION", (
         f"L-R2 expected VERIFIED_FALSIFICATION, got {state.epistemic_verdict}"
@@ -287,6 +289,7 @@ async def test_live_lr3_trace1_compute_only_no_claim() -> None:
     assert bp.ihcg_evidence["evidence"]["claimless"] is True
     assert not getattr(bp, "shbt_federation_enabled", False)
     machine = ResearchStateMachine(ws / "scratch", workspace_root=ws, nl_caller=caller)
+    machine.planner_result = plan
     state = await machine.run(bp)
     assert state.epistemic_verdict == "COMPUTED_NO_CLAIM"
     assert not str(state.epistemic_verdict).startswith("VERIFIED_")

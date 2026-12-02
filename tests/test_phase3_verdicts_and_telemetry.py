@@ -182,4 +182,4 @@ async def test_uniqueness_falsification_after_same_model_discovery(tmp_path):
         f"Expected VERIFIED_FALSIFICATION, got {st2.epistemic_verdict} "
         f"(reason={getattr(st2.meaningfulness_certificate, 'failure_reason', None)})"
     )
-    assert st2.heal_count == 0
+    assert not hasattr(st2, "heal_count")

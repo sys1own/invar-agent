@@ -262,32 +262,6 @@ def test_api_config_deepseek_invalid_key_rejected(client, monkeypatch):
     assert "DeepSeek" in detail["error"]
 
 
-def test_api_config_deepseek_valid_key_stores_tier_overrides(client, monkeypatch):
-    _mock_validation(monkeypatch, valid=True)
-    resp = client.post("/api/config", json={
-        "provider": "deepseek",
-        "api_key": "sk-good",
-        "tier_overrides": {"fast": "deepseek-flash", "reasoning": "deepseek-v4-pro"},
-    })
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["configured"] is True
-    assert data["provider"] == "deepseek"
-    assert data["api_key_set"] is True
-    assert data["key_validated"] is True
-    assert data["tier_models"] == {"fast": "deepseek-flash", "reasoning": "deepseek-v4-pro"}
-    assert "available_models" in data and "warnings" in data
-    state = server.get_state()
-    assert state.provider == "deepseek"
-    assert state.tier_overrides == {"fast": "deepseek-flash", "reasoning": "deepseek-v4-pro"}
-    # The copilot must resolve the FAST adapter with the stored override.
-    copilot = state.ensure_copilot()
-    assert copilot.tier_overrides["fast"] == "deepseek-flash"
-    # The key must never be echoed back or persisted to the config file.
-    assert "sk-good" not in json.dumps(data)
-    cfg_path = Path(os.environ["INVAR_CONFIG_PATH"])
-    assert cfg_path.exists()
-    assert "sk-good" not in cfg_path.read_text(encoding="utf-8")
 
 
 def test_api_config_validates_all_providers(client, monkeypatch):

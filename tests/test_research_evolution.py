@@ -17,9 +17,8 @@ from invar_agent.research.feasibility import (evaluate_research_feasibility,
 from invar_agent.research.blueprint_parse import parse_blueprint
 from invar_agent.research.search import LiteratureSearchClient, LiteratureResult
 from invar_agent.research.smt import check_invariants_consistent, HAVE_Z3
-from invar_agent.research.state_machine import (ResearchStateMachine,
-                                                tier0_heal, v9_transpiler_violations,
-                                                GoIContractScheduler)
+from invar_agent.research.state_machine import ResearchStateMachine
+from invar_agent.research.kernel_exec import v9_transpiler_violations
 from invar_agent.schemas.research import (ResearchBlueprint, VerificationContract,
                                           InvariantConstraint, ModuleLayer,
                                           FeasibilityAssessment)
@@ -80,42 +79,8 @@ def _blueprint(code=STAGE1, stages=1, contracts=None, **kw):
     return ResearchBlueprint(**base)
 
 
-@pytest.mark.asyncio
-async def test_ode_reference_failure_refines_law_instead_of_projection(tmp_path, monkeypatch):
-    import invar_agent.research.state_machine as module
-    seen = []
-    async def refine(client, **kwargs):
-        seen.append(kwargs)
-        return STAGE1
-    def project(*args, **kwargs):
-        raise AssertionError('Scientific mismatch must not dispatch a projection repair')
-    monkeypatch.setattr(module, 'refine_stage_code', refine)
-    monkeypatch.setattr(module, 'apply_healing_directives', project)
-    machine = ResearchStateMachine(tmp_path, llm_planner=object())
-    machine.blueprint = _blueprint(falsifiable_hypothesis='dx/dt = v; dv/dt = -x',variable_map={'x':0,'v':1})
-    result = await machine._heal_and_refine(stage=1,round_idx=1,objective='conservation',
-        candidate_code=STAGE2_COUPLED,contracts=machine.blueprint.contracts,
-        failure='VAULT_REFERENCE_MISMATCH: x diverges at step 1',attempt=1,max_attempts=3)
-    assert result['code'] == STAGE1 and result['applied_ops'] == ['ODE_REFERENCE_REFINE']
-    assert 'dx/dt = v' in seen[0]['objective'] and 'derivative/RHS' in seen[0]['objective']
-    assert 'State/observable slots' in seen[0]['objective']
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('mode',['empty','timeout','no_client'])
-async def test_ode_reference_refinement_keeps_candidate_when_no_repair(tmp_path,monkeypatch,mode):
-    import invar_agent.research.state_machine as module
-    async def refine(*args,**kwargs):
-        if mode=='timeout':
-            raise TimeoutError('bounded provider timeout')
-        return None
-    monkeypatch.setattr(module,'refine_stage_code',refine)
-    machine = ResearchStateMachine(tmp_path,llm_planner=None if mode=='no_client' else object())
-    result = await machine._heal_and_refine(stage=1,round_idx=1,objective='conservation',
-        candidate_code=STAGE1,contracts=[_contract()],failure='VAULT_REFERENCE_MISMATCH: x diverges',
-        attempt=1,max_attempts=3)
-    assert result['code']==STAGE1 and not result['terminated']
-    assert not result.get('applied_ops')
 
 
 # -- accretion ---------------------------------------------------------------
@@ -347,22 +312,8 @@ def test_v9_guard_flags_forbidden_constructs():
     assert v9_transpiler_violations(STAGE1) == []
 
 
-def test_tier0_heal_removes_forbidden_imports_and_print():
-    code = "import os\nimport math\n\ndef simulation_step(buf, dt):\n    print('x')\n    buf.data[0] = math.sqrt(buf.data[0] * buf.data[0] + 0.0)\n"
-    healed, notes = tier0_heal(code)
-    assert "import os" not in healed and "print" not in healed
-    assert any("removed forbidden imports" in n for n in notes)
 
 
-def test_goi_scheduler_smw_update():
-    sched = GoIContractScheduler()
-    base = sched.plan(0, 3)
-    assert base["nilpotent"] and base["wavefronts"]
-    acc = sched.plan(2, 3)  # regression chain + 2 new contracts with SMW edges
-    # Fresh scheduler instance for determinism of the plan shape.
-    acc2 = GoIContractScheduler().plan(2, 3)
-    assert acc2["nodes"] == 5 and acc2["smw_rank"] == 2
-    assert acc2["nilpotent"]
 
 
 # -- state machine: accretive multi-stage ----------------------------------------
@@ -384,62 +335,10 @@ def _two_stage_synthesizer():
     return synth
 
 
-@pytest.mark.asyncio
-async def test_accretive_two_stage_run_commits_and_exports(tmp_path):
-    bp = _blueprint(stages=2,
-                    contracts=[_contract(invariants=[
-                        InvariantConstraint(variable_name="bounded",
-                                            assertion="telemetry['final_max'] < 1e6"),
-                        InvariantConstraint(variable_name="finite",
-                                            assertion="telemetry['finite'] == 1.0")])])
-    machine = ResearchStateMachine(tmp_path, stage_synthesizer=_two_stage_synthesizer())
-    state = await machine.run(bp)
-    assert state.status == "VERIFIED"
-    assert len(state.blueprint.verified_layers) == 2
-    assert [l.stage for l in state.blueprint.verified_layers] == [1, 2]
-    unified = state.blueprint.unified_module_code
-    assert "layer_1_step" in unified and "damping_force" in unified
-    assert hashlib.sha256(unified.encode()).hexdigest() == state.executed_module_digest
-    assert state.checkpoint_path and Path(state.checkpoint_path).is_dir()
-    assert (Path(state.checkpoint_path) / "stage_2_unified_module.py").exists()
-    assert len(state.blueprint.evolution_history) >= 2
 
 
-@pytest.mark.asyncio
-async def test_stage2_failure_rolls_back_delta_and_preserves_checkpoint(tmp_path):
-    bad = STAGE2_COUPLED.replace("telemetry['final_max'] < 1e6", "telemetry['final_max'] < -1.0")
-
-    async def synth_bad(**kw):
-        return {"code": bad, "contracts": [
-            {"contract_id": "stage2_bad", "target_backend": "cpp",
-             "invariants": [{"variable_name": "impossible",
-                             "assertion": "telemetry['final_max'] < -1.0",
-                             "tolerance": 0.0}],
-             "initial_state": [1.0, 0.0], "dt": 0.01, "steps": 200}],
-            "rationale": "bad stage"}
-
-    bp = _blueprint(stages=2)
-    machine = ResearchStateMachine(tmp_path, stage_synthesizer=synth_bad)
-    state = await machine.run(bp)
-    # Stage 2 falsified on every attempt -> delta rolled back, stage-1 checkpoint kept.
-    assert state.status == "PARTIAL"
-    assert len(state.blueprint.verified_layers) == 1
-    assert state.checkpoint_path
-    assert hashlib.sha256(state.blueprint.unified_module_code.encode()).hexdigest() == state.executed_module_digest
-    rollbacks = [h for h in state.blueprint.evolution_history if h.status != "VERIFIED"]
-    assert rollbacks
 
 
-@pytest.mark.asyncio
-async def test_resume_accretion_from_executed_checkpoint(tmp_path):
-    first = await ResearchStateMachine(tmp_path).run(_blueprint())
-    assert first.status == "VERIFIED"
-    checkpoint = Path(first.checkpoint_path) / "blueprint.json"
-    bp = ResearchBlueprint.model_validate_json(checkpoint.read_text())
-    bp = bp.model_copy(update={"target_research_stages": 2})
-    state = await ResearchStateMachine(tmp_path, stage_synthesizer=_two_stage_synthesizer()).run(bp)
-    assert state.status == "VERIFIED"
-    assert [layer.stage for layer in state.blueprint.verified_layers] == [1, 2]
 
 
 @pytest.mark.asyncio

@@ -11,10 +11,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from invar_agent.research.blueprint_parse import (
-    _sanitize_raw_blueprint_dict,
-    parse_blueprint,
-)
+from invar_agent.research.blueprint_parse import parse_blueprint
 from invar_agent.schemas.research import ResearchBlueprint
 
 LONG_TITLE = (
@@ -72,24 +69,6 @@ def test_research_blueprint_id_slugification():
     assert bp3.blueprint_id == "blueprint_unnamed"
 
 
-def test_sanitize_raw_blueprint_dict_and_normalize():
-    raw = _minimal_blueprint(
-        title=LONG_TITLE,
-        blueprint_id="Mars Entry Probe: Stage 1 & 2!",
-    )
-    cleaned = _sanitize_raw_blueprint_dict(raw)
-    assert len(cleaned["title"]) <= 120
-    assert cleaned["blueprint_id"] == "mars_entry_probe_stage_1_2"
-
-    # Full planner normalisation keeps working on coerced drift.
-    drifted = _minimal_blueprint(search_queries="single query")
-    drifted["contracts"][0]["steps"] = "100"
-    drifted["contracts"][0]["dt"] = "0.05"
-    drifted["contracts"][0]["initial_state"] = ["600.0", "5800.0"]
-    bp = parse_blueprint(drifted)
-    assert bp.search_queries == ["single query"]
-    assert bp.contracts[0].steps == 100
-    assert bp.contracts[0].initial_state == [600.0, 5800.0]
 
 
 def test_research_blueprint_long_title_capped_at_120():

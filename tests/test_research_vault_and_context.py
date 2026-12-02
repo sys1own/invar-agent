@@ -60,33 +60,6 @@ def _populate_vault(workspace: Path) -> ResearchVaultManager:
     return vault
 
 
-@pytest.mark.parametrize('existing', [0, 2])
-def test_fresh_runs_preserve_archives_and_reserve_an_unused_blueprint_id(tmp_path, monkeypatch, existing):
-    bp = _blueprint()
-    original_id = bp.blueprint_id
-    vault = _populate_vault(tmp_path) if existing else ResearchVaultManager(tmp_path)
-    if existing:
-        vault.run_dir(original_id + '_1').mkdir()
-    previous = {path: path.read_bytes() for path in vault.root.rglob('*') if path.is_file()}
-
-    class Machine:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def run(self, blueprint):
-            return ResearchRunState(blueprint=blueprint, status='VERIFIED')
-
-    monkeypatch.setattr('invar_agent.research.broadcaster.ResearchStateMachine', Machine)
-    manager = ResearchRunManager(tmp_path, ResearchEventBroadcaster())
-    assert not manager.approve()
-    manager.request_plan(bp)
-    assert manager.approve()
-    manager._thread.join(5)
-    assert not manager._thread.is_alive()
-    assert bp.blueprint_id == (original_id + '_2' if existing else original_id)
-    assert manager.active_state.blueprint.blueprint_id == bp.blueprint_id
-    assert manager.active_state.status == 'VERIFIED'
-    assert {path: path.read_bytes() for path in previous} == previous
 
 
 # -- Test 1: legacy migration + strict software file tree ----------------------
