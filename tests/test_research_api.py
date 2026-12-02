@@ -30,12 +30,9 @@ def client(tmp_path):
 
 
 def test_research_plan_endpoint(client):
+    """Unconfigured provider returns HTTP 400 (no offline KdV stub in lean v2)."""
     resp = client.post("/api/v1/research/plan", json={"question": "test question"})
-    assert resp.status_code == 200
-    data = resp.json()
-    assert "blueprint" in data
-    assert data["blueprint"]["blueprint_id"]
-    assert data["blueprint"]["contracts"]
+    assert resp.status_code == 400
 
 
 def test_research_action_requires_pending(client):

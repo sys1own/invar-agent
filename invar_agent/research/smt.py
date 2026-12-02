@@ -116,6 +116,8 @@ def _check_invariants_consistent_locked(
     assertions: List[str],
     timeout_ms: int = 2000,
 ) -> SMTReport:
+    from ..runtime.isolation import is_on_z3_thread
+    assert is_on_z3_thread()
     tr = _Translator()
     solver = z3.Solver()
     solver.set("timeout", timeout_ms)

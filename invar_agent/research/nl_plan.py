@@ -1,4 +1,4 @@
-"""Research Mode adapter for `invar_agent/nl/` (`INVAR_NL_ENGINE=v2`, Section 3.4)."""
+"""Research Mode adapter for `invar_agent/nl/` (single-path v2)."""
 from __future__ import annotations
 
 import asyncio
@@ -6,7 +6,7 @@ import inspect
 import re
 from typing import Any, Callable, Optional
 
-from invar_agent.ir.lower_uast import sciir_to_research_blueprint
+from invar_agent.research.sciir_blueprint import sciir_to_research_blueprint
 from invar_agent.nl.contracts import IntentBlueprint
 from invar_agent.nl.frontend import FrontendResult, NLCaller, run_frontend
 from invar_agent.research.claims import (
@@ -142,7 +142,7 @@ async def plan_with_nl_frontend(
     assume_feasible: bool = False,
     parse_blueprint_fn: Optional[Callable[..., dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Full Research Mode planning via `invar_agent/nl/` (`INVAR_NL_ENGINE=v2`).
+    """Full Research Mode planning via `invar_agent/nl/` (single-path v2).
 
     No silent fallback to legacy paths. Failure ends in refusal, clarification, or
     `FormalizationError` carrying diagnostics for `TotalBoundaryAdapter`.

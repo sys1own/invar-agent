@@ -55,7 +55,7 @@ def _sample_expression(graph,equation):
 
 class _Oracle:
     def __init__(self, machine, state, code):
-        from .state_machine import _lower_kernel, v9_transpiler_violations
+        from .kernel_exec import _lower_kernel, v9_transpiler_violations
         self.machine,self.state,self.code = machine,state,code
         self.graph = state.ihcg
         self.graph.assert_sealed()
@@ -823,7 +823,7 @@ def _fixed(oracle):
 
 def _mc_ensemble(machine, state, code):
     """Certified finite-sample Monte Carlo ensemble verifier using CRN macro-replications."""
-    from .state_machine import _lower_kernel, v9_transpiler_violations
+    from .kernel_exec import _lower_kernel, v9_transpiler_violations
     graph = state.ihcg
     graph.assert_sealed()
     if not state.blueprint.contracts or v9_transpiler_violations(code):
@@ -1061,7 +1061,7 @@ def _mc_ensemble(machine, state, code):
 
 def _fixed_from_ode_kernel(machine, state, code):
     """Certify a FIXED_POINT IHCG whose executable kernel integrates dx/dt = F(x, theta) toward x*."""
-    from .state_machine import _lower_kernel, v9_transpiler_violations
+    from .kernel_exec import _lower_kernel, v9_transpiler_violations
     graph = state.ihcg
     graph.assert_sealed()
     if graph.quantifier_mode != "EXISTS":

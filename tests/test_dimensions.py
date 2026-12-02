@@ -7,7 +7,7 @@ import pytest
 from invar_agent.builder.ingestion.equation_lowerer import FormalGateError, unit_dimension
 from invar_agent.builder.ingestion.schemas import CanonicalResearchIR
 from invar_agent.ir.ihcg_bridge import seal_sciir_ihcg
-from invar_agent.ir.lower_uast import sciir_to_research_blueprint
+from invar_agent.research.sciir_blueprint import sciir_to_research_blueprint
 from invar_agent.ir.schema import (
     Archetype,
     FrozenSymbolTable,

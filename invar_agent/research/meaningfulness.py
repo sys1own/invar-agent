@@ -158,33 +158,7 @@ class EquationSpec(StrictModel):
         return data
 
 
-class ForcingSegment(StrictModel):
-    """Exact-rational time segment for piecewise-constant time forcing (UPG-006 / NF-04)."""
-    t_start: str
-    t_end: str
-    values: dict[str, str]
-
-
-class ForcingSchedule(StrictModel):
-    """Contiguous, ordered time-forcing schedule covering the integration horizon."""
-    symbols: tuple[str, ...]
-    segments: tuple[ForcingSegment, ...]
-
-    @model_validator(mode="after")
-    def validate_segments(self):
-        names = set(self.symbols)
-        if not names or len(names) != len(self.symbols) or not self.segments:
-            raise ValueError("forcing schedule requires unique symbols and nonempty segments")
-        end = None
-        for segment in self.segments:
-            start, stop = Fraction(segment.t_start), Fraction(segment.t_end)
-            if (end is not None and start != end) or start >= stop or set(segment.values) != names:
-                raise ValueError("forcing segments must be contiguous and bind every forcing symbol")
-            for value in segment.values.values():
-                if not math.isfinite(float(Fraction(value))):
-                    raise ValueError("forcing values must be finite")
-            end = stop
-        return self
+from ..ir.forcing import ForcingSchedule, ForcingSegment  # noqa: F401
 
 
 class IhcgGraph(StrictModel):
@@ -1374,6 +1348,8 @@ def _solve_query(expression: str, domain: Mapping[str, Sequence[float]], *, witn
                 timeout_ms: int = SMT_TIMEOUT_MS, max_boxes: int = MAX_BOXES, _deadline: float | None = None,
                 prefer_linear_outer: bool = False, audit: dict | None = None) -> QueryResult:
     """Four-tier solver; outer-relaxation SAT is never an exact SAT result."""
+    from ..runtime.isolation import is_on_z3_thread
+    assert is_on_z3_thread()
     if not 0 < timeout_ms <= SMT_TIMEOUT_MS or not 0 < max_boxes <= MAX_BOXES: raise ValueError("SMT budget outside deterministic caps")
     deadline = min(_deadline or math.inf, time.monotonic() + timeout_ms/1000)
     box, node = _bounds(domain), _parse(expression)

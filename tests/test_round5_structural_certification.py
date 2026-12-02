@@ -8,7 +8,8 @@ from scipy.integrate import solve_ivp
 from scipy.optimize import brentq
 
 from invar_agent.ir.diagnostics import LoweringError
-from invar_agent.ir.lower_uast import emit_python_kernel_from_sciir, sciir_to_research_blueprint
+from invar_agent.ir.lower_uast import emit_python_kernel_from_sciir
+from invar_agent.research.sciir_blueprint import sciir_to_research_blueprint
 from invar_agent.research import meaningfulness as m
 from invar_agent.research.blueprint_compiler import compile_and_preflight_blueprint
 from invar_agent.research.claim_ledger import extract_claim_ledger, verify_claim_fidelity

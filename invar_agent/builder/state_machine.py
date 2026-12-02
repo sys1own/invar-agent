@@ -700,6 +700,8 @@ class BuilderStateMachine:
         run_on_z3_thread(self._formal_locked, node)
 
     def _formal_locked(self, node):
+        from ..runtime.isolation import is_on_z3_thread
+        assert is_on_z3_thread()
         _verify_ir(self.ir)
         identifiers = {node.node_id} if node.kind == "interface_port" else {node.frozen_port_id} if node.kind == "llm_extension_slot" else {node.output_port_id} if node.kind == "kernel" else set(node.required_port_ids + node.provided_port_ids)
         for port in (port for port in self.uast.nodes if isinstance(port, InterfacePortNodeModel) and port.node_id in identifiers):

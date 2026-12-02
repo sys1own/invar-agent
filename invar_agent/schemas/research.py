@@ -443,6 +443,7 @@ class ResearchBlueprint(BaseModel):
     evolution_history: List[StageTelemetry] = Field(default_factory=list)
     unified_module_code: Optional[str] = None
     feasibility: Optional[FeasibilityAssessment] = None
+    sciir_commitment_blake3: str = ""
     # Named observables: human-readable metric (with units, e.g.
     # "magnetic_field_B_tesla") -> index into the final buf.data state vector.
     # Sandbox_Execute publishes each mapping as telemetry["obs_<name>"].

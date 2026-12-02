@@ -184,7 +184,7 @@ def _formal_contracts_for(blueprint, graph, contracts):
 def formal_contracts(blueprint, graph,*,stage=None):
     contracts = blueprint.contracts
     if stage is not None:
-        from .state_machine import _contracts_through_stage
+        from .kernel_exec import _contracts_through_stage
         contracts = _contracts_through_stage(blueprint,stage)
     return _formal_contracts_for(blueprint, graph, contracts)
 
@@ -207,7 +207,7 @@ def verify_blueprint_entailment_lock(blueprint, graph, *, stage=None) -> m.Entai
     """
     contracts = blueprint.contracts
     if stage is not None:
-        from .state_machine import _contracts_through_stage
+        from .kernel_exec import _contracts_through_stage
         contracts = _contracts_through_stage(blueprint, stage)
     compiled_all = _formal_contracts_for(blueprint, graph, contracts)
     lock = m.verify_entailment_lock(graph, compiled_all)

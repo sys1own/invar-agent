@@ -1,6 +1,6 @@
 """Shared post-seal gate sequence factored out of `research/planner.py` (Section 3.3, 5.6).
 
-Used by both `StagedSciIRSynthesizer` (legacy) and `research/nl_plan.py` (v2):
+Used by `research/nl_plan.py` (single-path v2):
 1. `claims.classify_obligations` (SymPy + Z3)
 2. `claim_ledger.verify_claim_fidelity` (Z3 on inlined expression)
 3. `blueprint_compiler.compile_and_preflight_blueprint` (Z3 + interval)

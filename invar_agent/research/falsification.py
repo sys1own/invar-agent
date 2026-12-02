@@ -128,6 +128,8 @@ def run_mode1_deductive_falsification(ihcg: IhcgGraph, model_eqs: Mapping[str, s
 
 
 def _run_mode1_locked(ihcg, locked, mode, fidelity, deadline, run_carcara):
+    from ..runtime.isolation import is_on_z3_thread
+    assert is_on_z3_thread()
     calls, cache = 0, {}
     tr = _ExactTranslator(ihcg.omega, False)
     formulas, sources = {}, {}

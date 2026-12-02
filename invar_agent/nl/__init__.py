@@ -220,9 +220,41 @@ from invar_agent.nl.frontend import (
     sap_recover_for_structured,
 )
 
+def build_nl_llm_callable(state: Any):
+    """Structured multi-tier LLM callable for `invar_agent/nl/` (single v2 path)."""
+    import asyncio
+    from invar_agent.config import load_nl_routing_overrides, load_provider_capabilities_overrides
+    from invar_agent.llm.structured import call_structured_llm
+
+    _local_providers = {"ollama", "vllm", "lmstudio", "local", "openai_compat"}
+    api_key = getattr(state, "api_key", "") or ""
+    provider = getattr(state, "provider", "") or ""
+    if not api_key.strip() and provider.strip().lower() not in _local_providers:
+        return None
+
+    async def _call(stage: str, messages: list[dict[str, str]], schema: dict[str, Any] | None):
+        schema_name = "invar_patch_v1" if "repair" in stage else "invar_intent_v1"
+        return await asyncio.to_thread(
+            call_structured_llm,
+            stage=stage,
+            messages=messages,
+            schema=schema,
+            schema_name=schema_name,
+            provider=provider,
+            api_key=api_key,
+            tier_overrides=state.effective_tier_overrides(),
+            capability_overrides=load_provider_capabilities_overrides(),
+            routing_overrides=load_nl_routing_overrides(),
+            recover_json_fn=sap_recover_for_structured,
+        )
+
+    return _call
+
+
 __all__ = [
     "BuilderPayload",
     "CompileResult",
+    "build_nl_llm_callable",
     "FidelityResult",
     "FrontendResult",
     "NLCaller",

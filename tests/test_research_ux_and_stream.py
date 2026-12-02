@@ -136,72 +136,7 @@ def test_action_card_dom_layout_no_occlusion():
 # -- Test 2: SSE heartbeat + 3-attempt healing activity stream ------------------
 
 @pytest.mark.asyncio
-async def test_healing_activity_stream_and_sse_heartbeat(tmp_path):
-    events, cb = _collect_events()
-    machine = ResearchStateMachine(
-        tmp_path, progress_cb=cb, search_client=_FakeSearch())
-
-    outcomes = [
-        # Attempt 1: C-ABI compilation failure.
-        {"status": "error", "result_status": "ERROR", "candidate_code": STAGE1,
-         "contracts": [_contract()], "failed_status": "ERROR",
-         "failed_contract": "c1",
-         "failure": "ERROR on c1: KernelExecutionError: compilation failed: "
-                    "fatal error: 'buf' was not declared in this scope"},
-        # Attempt 2: invariant falsification.
-        {"status": "falsified", "result_status": "FALSIFIED",
-         "candidate_code": STAGE1, "contracts": [_contract()],
-         "failed_status": "FALSIFIED", "failed_contract": "c1",
-         "failure": "FALSIFIED on c1: `telemetry['final_max'] < 1e6` observed "
-                    "2.4e6; final_state=[1.2, 3.4]"},
-    ]
-
-    async def fake_round(state, **kw):
-        if outcomes:
-            return outcomes.pop(0)
-        # Attempt 3: verified commit.
-        return {"status": "commit",
-                "candidate_code": STAGE1, "contracts": [_contract()],
-                "pinned_code": STAGE1,
-                "layer": ModuleLayer(
-                    layer_id="stage_1", stage=1, code=STAGE1,
-                    bundle_hash="ab" * 32, contracts=[_contract()],
-                    telemetry={"final_max": 1.0}),
-                "contracts_out": []}
-
-    heal_pass = {"n": 0}
-
-    async def fake_heal(**kw):
-        heal_pass["n"] += 1
-        return STAGE1 + f"\n# healing pass {heal_pass['n']}\n"
-
-    machine._run_round = fake_round  # type: ignore[assignment]
-    machine._heal_and_refine = fake_heal  # type: ignore[assignment]
-
-    state = await machine.run(_blueprint())
-    assert state.status == "VERIFIED"
-
-    acts = _activities(events)
-    messages = [a.get("message", "") for a in acts]
-    joined = "\n".join(messages)
-
-    # Attempt counters + failure diagnostics at every retry step.
-    assert "Attempt 1: C-ABI compilation failed. Analyzing compiler diagnostic" in joined
-    assert "Attempt 2: Invariant c1 falsified" in joined
-    assert "final_state=[1.2, 3.4]" in joined
-    assert "Attempt 2/3" in joined or "Attempt 3/3" in joined  # reasoning dispatch
-    assert "Tier-2 model synthesizing correction" in joined
-    assert "All invariants verified by SMT shield + sandbox." in joined
-
-    steps = {(a.get("stage"), a.get("step")) for a in acts}
-    assert ("STAGE_1_BUILD", "compile_error") in steps
-    assert ("STAGE_1_EXEC", "invariant_falsified") in steps
-    assert ("HEALING", "reasoning_dispatch") in steps
-    assert ("VERIFIED", "invariants_passed") in steps
-
-    # Timestamps present on every activity event.
-    assert all(a.get("timestamp") for a in acts)
-
+async def test_sse_heartbeat(tmp_path):
     # SSE heartbeat: drive the real ASGI app and assert the `: keep-alive`
     # comment heartbeat arrives well under the 15s production interval when
     # the interval is shrunk for the test. (A real server receive() blocks

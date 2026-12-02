@@ -64,7 +64,7 @@ async def test_1c_oregonator_stage2_target_cannot_be_fabricated(tmp_path,clamp):
     fabricated = raw.replace("buf.data[2]*buf.data[2]","max(5.0,buf.data[2]*buf.data[2])")
     bp.ihcg_evidence["execution"] = {"stage_code_templates":{"2":fabricated if clamp else raw}}
     state,_,events = await run_case(tmp_path,bp,"INCONCLUSIVE_UNVERIFIED")
-    assert state.research_stage == 2
+    assert state.reason_code == "MULTISTAGE_UNSUPPORTED"
     assert next(c for c in state.blueprint.contracts if c.contract_id == "c2_observable").invariants[0].assertion == "state[25] >= 5.0"
     assert not any(e.get("halt_healing") for e in events)
     with pytest.raises(ValueError,match="T-FORBID-RECALIBRATION"):

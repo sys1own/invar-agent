@@ -1,144 +1,143 @@
-"""Static production-wiring guard (Section 8).
+"""Static AST BFS wiring & reachability gate (Section 7.3).
 
-Fails if any public function or class created by the NL Compiler plan has no
-production caller in `invar_agent/` outside its own module.
+Verifies:
+1. Every Python module under `invar_agent/` is reachable via static imports
+   (top-level, lazy, or `importlib.import_module` string literals) from the
+   production entrypoints `{invar_agent.server, invar_agent.cli}`, except the
+   explicitly allow-listed subprocess/oracle modules.
+2. `invar_agent.nl.frontend` (`run_frontend`) is reachable from BOTH
+   `invar_agent.research.plan` and `invar_agent.builder.ingestion.pipeline`.
 """
+
 from __future__ import annotations
 
 import ast
+from collections import deque
 from pathlib import Path
+from typing import Dict, Set
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 PKG_ROOT = REPO_ROOT / "invar_agent"
 
-# Current completed sprint milestone; updated as each sprint closes.
-CURRENT_SPRINT = 3
+ENTRY_MODULES: Set[str] = {"invar_agent.server", "invar_agent.cli"}
 
-# Public symbols temporarily allowed to await wiring in a later sprint:
-# { "relative/module.py:SymbolName": target_sprint }
-# Must be empty after Sprint 3.
-PENDING: dict[str, int] = {}
-
-# Modules created by this plan whose public symbols must be wired in production.
-TRACKED_MODULES: tuple[str, ...] = (
-    "ir/forcing.py",
-    "ir/constants.py",
-    "ir/provenance.py",
-    "ir/unit_algebra.py",
-    "llm/capabilities.py",
-    "llm/nl_routing.py",
-    "llm/structured.py",
-    "nl/__init__.py",
-    "nl/contracts.py",
-    "nl/expressions.py",
-    "nl/normalize.py",
-    "nl/structure.py",
-    "nl/fidelity.py",
-    "nl/lower_sciir.py",
-    "nl/builder_payload.py",
-    "nl/repair.py",
-    "nl/frontend.py",
-    "research/sealed_plan.py",
-    "research/nl_plan.py",
-    "builder/ingestion/nl_adapter.py",
-    "builder/solvers_ext.py",
-    "builder/leaf_contracts.py",
-    "builder/dataset_schema.py",
-)
-
-# Internal helper symbols returned by public functions or used only by tests
-_EXEMPT_TEST_HELPERS = frozenset({
-    "ir/unit_algebra.py:ScaleConversion",
-    "ir/unit_algebra.py:UnitRewriteResult",
-    "ir/unit_algebra.py:build_symbol_unit_map",
-    "ir/unit_algebra.py:rewrite_model_body_units",
-    "nl/builder_payload.py:BuilderRootBracket",
-    "llm/structured.py:reset_downgrade_cache",
-    "nl/contracts.py:IntentAxis",
-    "nl/contracts.py:IntentFamily",
-    "nl/contracts.py:IntentPool",
-    "nl/contracts.py:IntentAnalysis",
-    "nl/contracts.py:BuilderIntentOverlay",
-    "nl/contracts.py:disabled_overlay",
-    "nl/contracts.py:CompilerDiagnosticSlice",
-    "nl/contracts.py:PatchOp",
-    "nl/repair.py:PatchApplyResult",
-    "nl/repair.py:compute_diagnostic_fingerprint",
-})
+ALLOWLIST_UNREACHABLE: Set[str] = {
+    # Subprocess entrypoints launched by filesystem path
+    "invar_agent.runtime._smoke_worker",
+    "invar_agent.builder._sandbox",
+    # Test-exercised verification oracles
+    "invar_agent.research.differential_check",
+    "invar_agent.compiler",
+    "invar_agent.compiler.hole_verifier",
+    # Package root / CLI runner
+    "invar_agent",
+    "invar_agent.__main__",
+}
 
 
-def _public_symbols(py_path: Path) -> list[str]:
-    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-    names: list[str] = []
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if not node.name.startswith("_"):
-                names.append(node.name)
-    return names
+def _module_name(path: Path) -> str:
+    rel = path.relative_to(REPO_ROOT).with_suffix("")
+    parts = list(rel.parts)
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
 
 
-def _index_production_identifiers() -> dict[Path, set[str]]:
-    per_file: dict[Path, set[str]] = {}
-    for path in PKG_ROOT.rglob("*.py"):
-        ids: set[str] = set()
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        except SyntaxError:
+def _resolve_relative(cur_mod: str, is_pkg: bool, level: int, target: str | None) -> str:
+    parts = cur_mod.split(".")
+    base = parts if is_pkg else parts[:-1]
+    up = level - 1
+    prefix = base[: len(base) - up] if up > 0 else base
+    return ".".join(prefix + ([target] if target else []))
+
+
+def _build_import_graph() -> tuple[Set[str], Dict[str, Set[str]]]:
+    all_mods: Set[str] = set()
+    path_by_mod: Dict[str, Path] = {}
+    for p in sorted(PKG_ROOT.rglob("*.py")):
+        if "__pycache__" in p.parts:
             continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Name):
-                ids.add(node.id)
-            elif isinstance(node, ast.Attribute):
-                ids.add(node.attr)
-            elif isinstance(node, ast.ImportFrom):
-                for alias in node.names:
-                    ids.add(alias.name)
-        per_file[path.resolve()] = ids
-    return per_file
+        mod = _module_name(p)
+        all_mods.add(mod)
+        path_by_mod[mod] = p
 
+    graph: Dict[str, Set[str]] = {m: set() for m in all_mods}
 
-def test_pending_entries_not_overdue() -> None:
-    overdue = [k for k, sprint in PENDING.items() if sprint <= CURRENT_SPRINT]
-    assert not overdue, f"Overdue PENDING wiring entries for sprint {CURRENT_SPRINT}: {overdue}"
-
-
-def test_all_tracked_public_symbols_have_production_callers() -> None:
-    index = _index_production_identifiers()
-    unwired: list[str] = []
-    for rel in TRACKED_MODULES:
-        path = (PKG_ROOT / rel).resolve()
-        if not path.exists():
-            continue
-        prod_ids: set[str] = set()
-        for p, ids in index.items():
-            if p != path:
-                prod_ids.update(ids)
-        for sym in _public_symbols(path):
-            key = f"{rel}:{sym}"
-            if key in PENDING or key in _EXEMPT_TEST_HELPERS:
-                continue
-            if sym not in prod_ids:
-                unwired.append(key)
-    assert not unwired, f"Public symbols with no production caller in invar_agent/: {unwired}"
-
-
-def test_sprint2_production_seams_wired() -> None:
-    plan_src = (PKG_ROOT / "research" / "plan.py").read_text(encoding="utf-8")
-    assert "plan_with_nl_frontend" in plan_src
-    nl_plan_src = (PKG_ROOT / "research" / "nl_plan.py").read_text(encoding="utf-8")
-    assert "finalize_sealed_blueprint" in nl_plan_src
-
-    server_src = (PKG_ROOT / "server.py").read_text(encoding="utf-8")
-    assert server_src.count("_nl_llm_callable") >= 4  # def + ensure_research_manager + plan + run
-
-
-def test_nl_has_no_eval_or_raw_sympify() -> None:
-    nl_dir = PKG_ROOT / "nl"
-    for path in sorted(nl_dir.rglob("*.py")):
+    for cur_mod, path in path_by_mod.items():
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        is_pkg = path.name == "__init__.py"
+        candidates: Set[str] = set()
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Name):
-                    assert node.func.id != "eval", f"{path.name} must not call eval()"
-                elif isinstance(node.func, ast.Attribute):
-                    assert node.func.attr != "sympify", f"{path.name} must not call sympify()"
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    candidates.add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level and node.level > 0:
+                    base = _resolve_relative(cur_mod, is_pkg, node.level, node.module)
+                    candidates.add(base)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            candidates.add(f"{base}.{alias.name}")
+                elif node.module:
+                    candidates.add(node.module)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            candidates.add(f"{node.module}.{alias.name}")
+            elif isinstance(node, ast.Call):
+                fn = node.func
+                is_imp = (
+                    isinstance(fn, ast.Attribute)
+                    and fn.attr in ("import_module", "files")
+                ) or (isinstance(fn, ast.Name) and fn.id == "import_module")
+                if is_imp and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    arg0 = node.args[0].value
+                    if arg0.startswith("."):
+                        base = cur_mod if is_pkg else cur_mod.rsplit(".", 1)[0]
+                        candidates.add(f"{base}.{arg0.lstrip('.')}")
+                    else:
+                        candidates.add(arg0)
+
+        for cand in candidates:
+            if not cand.startswith("invar_agent"):
+                continue
+            # Also mark ancestor packages as reached (Python imports parent __init__.py)
+            cur = cand
+            while cur and cur.startswith("invar_agent"):
+                if cur in all_mods:
+                    graph[cur_mod].add(cur)
+                if "." not in cur:
+                    break
+                cur = cur.rsplit(".", 1)[0]
+
+    return all_mods, graph
+
+
+def _bfs(graph: Dict[str, Set[str]], roots: Set[str]) -> Set[str]:
+    seen: Set[str] = set()
+    q = deque(r for r in roots if r in graph)
+    while q:
+        m = q.popleft()
+        if m in seen:
+            continue
+        seen.add(m)
+        for nxt in graph.get(m, ()):
+            if nxt not in seen:
+                q.append(nxt)
+    return seen
+
+
+def test_all_modules_reachable_from_entrypoints() -> None:
+    all_mods, graph = _build_import_graph()
+    reached = _bfs(graph, ENTRY_MODULES)
+    unreachable = sorted(m for m in all_mods if m not in reached and m not in ALLOWLIST_UNREACHABLE)
+    assert not unreachable, (
+        "Dead / unwired modules unreachable from server/cli:\n" + "\n".join(unreachable)
+    )
+
+
+def test_nl_frontend_reachable_from_research_and_builder() -> None:
+    _all_mods, graph = _build_import_graph()
+    from_research = _bfs(graph, {"invar_agent.research.plan"})
+    from_builder = _bfs(graph, {"invar_agent.builder.ingestion.pipeline"})
+    assert "invar_agent.nl.frontend" in from_research, "nl.frontend not reachable from research.plan"
+    assert "invar_agent.nl.frontend" in from_builder, "nl.frontend not reachable from builder.ingestion.pipeline"

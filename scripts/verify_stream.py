@@ -1,4 +1,4 @@
-"""Verifies that /api/agent/stream yields valid SSE events without blocking."""
+"""Verifies that /api/v1/research/stream yields valid SSE events without blocking."""
 from __future__ import annotations
 
 import json
@@ -10,7 +10,7 @@ BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8765"
 
 
 def main() -> int:
-    url = f"{BASE}/api/agent/stream?objective=verify%20sse%20streaming"
+    url = f"{BASE}/api/v1/research/stream"
     start = time.perf_counter()
     first_event_at: float | None = None
     events: list[dict] = []

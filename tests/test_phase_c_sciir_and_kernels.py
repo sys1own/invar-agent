@@ -9,7 +9,8 @@ import pytest
 import scipy.optimize as opt
 import numpy as np
 
-from invar_agent.ir.lower_uast import emit_python_kernel_from_sciir, sciir_to_research_blueprint
+from invar_agent.ir.lower_uast import emit_python_kernel_from_sciir
+from invar_agent.research.sciir_blueprint import sciir_to_research_blueprint
 from invar_agent.ir.ihcg_bridge import seal_sciir_ihcg
 from invar_agent.ir.schema import (
     Archetype,

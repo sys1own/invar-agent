@@ -18,4 +18,4 @@ async def test_carnot_quickxplain_mus(tmp_path):
     assert proof.proof_checker == "z3_quickxplain"
     assert "h_user" in proof.minimal_unsat_core
     assert not any("auxiliary_" in label for label in proof.minimal_unsat_core)
-    assert state.heal_count == 0
+    assert not hasattr(state, "heal_count")

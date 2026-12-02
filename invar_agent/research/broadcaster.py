@@ -398,7 +398,7 @@ class ResearchRunManager:
             run_uid=uid,
         )
         try:
-            state = await machine.run(bp)
+            state = await machine.run(bp, run_uid=uid)
         except Exception as exc:  # noqa: BLE001
             lifted = TotalBoundaryAdapter.lift_sync_error(exc)
             with self._lock:

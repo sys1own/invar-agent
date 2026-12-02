@@ -52,8 +52,13 @@ class VaultIntegrityError(ValueError):
         self.message = message
 
 
-def _jcs_bytes(obj: Any) -> bytes:
-    """Canonical UTF-8 JSON encoding preserving historical Vault manifest digests."""
+def _manifest_canonical_bytes(obj: Any) -> bytes:
+    """Canonical UTF-8 JSON encoding preserving historical Vault manifest digests.
+
+    Note: This is Python code-point-ordered JSON (not RFC 8785 UTF-16 JCS, which
+    lives exclusively in Rust `his.rs` via `ir/ihcg_bridge.py`). Kept byte-stable
+    for historical Vault manifest digest compatibility.
+    """
     return json.dumps(
         obj,
         sort_keys=True,
@@ -74,7 +79,7 @@ def _artifact_digest(name: str, data: bytes) -> str:
 def _manifest_digest(body: Dict[str, Any]) -> str:
     clean = {k: v for k, v in body.items() if k != "manifest_digest"}
     h = blake3.blake3(VAULT_MANIFEST_DOMAIN)
-    h.update(_jcs_bytes(clean))
+    h.update(_manifest_canonical_bytes(clean))
     return h.hexdigest()
 
 
@@ -100,8 +105,9 @@ def write_vault_manifest(
     status: str,
     llm_telemetry: Optional[Dict[str, Any]] = None,
     source: str = "",
+    sciir_commitment_blake3: str = "",
 ) -> Dict[str, Any]:
-    """Compute and atomically persist RFC 8785 canonical Vault Manifest v2."""
+    """Compute and atomically persist canonical Vault Manifest v2."""
     artifacts: Dict[str, str] = {}
     tracked = list(REQUIRED_VAULT_ARTIFACTS)
     for opt_name in ("sci_ir.json", "intent_blueprint.json", "nl_compile_report.json"):
@@ -121,6 +127,8 @@ def write_vault_manifest(
         "llm_telemetry": dict(llm_telemetry or {}),
         "source": str(source or ""),
     }
+    if sciir_commitment_blake3:
+        manifest["sciir_commitment_blake3"] = str(sciir_commitment_blake3)
     manifest["manifest_digest"] = _manifest_digest(manifest)
     _atomic_write_text(
         directory / "manifest.json",
@@ -380,7 +388,9 @@ class ResearchVaultManager:
                      sci_ir: Optional[Dict[str, Any]] = None,
                      intent_blueprint_jcs: Optional[str] = None,
                      nl_compile_report: Optional[Dict[str, Any]] = None,
-                     source: str = "") -> Dict[str, Any]:
+                     source: str = "",
+                     compile_repair_count: int = 0,
+                     sciir_commitment_blake3: str = "") -> Dict[str, Any]:
         """Archive one completed research run into the vault atomically with Manifest v2."""
         telemetry = dict(telemetry or {})
         llm_tel = dict(llm_telemetry or telemetry.get("llm_telemetry") or {})
@@ -439,6 +449,13 @@ class ResearchVaultManager:
                 "verified_functions": _verified_functions(module_code),
                 "structured_evidence": _structured_evidence_summary(blueprint),
                 "literature_count": int(literature_count) if literature_count is not None else 0,
+                "heal_count": 0,
+                "compile_repair_count": int(compile_repair_count),
+                "sciir_commitment_blake3": str(
+                    sciir_commitment_blake3
+                    or getattr(blueprint, "sciir_commitment_blake3", "")
+                    or ""
+                ),
                 "llm_telemetry": llm_tel,
             }
             _atomic_write_text(
@@ -452,6 +469,7 @@ class ResearchVaultManager:
                 status=status,
                 llm_telemetry=llm_tel,
                 source=source or ("llm_nl_v2" if (intent_blueprint_jcs is not None or nl_compile_report is not None) else ""),
+                sciir_commitment_blake3=metadata["sciir_commitment_blake3"],
             )
             return metadata
 

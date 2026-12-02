@@ -97,8 +97,8 @@ async def test_default_sirs_endemic_equilibrium(tmp_path):
 
 @pytest.mark.asyncio
 async def test_default_equilibrium_rejects_mislowered_jacobian(tmp_path,monkeypatch):
-    from invar_agent.research import state_machine
-    original = state_machine._lower_kernel
+    from invar_agent.research import kernel_exec
+    original = kernel_exec._lower_kernel
     def faulty_lower(code):
         class Corrupt(ast.NodeTransformer):
             def visit_Assign(self,node):
@@ -106,7 +106,7 @@ async def test_default_equilibrium_rejects_mislowered_jacobian(tmp_path,monkeypa
                     node.value = ast.BinOp(left=ast.Constant(2.0),op=ast.Mult(),right=node.value)
                 return node
         return original(ast.unparse(ast.fix_missing_locations(Corrupt().visit(ast.parse(code)))))
-    monkeypatch.setattr(state_machine,"_lower_kernel",faulty_lower)
+    monkeypatch.setattr(kernel_exec,"_lower_kernel",faulty_lower)
     state = await ResearchStateMachine(tmp_path,workspace_root=tmp_path).run(sirs_model())
     cert = parse_run_certificate(state.meaningfulness_certificate)
     assert state.epistemic_verdict == "INCONCLUSIVE_UNVERIFIED",cert.model_dump_json(indent=2)

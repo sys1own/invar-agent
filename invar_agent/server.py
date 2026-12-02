@@ -13,7 +13,7 @@ import threading
 import time
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -33,7 +33,6 @@ from invar_agent.config import (
 )
 from invar_agent.llm.errors import LLMProviderError, get_last_llm_error, record_llm_error
 from invar_agent.llm.validate import validate_provider
-from invar_agent.research.blueprint_parse import parse_blueprint
 from invar_agent.research.broadcaster import ResearchEventBroadcaster, ResearchRunManager
 from invar_agent.research.plan import ProviderUnconfigured, plan_research
 from invar_agent.research.search import LiteratureSearchClient
@@ -92,6 +91,7 @@ class ResearchRunRequest(BaseModel):
 class ResearchActionRequest(BaseModel):
     action: str  # approve_plan | edit_plan | abort
     blueprint: Optional[dict[str, Any]] = None
+    intent_blueprint: Optional[dict[str, Any]] = None
 
 
 class ServerState:
@@ -321,36 +321,10 @@ def _native_status() -> dict[str, Any]:
 
 
 def _nl_llm_callable(state: ServerState):
-    """Structured multi-tier LLM callable for `invar_agent/nl/` (single v2 path).
+    """Structured multi-tier LLM callable for `invar_agent/nl/` (single v2 path)."""
+    from invar_agent.nl import build_nl_llm_callable
 
-    Returns `None` when no API key is configured for a cloud provider so offline
-    LaTeX/Markdown ingestion and offline tests never attempt network calls.
-    """
-    _local_providers = {"ollama", "vllm", "lmstudio", "local", "openai_compat"}
-    if not (state.api_key or "").strip() and (state.provider or "").strip().lower() not in _local_providers:
-        return None
-
-    from invar_agent.config import load_nl_routing_overrides, load_provider_capabilities_overrides
-    from invar_agent.llm.structured import call_structured_llm
-    from invar_agent.nl import sap_recover_for_structured
-
-    async def _call(stage: str, messages: List[Dict[str, str]], schema: Optional[Dict[str, Any]]):
-        schema_name = "invar_patch_v1" if "repair" in stage else "invar_intent_v1"
-        return await asyncio.to_thread(
-            call_structured_llm,
-            stage=stage,
-            messages=messages,
-            schema=schema,
-            schema_name=schema_name,
-            provider=state.provider,
-            api_key=state.api_key or "",
-            tier_overrides=state.effective_tier_overrides(),
-            capability_overrides=load_provider_capabilities_overrides(),
-            routing_overrides=load_nl_routing_overrides(),
-            recover_json_fn=sap_recover_for_structured,
-        )
-
-    return _call
+    return build_nl_llm_callable(state)
 
 
 def create_app(workspace_root: str | Path | None = None, provider: Optional[str] = None) -> FastAPI:
@@ -1006,6 +980,23 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
             llm_telemetry=meta["llm_telemetry"],
         )
 
+    def _persist_nl_failure_report(vault_dir: Path, diag: dict[str, Any]) -> None:
+        nl_report = diag.get("nl_report")
+        if nl_report is None:
+            nl_report = next(
+                (
+                    item.get("nl_report")
+                    for item in diag.get("attempts", [])
+                    if isinstance(item, dict) and item.get("nl_report") is not None
+                ),
+                None,
+            )
+        if nl_report is not None:
+            (vault_dir / "nl_compile_report.json").write_text(
+                json.dumps(nl_report, indent=2, sort_keys=True, default=str),
+                encoding="utf-8",
+            )
+
     @app.post("/api/v1/research/plan")
     async def api_research_plan(req: ResearchPlanRequest) -> dict[str, Any]:
         """Single-path v2 Research planning (Plan Mode)."""
@@ -1098,6 +1089,7 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                     )),
                     encoding="utf-8",
                 )
+                _persist_nl_failure_report(vault_dir, detail)
                 return {
                     "status": "inconclusive",
                     "code": "PLANNING_VALIDATION_FAILED",
@@ -1184,10 +1176,20 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
             bp = bp.model_copy(update={"feasibility": feasibility})
         bp, seeded = _seed_blueprint_from_uploads(bp, req.attached_research_ids)
         manager.seeded_upload_ids = seeded
-        manager.request_plan(bp)
-        return {"status": "pending_approval", "blueprint": bp.model_dump(),
-                "source": outcome.get("source"),
-                "feasibility": feasibility.model_dump() if feasibility else None}
+        manager.request_plan(
+            bp,
+            literature=plan_ctx.literature,
+            literature_digest=plan_ctx.literature_digest,
+            planner_result=outcome,
+        )
+        intent_bp = (outcome.get("nl_report") or {}).get("blueprint") if isinstance(outcome.get("nl_report"), dict) else None
+        return {
+            "status": "pending_approval",
+            "intent_blueprint": intent_bp,
+            "blueprint": bp.model_dump(),
+            "source": outcome.get("source"),
+            "feasibility": feasibility.model_dump() if feasibility else None,
+        }
 
     @app.post("/api/v1/research/run")
     async def api_research_run(req: ResearchRunRequest) -> dict[str, Any]:
@@ -1302,16 +1304,7 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                         )),
                         encoding="utf-8",
                     )
-                    nl_report = detail.get("nl_report")
-                    if nl_report is None:
-                        nl_report = next(
-                            (item.get("nl_report") for item in detail.get("attempts", []) if isinstance(item, dict) and item.get("nl_report") is not None),
-                            None,
-                        )
-                    if nl_report is not None:
-                        (vault_dir / "nl_compile_report.json").write_text(
-                            json.dumps(nl_report, indent=2, sort_keys=True, default=str), encoding="utf-8"
-                        )
+                    _persist_nl_failure_report(vault_dir, detail)
                     write_vault_manifest(
                         vault_dir,
                         run_id=diag_run_uid,
@@ -1547,34 +1540,87 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
         return await _execute_plan_and_dispatch(background=False)
 
     @app.post("/api/v1/research/action")
-    def api_research_action(req: ResearchActionRequest) -> dict[str, Any]:
-        from invar_agent.runtime.isolation import validate_kernel_ast_allowlist
-
-        def _validate_client_blueprint(raw_bp: dict[str, Any]) -> ResearchBlueprint:
-            bp_obj = parse_blueprint(raw_bp)
-            for code_field in (bp_obj.code_template, bp_obj.unified_module_code):
-                if code_field and str(code_field).strip():
-                    violations = validate_kernel_ast_allowlist(str(code_field), require_simulation_step=True)
-                    if violations:
-                        raise HTTPException(
-                            status_code=422,
-                            detail=f"Client blueprint code failed AST allow-list: {'; '.join(violations)}",
-                        )
-            return bp_obj
+    async def api_research_action(req: ResearchActionRequest) -> dict[str, Any]:
+        from invar_agent.nl import compile_blueprint
+        from invar_agent.research.blueprint_parse import parse_planned_blueprint
+        from invar_agent.research.nl_plan import _make_feasibility
+        from invar_agent.research.sciir_blueprint import sciir_to_research_blueprint
+        from invar_agent.research.sealed_plan import finalize_sealed_blueprint
 
         manager = state.ensure_research_manager()
+
+        async def _recompile_client_intent(raw_payload: dict[str, Any]) -> tuple[ResearchBlueprint, dict[str, Any]]:
+            if "code_template" in raw_payload or "unified_module_code" in raw_payload:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Client may not submit code_template or unified_module_code; submit an IntentBlueprint (invar.intent.v1).",
+                )
+            pending_bp = manager.pending_blueprint
+            orig_prompt = (
+                (pending_bp.research_prompt if pending_bp is not None else "")
+                or str(raw_payload.get("problem_summary") or "")
+                or "edited research intent"
+            )
+            locked = frozenset(
+                str(s.get("id"))
+                for s in (raw_payload.get("symbols") or [])
+                if isinstance(s, dict) and s.get("origin") == "user_explicit" and s.get("id")
+            )
+            cres = compile_blueprint(raw_payload, mode="research", user_prompt=orig_prompt, locked_symbols=locked)
+            if not cres.ok or cres.sealed_sciir is None or cres.blueprint is None:
+                diag_msgs = [f"{d.error_code} ({d.offending_id}): {d.math_explanation}" for d in cres.diagnostics]
+                raise HTTPException(
+                    status_code=422,
+                    detail="IntentBlueprint failed deterministic recompilation: " + ("; ".join(diag_msgs) or "invalid schema"),
+                )
+            sealed = cres.sealed_sciir
+            ibp = cres.blueprint
+            feas = _make_feasibility(ibp.feasibility_verdict, ibp.problem_summary)
+            sciir_bp_dict = await asyncio.to_thread(
+                sciir_to_research_blueprint,
+                sealed,
+                user_prompt=orig_prompt,
+                title=ibp.problem_summary[:120],
+                question_kind=ibp.question_kind,
+                horizon_override=cres.horizon_override,
+                min_steps=cres.min_steps,
+            )
+            finalized = await finalize_sealed_blueprint(
+                sealed=sealed,
+                sciir_bp_dict=sciir_bp_dict,
+                question=orig_prompt,
+                feasibility=feas,
+                source="llm_nl_v2",
+                parse_blueprint_fn=parse_planned_blueprint,
+                extra_result={
+                    "nl_report": {"ok": True, "blueprint": ibp.model_dump(mode="json"), "repair_rounds": 0},
+                    "intent_blueprint_jcs": cres.blueprint_jcs,
+                    "compile_repair_count": 0,
+                    "sci_ir": sealed.ir.model_dump(mode="json"),
+                },
+            )
+            if finalized is None or not finalized.get("blueprint"):
+                raise HTTPException(status_code=422, detail="Recompiled IntentBlueprint failed preflight validation.")
+            bp_obj = ResearchBlueprint.model_validate(finalized["blueprint"])
+            if feas is not None:
+                bp_obj = bp_obj.model_copy(update={"feasibility": feas})
+            return bp_obj, finalized
+
+        client_payload = req.intent_blueprint if req.intent_blueprint is not None else req.blueprint
         if req.action == "approve_plan":
-            if req.blueprint is not None:
-                manager.edit(_validate_client_blueprint(req.blueprint))
+            if client_payload is not None:
+                bp_obj, finalized = await _recompile_client_intent(client_payload)
+                manager.request_plan(bp_obj, planner_result=finalized)
             ok = manager.approve()
             if not ok:
                 raise HTTPException(status_code=409, detail="no pending research plan to approve")
             return {"status": "running", "run_uid": manager.active_run_uid}
         if req.action == "edit_plan":
-            if req.blueprint is None:
-                raise HTTPException(status_code=400, detail="edit_plan requires a blueprint")
-            manager.edit(_validate_client_blueprint(req.blueprint))
-            return {"status": "edited"}
+            if client_payload is None:
+                raise HTTPException(status_code=400, detail="edit_plan requires an intent_blueprint")
+            bp_obj, finalized = await _recompile_client_intent(client_payload)
+            manager.request_plan(bp_obj, planner_result=finalized)
+            return {"status": "edited", "blueprint": bp_obj.model_dump()}
         if req.action == "abort":
             manager.abort()
             return {"status": "aborted"}

@@ -388,11 +388,11 @@ def certified_valid_domain(graph, boundary):
 
 class _Kernel:
     def __init__(self, machine, state, code):
-        from .state_machine import _lower_kernel, v9_transpiler_violations
+        from .kernel_exec import _lower_kernel, v9_transpiler_violations
         if v9_transpiler_violations(code): raise UnsupportedVerification("UNSUPPORTED_EXECUTABLE_SYNTAX")
         self.machine, self.state, self.code = machine, state, code
         self.graph, self.bp = state.ihcg, state.blueprint
-        from .state_machine import _contracts_through_stage
+        from .kernel_exec import _contracts_through_stage
         contracts = _contracts_through_stage(self.bp,state.research_stage)
         self.contract = contracts[-1]
         self.refinement = 8 if getattr(state,"precision_refined",False) else 4
@@ -888,7 +888,7 @@ class DefaultVerificationRunner:
             kernel = _Kernel(self.machine,state,code)
         except UnsupportedVerification as exc:
             if phase == "deductive" and str(exc) in {"PIECEWISE_KERNEL_BINDING_UNSUPPORTED", "RIGOROUS_ROUNDING_BOUND_UNAVAILABLE", "ROUNDING_PROGRAM_UNBOUND"}:
-                from .state_machine import v9_transpiler_violations
+                from .kernel_exec import v9_transpiler_violations
                 if v9_transpiler_violations(code):
                     raise
                 formal_eqs = {k: e.expression for k, e in graph.equations.items()}

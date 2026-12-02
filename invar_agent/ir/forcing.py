@@ -1,8 +1,43 @@
-"""Pure piecewise-forcing grid alignment and segment merging (layer 2: ir)."""
+"""Pure piecewise-forcing schema, grid alignment, and segment merging (layer 1: ir)."""
 from __future__ import annotations
 
 from fractions import Fraction
+import math
 from math import ceil, gcd, lcm
+from pydantic import BaseModel, ConfigDict, model_validator
+
+
+class ForcingSegment(BaseModel):
+    """Exact-rational time segment for piecewise-constant time forcing (UPG-006 / NF-04)."""
+
+    model_config = ConfigDict(extra="forbid")
+    t_start: str
+    t_end: str
+    values: dict[str, str]
+
+
+class ForcingSchedule(BaseModel):
+    """Contiguous, ordered time-forcing schedule covering the integration horizon."""
+
+    model_config = ConfigDict(extra="forbid")
+    symbols: tuple[str, ...]
+    segments: tuple[ForcingSegment, ...]
+
+    @model_validator(mode="after")
+    def validate_segments(self):
+        names = set(self.symbols)
+        if not names or len(names) != len(self.symbols) or not self.segments:
+            raise ValueError("forcing schedule requires unique symbols and nonempty segments")
+        end = None
+        for segment in self.segments:
+            start, stop = Fraction(segment.t_start), Fraction(segment.t_end)
+            if (end is not None and start != end) or start >= stop or set(segment.values) != names:
+                raise ValueError("forcing segments must be contiguous and bind every forcing symbol")
+            for value in segment.values.values():
+                if not math.isfinite(float(Fraction(value))):
+                    raise ValueError("forcing values must be finite")
+            end = stop
+        return self
 
 
 def aligned_steps(schedule, minimum_steps: int, *, budget: int) -> int:

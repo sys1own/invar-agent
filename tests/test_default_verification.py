@@ -41,7 +41,7 @@ async def test_offline_default_runner_real_pipeline(tmp_path,mode,verdict):
     certificate = parse_run_certificate(state.meaningfulness_certificate)
     assert state.epistemic_verdict == verdict, certificate.model_dump_json(indent=2)
     assert certificate.epistemic_verdict.value == verdict
-    if verdict == "VERIFIED_FALSIFICATION": assert state.heal_count == 0
+    if verdict == "VERIFIED_FALSIFICATION": assert not hasattr(state, "heal_count")
     if verdict == "VERIFIED_BOUNDARY_DISCOVERY":
         assert certificate.certified_valid_domain and certificate.domain_compression_bits > 0
         assert certificate.certified_valid_domain["theta"][0] > 1

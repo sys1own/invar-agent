@@ -14,7 +14,9 @@ from invar_agent.research.epistemic import ExecutionEvidence, incomplete_certifi
 from invar_agent.research.falsification import WitnessEvaluation
 from invar_agent.research.reference_annotations import ANNOTATIONS, typed_reference_packs
 from invar_agent.research.extractor import ReferenceRegistry as LEGACY_PACKS
-from invar_agent.research.state_machine import ResearchStateMachine, _lower_kernel, _reconcile_hallucinated_bounds, code_hash
+from invar_agent.research.accretion import code_hash
+from invar_agent.research.kernel_exec import _lower_kernel
+from invar_agent.research.state_machine import ResearchStateMachine
 from invar_agent.research.vault import ResearchVaultManager
 from invar_agent.runtime.cabi_bridge import DynamicCABIBridge
 from invar_agent.schemas.research import ResearchBlueprint
@@ -50,7 +52,7 @@ async def test_deductive_terminal_has_zero_heals_and_receipted_vault_report(tmp_
         verification_runner=lambda **kw: evidence(kw["code"]))
     result = await machine.run(blueprint())
     assert result.epistemic_verdict == "VERIFIED_FALSIFICATION"
-    assert result.heal_count == 0 and result.status == "VERIFIED_FALSIFICATION"
+    assert not hasattr(result, "heal_count") and result.status == "VERIFIED_FALSIFICATION"
     certificate = parse_run_certificate(result.meaningfulness_certificate)
     assert all(m.meaningfulness_gates(certificate).values())
     vault = ResearchVaultManager(tmp_path)
@@ -124,7 +126,6 @@ def test_compiled_and_python_purity_counters_match_real_intervention(tmp_path, h
 
 
 def test_recalibration_is_permanently_disabled_and_reserved_diag_cannot_be_forged():
-    assert _reconcile_hallucinated_bounds("state[0] >= 10", [1.0], {}) is None
     original = "def simulation_step(buf, dt):\n    buf.data[0] = 1.0\n"
     with pytest.raises(ValueError, match="T-FORBID-RECALIBRATION"):
         assert_sealed_observables(original, original.replace("1.0", "2.0"), {0})

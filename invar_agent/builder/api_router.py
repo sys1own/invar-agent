@@ -270,9 +270,9 @@ def create_builder_router(state):
             ids = [item.removeprefix('@research:') for item in ids]
             for item in ids:
                 identifier(item)
-            from invar_agent.server import _nl_llm_callable
+            from invar_agent.nl import build_nl_llm_callable
 
-            nl_caller = _nl_llm_callable(state)
+            nl_caller = build_nl_llm_callable(state)
             use_nl_spec = bool(spec_text and spec_text.strip() and nl_caller is not None)
             if spec_text and spec_text.strip() and not use_nl_spec:
                 spec_path = stage / 'inline_spec.md'

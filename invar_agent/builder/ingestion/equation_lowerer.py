@@ -10,6 +10,7 @@ import sympy as sp
 import z3
 from sympy.parsing.latex import parse_latex
 
+from invar_agent.ir.units import BUILDER_ORDER
 from invar_agent.latex_normalizer import canonicalize_math_content, repair_json_control_escapes
 from invar_agent.research.extractor import normalize_to_si, lookup_reference_registry
 
@@ -372,6 +373,8 @@ def check_z3(ir: CanonicalResearchIR) -> None:
 
 
 def _check_z3_locked(ir: CanonicalResearchIR) -> None:
+    from invar_agent.runtime.isolation import is_on_z3_thread
+    assert is_on_z3_thread()
     solver = z3.Solver()
     solver.set(timeout=2000)
     const_vals = {}
@@ -539,7 +542,7 @@ def lower_and_verify_equations(raw_eqs: list[RawEquation], raw_constants: list[R
                         p = tuple(int(v) for v in exps)
                         unit_lbl = "*".join(
                             b + (f"^{pw}" if pw != 1 else "")
-                            for b, pw in zip(("m", "kg", "s", "A", "K", "mol", "cd"), p)
+                            for b, pw in zip(BUILDER_ORDER, p)
                             if pw
                         ) or "1"
                         dimensions[name] = SIDimensionVectorModel(exponents=p, canonical_unit=unit_lbl).model_dump()

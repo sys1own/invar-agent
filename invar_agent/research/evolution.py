@@ -167,7 +167,7 @@ def symbol_slots(names, blueprint, code):
 
 def parameter_bindings(blueprint, metadata):
     from .extractor import normalize_to_si
-    from ..builder.ingestion.equation_lowerer import unit_dimension
+    from ..ir.units import parse_unit as unit_dimension
     evidence = structured_evidence(blueprint, metadata)
     parameters = evidence.get('parameters') or {}
     output = {}
@@ -895,8 +895,37 @@ class _SymbolicKernel:
         return {}, None
 
 
+def _equation_parts(text: str):
+    from sympy.parsing.latex import parse_latex
+    from sympy.parsing.sympy_parser import parse_expr, standard_transformations, implicit_multiplication_application, convert_xor
+    from ..latex_normalizer import canonicalize_math_content
+
+    parts = re.split(r"(<=|>=|==|=|<|>)", text, maxsplit=1)
+    if len(parts) != 3:
+        raise ValueError("Equation requires a relation")
+    left, relation, right = parts
+    left = re.sub(r"\\partial_t\s*([A-Za-z_]\w*)", r"\1", left)
+    left = re.sub(r"\bd([A-Za-z_]\w*)/dt\b", r"\1", left)
+    left = re.sub(r"\\dot\{([A-Za-z_]\w*)\}", r"\1", left)
+    left = re.sub(r"\\frac\{d\s*([A-Za-z_]\w*)\}\{d\s*t\}", r"\1", left)
+    left = re.sub(r"([A-Za-z_]\w*)\((?:0|t_?0)\)", r"\1", left)
+    if re.fullmatch(rf"\s*{NUMBER}\s*", right.strip()):
+        left = re.sub(r"([A-Za-z_]\w*)_0\b", r"\1", left)
+    left = re.sub(r"([A-Za-z_]\w*)_\{?n\s*\+\s*1\}?", r"\1", left)
+    tf = standard_transformations + (implicit_multiplication_application, convert_xor)
+
+    def _parse(expr_text: str):
+        cleaned = canonicalize_math_content(expr_text).strip()
+        try:
+            return parse_expr(cleaned, transformations=tf)
+        except Exception:
+            return parse_latex(cleaned)
+
+    return _parse(left.strip()), relation, _parse(right.strip())
+
+
 def recover_evolution(blueprint, metadata, code):
-    from ..builder.ingestion.equation_lowerer import equation_parts
+    equation_parts = _equation_parts
     evidence = structured_evidence(blueprint, metadata)
     laws, origins = {}, {}
     for item in evidence.get('equations') or []:

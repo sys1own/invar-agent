@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from invar_agent.ir.lower_uast import sciir_to_research_blueprint
+from invar_agent.research.sciir_blueprint import sciir_to_research_blueprint
 from invar_agent.research import meaningfulness as m
 from invar_agent.research.blueprint_compiler import compile_and_preflight_blueprint
 from invar_agent.research.claim_ledger import (

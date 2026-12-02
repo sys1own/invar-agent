@@ -1,4 +1,4 @@
-from invar_agent.ir.lower_uast import sciir_to_research_blueprint
+from invar_agent.research.sciir_blueprint import sciir_to_research_blueprint
 from invar_agent.nl import compile_blueprint
 from invar_agent.nl.contracts import (
     IntentBlueprint,
