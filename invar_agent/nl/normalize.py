@@ -1058,6 +1058,8 @@ def normalize_blueprint(
                 # keeping it as a parameter would only invite case-only name collisions (t vs T).
                 if indep_var_out == s.name:
                     indep_var_out = ""
+                assumptions = [a.model_copy(update={"symbol_or_eq_ref": "root"}) if a.symbol_or_eq_ref == s.name else a
+                               for a in assumptions]
                 ledger_notes.append(f"dropped_unreferenced_algebraic_independent:{s.name}")
                 continue
             if s.role == "independent" and s.domain_low.strip() and s.domain_high.strip():
