@@ -141,6 +141,9 @@ def build_diagnostic_slice(
                 if m_undef:
                     allowed.add(f"symbols:{m_undef.group(1)}")
             eq = eq_by_id.get(oid)
+            if d.error_code == "E_UNSUPPORTED_ARCHETYPE" and eq is not None and eq.solve_for.strip():
+                unknown = eq.solve_for.strip()  # its replacement is a reduction or an analysis, not an equation
+                allowed.update({f"symbols:{unknown}", f"functionals:+{unknown}", "analyses:+an_equilibrium"})
             if d.error_code in ("E_REGIME_OVERLAP", "E_OVERDETERMINED_SYSTEM") and eq is not None:
                 for other_eq in blueprint.equations:
                     if other_eq.lhs == eq.lhs:

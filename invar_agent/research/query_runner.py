@@ -156,11 +156,12 @@ def _telemetry_quantities(state: Any) -> list[ComputedQuantity]:
 
 
 def _requested_queries(sci: Mapping[str, Any], steady: bool) -> list[dict[str, Any]]:
-    """Explicit queries plus requested trajectory reductions; a bare time model reports its final states."""
+    """Explicit queries plus requested trajectory reductions; a bare time model reports its final states and outputs."""
     queries = [dict(q) for q in sci.get("queries") or []]
     queries += [_query_for_output(sci, o["target"]) for o in sci.get("observables") or [] if o.get("reduction") in _REDUCTION_OPS]
     if not queries and not steady and sci.get("archetype") == "ODE_PDE":
         queries = [{"output": s["name"], "op": "final", "body": s["name"]} for s in sci.get("symbols", []) if s.get("role") == "STATE"]
+        queries += [_query_for_output(sci, o["target"]) for o in sci.get("observables") or []]  # a derived value is an answer too
     return queries[:32]
 
 

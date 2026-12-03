@@ -10,6 +10,7 @@ from typing import Any, Literal, Mapping
 from invar_agent.ir.expr_ast import BoolN, Cmp, Expr, Pred
 from invar_agent.ir.query import ProbeOutOfDomainError, parse_functional_target
 from invar_agent.ir.state_family import MAX_VERIFIER_VARIABLES
+from invar_agent.ir.units import UnitError, parse_unit
 from invar_agent.nl.contracts import DiagnosticItem, IntentBlueprint, IntentEquation
 from invar_agent.nl.expressions import (
     ParsedLHS,
@@ -384,6 +385,13 @@ def _pole_ranges(blueprint: IntentBlueprint) -> list[DiagnosticItem]:
     return out
 
 
+def _differ_in_dimension(first: str, second: str) -> bool:
+    try:
+        return parse_unit(first.strip() or "1").dim != parse_unit(second.strip() or "1").dim
+    except UnitError:
+        return False
+
+
 def analyze_structure(
     blueprint: IntentBlueprint,
     *,
@@ -395,13 +403,14 @@ def analyze_structure(
 
     # Case-only duplicate symbol collision check (E_ALIAS_COLLISION).
     # Allow an independent variable (e.g. time 't') to coexist with a different-case
-    # non-independent physical quantity (e.g. temperature 'T') since all backends are case-sensitive.
-    lower_seen: dict[str, tuple[str, str]] = {}
+    # non-independent physical quantity (e.g. temperature 'T') since all backends are case-sensitive;
+    # so may two names whose declared units differ in dimension, which cannot be one quantity twice.
+    lower_seen: dict[str, tuple[str, str, str]] = {}
     for s in blueprint.symbols:
         lk = s.name.lower()
         if lk in lower_seen and lower_seen[lk][0] != s.name:
-            prev_name, prev_role = lower_seen[lk]
-            if (prev_role == "independent") != (s.role == "independent"):
+            prev_name, prev_role, prev_unit = lower_seen[lk]
+            if (prev_role == "independent") != (s.role == "independent") or _differ_in_dimension(prev_unit, s.unit):
                 continue
             diags.append(
                 DiagnosticItem(
@@ -413,7 +422,7 @@ def analyze_structure(
                 )
             )
         else:
-            lower_seen[lk] = (s.name, s.role)
+            lower_seen[lk] = (s.name, s.role, s.unit)
 
     sym_by_name = {s.name: s for s in blueprint.symbols}
     declared_names = frozenset(sym_by_name.keys())
@@ -1008,6 +1017,18 @@ def analyze_structure(
             research_archetype = "MONTE_CARLO"
         elif has_ode_or_fam:
             research_archetype = "ODE_PDE"
+            diags.extend(
+                DiagnosticItem(
+                    error_code="E_UNSUPPORTED_ARCHETYPE",
+                    offending_collection="equations",
+                    offending_id=e.id,
+                    math_explanation="A model with a trajectory cannot also solve residual or fixed-point equations: "
+                    'remove it and its unknown symbol. A time is asked as the functional {"id":"t_x","op":"first_time",'
+                    '"target":"X <= level","window_low":"","window_high":""}; an equilibrium as an analyses entry.',
+                    valid_options=["remove the equation", "functionals op first_time", "analyses kind equilibrium"],
+                )
+                for e in blueprint.equations if e.form in ("implicit_residual", "fixed_point_map")
+            )
         elif has_rec:
             diags.append(
                 DiagnosticItem(

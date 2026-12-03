@@ -1073,7 +1073,10 @@ pub fn check_scope_and_lower(req: &ScopeCheckRequest) -> ScopeCheckResponse {
                         } else {
                             target_decl.dimension.exponents
                         };
-                        let is_literal_zero = matches!(node, ExprNode::Const { value, .. } if value == 0.0);
+                        // A residual F = 0 has its own dimension, unrelated to the unknown it determines;
+                        // its terms are still checked for homogeneity while lowering.
+                        let is_literal_zero = matches!(node, ExprNode::Const { value, .. } if value == 0.0)
+                            || eq.semantics == Some(EquationSemantics::Residual);
                         if !is_literal_zero {
                             if let Some(rd) = rhs_dim {
                                 if !dim_eq(&rd, &expected_dim) {

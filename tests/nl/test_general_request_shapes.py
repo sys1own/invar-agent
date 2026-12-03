@@ -13,9 +13,11 @@ from invar_agent.ir.units import DIM_ZERO, parse_unit
 from invar_agent.llm.structured import StructuredResult
 from invar_agent.nl import compile_blueprint
 from invar_agent.nl.contracts import DiagnosticItem
+from invar_agent.nl.normalize import pre_normalize_raw_blueprint
 from invar_agent.nl.repair import build_diagnostic_slice
 from invar_agent.research.claim_ledger import is_design_request
 from invar_agent.research.nl_plan import plan_with_nl_frontend
+from invar_agent.research.smt import check_blueprint_feasibility_smt
 from tests.fixtures.nl.golden_blueprints import asm, claim, doc, eq, sym
 from tests.nl.test_query_execution import _PREAMBLE, _document, _functional, _run
 
@@ -254,3 +256,103 @@ def test_a_clarification_survives_repairs_that_cannot_complete_the_model() -> No
     assert planned["blueprint"] is None
     assert planned["feasibility"].verdict.value == "NEEDS_CLARIFICATION"
     assert planned["feasibility"].questions == document["clarification_needed"]
+
+
+@pytest.mark.serial
+@pytest.mark.parametrize("guard", ["t >= 0", "0 <= t and t <= 20"])
+def test_a_number_assigned_to_a_dimensioned_symbol_is_a_constant_of_that_unit(guard: str, tmp_path: Path) -> None:
+    prompt = (
+        "A tank level h starts at 0.2 m and obeys d(h)/dt = (g_in - h)/tau with tau = 5 s. "
+        "A setpoint g_in of 1.5 m is applied from the start. Simulate for 20 s and report the final level."
+    )
+    document = doc(
+        "COMPUTE", "ENGINEERING_CTRL", "Tank filling.",
+        [sym("t", "independent", "s", ""), sym("h", "state", "m", "0.2"), sym("g_in", "input_signal", "m", ""),
+         sym("tau", "constant", "s", "5")],
+        [eq("eq_h", "ode", "d(h)/dt", "(g_in - h)/tau"), eq("eq_g", "algebraic_explicit", "g_in", "1.5", regime=guard)],
+        items=[claim("q1", "REQUESTED_QUANTITY", "h_end", "report the final level")],
+        functionals=[_functional("h_end", "final", "h")], ledger=[], indep="t", lo="0", hi="20",
+    )
+    compiled = compile_blueprint(pre_normalize_raw_blueprint(document), mode="research", user_prompt=prompt)
+    assert compiled.ok, compiled.diagnostics
+    assert [(s.role, s.value_expr) for s in compiled.blueprint.symbols if s.name == "g_in"] == [("constant", "1.5")]
+    state = _run(prompt, document, tmp_path)
+    assert state.status == "COMPUTED_NO_CLAIM", state.reason_code
+    (level,) = state.meaningfulness_certificate.quantities
+    assert level.lo <= 1.5 - 1.3 * math.exp(-4.0) <= level.hi
+
+
+@pytest.mark.parametrize("verdict, impossible", [("REFUSED_IMPOSSIBLE", True), ("OPTIMAL_DIRECT", False)])
+def test_requirements_of_an_order_the_model_refuses_are_checked_for_contradiction(verdict, impossible) -> None:
+    prompt = "Design a flat roof panel whose deflection w satisfies w >= 30 mm and w <= 4 mm."
+    document = doc(
+        "MIXED", "ENGINEERING_CTRL", "Panel sizing.",
+        [sym("w", "parameter", "mm", "", "0", "100")], [],
+        items=[
+            claim("c1", "HYPOTHESIS_CLAIM", "w >= 30", "w >= 30 mm", "forall_domain", "none", "mm"),
+            claim("c2", "HYPOTHESIS_CLAIM", "w <= 4", "w <= 4 mm", "forall_domain", "none", "mm"),
+        ],
+        functionals=[], ledger=[], indep="", lo="", hi="",
+    )
+    document["feasibility_verdict"] = verdict
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    result = check_blueprint_feasibility_smt(compiled.blueprint, prompt)
+    assert (result.status == "UNSAT") is impossible, result
+    if impossible:
+        assert len(result.core_items) == 2
+
+
+def test_names_differing_only_in_case_may_denote_quantities_of_different_dimension() -> None:
+    prompt = "A cart covers D_lap = 120 m at v = 4 m/s. Compute the lap time d_lap."
+    document = doc(
+        "COMPUTE", "ENGINEERING_CTRL", "Lap time.",
+        [sym("D_lap", "constant", "m", "120"), sym("v", "constant", "m/s", "4"), sym("d_lap", "output_metric", "s", "")],
+        [eq("eq_t", "algebraic_explicit", "d_lap", "D_lap / v")],
+        items=[claim("q1", "REQUESTED_QUANTITY", "d_lap", "Compute the lap time d_lap")],
+        functionals=[], ledger=[], indep="", lo="", hi="",
+    )
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert compiled.ok, compiled.diagnostics
+
+
+def test_a_residual_unknown_need_not_share_the_dimension_of_its_residual() -> None:
+    prompt = "A spring of stiffness k_s = 200 N/m carries a load F_load = 30 N. Solve for the extension x_s."
+    document = doc(
+        "COMPUTE", "ENGINEERING_CTRL", "Spring extension.",
+        [sym("k_s", "constant", "N/m", "200"), sym("F_load", "constant", "N", "30"), sym("x_s", "auxiliary", "m", "", "0", "1")],
+        [eq("eq_r", "implicit_residual", "0", "k_s * x_s - F_load", solve="x_s")],
+        items=[claim("q1", "REQUESTED_QUANTITY", "x_s", "Solve for the extension x_s")],
+        functionals=[], ledger=[], indep="", lo="", hi="",
+    )
+    planned = _plan(prompt, document)
+    assert planned["blueprint"] is not None, planned["feasibility"]
+
+
+def test_a_trajectory_model_with_a_residual_is_sent_back_for_repair() -> None:
+    prompt = "A level q starts at 8 and decays by d(q)/dt = -q/4 per second over 20 s. Find when q reaches 2."
+    document = doc(
+        "COMPUTE", "ENGINEERING_CTRL", "Decay.",
+        [sym("t", "independent", "s", ""), sym("q", "state", "1", "8"), sym("tau", "constant", "s", "4"),
+         sym("t_hit", "output_metric", "s", "")],
+        [eq("eq_q", "ode", "d(q)/dt", "-q / tau"),
+         eq("eq_r", "implicit_residual", "0", "8 * exp(-t_hit / tau) - 2", solve="t_hit")],
+        items=[claim("q1", "REQUESTED_QUANTITY", "t_hit", "Find when q reaches 2")],
+        functionals=[], ledger=[], indep="t", lo="0", hi="20",
+    )
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert not compiled.ok
+    assert any(d.error_code == "E_UNSUPPORTED_ARCHETYPE" and d.offending_id == "eq_r" for d in compiled.diagnostics), compiled.diagnostics
+
+
+@pytest.mark.serial
+def test_a_bare_time_model_also_reports_its_derived_outputs(tmp_path: Path) -> None:
+    prompt = _PREAMBLE + "Simulate it and give the settling estimate T_settle."
+    document = _document([claim("q1", "REQUESTED_QUANTITY", "T_settle", "give the settling estimate T_settle")], [])
+    state_name = next(s["name"] for s in document["symbols"] if s["role"] == "state")
+    document["symbols"].append(sym("T_settle", "output_metric", "1", ""))
+    document["equations"].append(eq("eq_settle", "algebraic_explicit", "T_settle", "4 / 0.4"))
+    state = _run(prompt, document, tmp_path)
+    assert state.status == "COMPUTED_NO_CLAIM", state.reason_code
+    values = {q.name: q for q in state.meaningfulness_certificate.quantities}
+    assert set(values) == {state_name, "T_settle"}
+    assert values["T_settle"].lo <= 10.0 <= values["T_settle"].hi

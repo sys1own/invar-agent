@@ -47,6 +47,8 @@ GRAMMAR AND CONSTRUCTS (the compiler accepts exactly these)
   the whole horizon; op point puts the time in window_low.
 - Never write an expression on an equation lhs. Ids use letters, digits and underscore.
 - Never name a symbol e, pi, d, state, dt or a function name; write e_rough, d_pipe, and so on.
+- A number added to or subtracted from a quantity that has a unit is not left bare inside an
+  equation: declare it as a constant symbol with that unit and use the symbol (zero excepted).
 - Every parameter, constant and initial state in the DERIVATION table keeps its numeric value_expr,
   including assumed_default and literature_standard ones. Never leave a value empty when the
   derivation gave one.

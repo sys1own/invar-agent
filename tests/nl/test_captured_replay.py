@@ -20,4 +20,9 @@ def test_captures_are_present() -> None:
 def test_captured_payload_still_compiles(path: Path) -> None:
     case = json.loads(path.read_text(encoding="utf-8"))
     result = compile_blueprint(pre_normalize_raw_blueprint(case["blueprint"]), mode=case["mode"], user_prompt=case["prompt"])
+    forms = {e["form"] for e in case["blueprint"]["equations"]}
+    if case["mode"] == "research" and "ode" in forms and forms & {"implicit_residual", "fixed_point_map"} and not result.ok:
+        # No executor solves a trajectory and a residual together: unfolded residuals go back for repair.
+        assert {d.error_code for d in result.diagnostics} == {"E_UNSUPPORTED_ARCHETYPE"}, result.diagnostics
+        return
     assert result.ok, result.diagnostics

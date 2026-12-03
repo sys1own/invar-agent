@@ -452,13 +452,14 @@ def _extract_blueprint_candidates(blueprint: Any, prompt_nfc: str) -> Tuple[List
 
     has_dynamical = any(getattr(eq, "form", "") in {"ode", "discrete_recurrence", "fixed_point_map"} for eq in (getattr(blueprint, "equations", ()) or ())) or bool(getattr(blueprint, "families", ()) or ())
     qkind = str(getattr(blueprint, "question_kind", "") or "")
-    ordered = qkind == "EXISTENTIAL" and not has_dynamical and is_design_request(prompt_nfc)
+    refusing = str(getattr(blueprint, "feasibility_verdict", "") or "") == "REFUSED_IMPOSSIBLE"
+    ordered = (qkind == "EXISTENTIAL" or refusing) and not has_dynamical and is_design_request(prompt_nfc)
     admitted_roles = {"OPERATING_DOMAIN", "BUILDER_SOFTWARE_REQUIREMENT", "DEFINITIONAL_IDENTITY"} | ({"HYPOTHESIS_CLAIM"} if qkind == "DESIGN" else set())
     cands: List[_CandidateConstraint] = []
     grounded_item_syms: set[str] = set()
 
     for item in getattr(blueprint, "intent_items", ()) or ():
-        design = ordered and getattr(item, "quantifier", "") == "exists_domain"  # a false asserted hypothesis stays a falsification
+        design = ordered and (refusing or getattr(item, "quantifier", "") == "exists_domain")  # a false asserted hypothesis stays a falsification
         if getattr(item, "role", "") not in admitted_roles and not (design and item.role == "HYPOTHESIS_CLAIM"): continue
         expr_str, quote = getattr(item, "predicate_expr", "") or "", getattr(item, "source_quote", "") or ""
         if not _is_prompt_grounded(quote, expr_str, prompt_nfc): continue

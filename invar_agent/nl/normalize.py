@@ -869,6 +869,18 @@ def normalize_blueprint(
             )
             ledger_notes.append(f"rerouted_eigenvalue_analysis:{s.name}")
 
+    # `x = 1.5` with x measured in a unit is a constant of that unit, not an equation in a bare number.
+    defining = [e.lhs.strip() for e in equations]
+    literals = {e.lhs.strip(): e.rhs.strip() for e in equations
+                if e.form == "algebraic_explicit" and _covers_horizon(e.regime_condition, blueprint) and defining.count(e.lhs.strip()) == 1
+                and re.fullmatch(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?", e.rhs.strip())}
+    for index, s in enumerate(symbols):
+        value = literals.get(s.name, "")
+        if s.role in ("input_signal", "auxiliary", "parameter", "constant") and value and s.value_expr.strip() in ("", value):
+            symbols[index] = s.model_copy(update={"role": "constant", "value_expr": value})
+            equations = [e for e in equations if e.lhs.strip() != s.name]
+            ledger_notes.append(f"literal_definition_is_constant:{s.name}")
+
     # A smallest/largest-value search whose output names the sought value itself runs on the condition
     # quoted inside that request, else on the only condition of the whole request.
     for index, an in enumerate(analyses_out):
@@ -1184,6 +1196,24 @@ def _fix_leading_slash_unit(unit: str) -> str:
     """`/kWh` -> `1/kWh`: a bare reciprocal unit is not valid grammar but its meaning is unambiguous."""
     u = unit.strip()
     return "1" + u if u.startswith("/") else unit
+
+
+def _covers_horizon(guard: str, blueprint: IntentBlueprint) -> bool:
+    """An empty guard, or a conjunction of non-strict time bounds that the whole horizon satisfies."""
+    time = blueprint.independent_var.strip()
+    for part in filter(None, (p.replace(" ", "") for p in re.split(r"\band\b", guard))):
+        m = re.fullmatch(r"(.+?)(<=|>=)(.+)", part)
+        if m is None or time not in (m.group(1), m.group(3)):
+            return False
+        bound = m.group(3) if m.group(1) == time else m.group(1)
+        lower = (m.group(2) == ">=") == (m.group(1) == time)
+        try:
+            gap = float(blueprint.horizon_low if lower else blueprint.horizon_high) - float(bound)
+        except ValueError:
+            return False
+        if gap < 0 if lower else gap > 0:
+            return False
+    return True
 
 
 def pre_normalize_raw_blueprint(raw: dict[str, Any]) -> dict[str, Any]:
