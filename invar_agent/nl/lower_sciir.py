@@ -8,7 +8,7 @@ import math
 import re
 from typing import Any
 
-from invar_agent.ir.expr_ast import BoolN, Cmp, Cond, Expr, parse_expr
+from invar_agent.ir.expr_ast import Binary, BoolN, Cmp, Cond, Const, Expr, parse_expr
 from invar_agent.ir.query import LevelSetSpec, ProbeOutOfDomainError, TrajectoryQuery, parse_functional_target
 from invar_agent.ir.units import DIM_ZERO, _dim_add, _dim_scale, _dim_sub
 from invar_agent.ir.ihcg_bridge import (
@@ -50,6 +50,7 @@ from invar_agent.ir.unit_algebra import (
 )
 from invar_agent.nl.contracts import DiagnosticItem, IntentBlueprint, IntentSymbol
 from invar_agent.nl.expressions import (
+    ast_to_sympy,
     eval_constant_expr,
     eval_constant_float,
     parse_and_validate_expr,
@@ -679,6 +680,7 @@ def lower_to_sciir(
     # 6. Lower HYPOTHESIS_CLAIM items to RawObligationDraft (never mutating claim numbers!)
     obligations: list[RawObligationDraft] = []
     all_decl_and_func = declared_names | frozenset(f.id for f in blueprint.functionals)
+    parameter_names = {s.name for s in blueprint.symbols if s.role in ("parameter", "constant")}
     for item in blueprint.intent_items:
         if item.role != "HYPOTHESIS_CLAIM":
             continue
@@ -822,6 +824,29 @@ def lower_to_sciir(
                         lhs_text = cu_name
 
             ob_id = item.id if len(cmps) == 1 else f"{item.id}_{idx_c + 1}"
+            # A claim about an expression of parameters alone is a claim about a derived quantity; the
+            # bare bound on one parameter stays as written (it only restates the input).
+            for side, other in ((cmp_node.lhs, cmp_node.rhs), (cmp_node.rhs, cmp_node.lhs)):
+                if not (isinstance(side, Binary) and isinstance(other, Const)):
+                    continue
+                names = {str(v) for v in ast_to_sympy(side).free_symbols}
+                if names and names <= parameter_names:
+                    try:
+                        rewritten = rewrite_expression_units(side, None, sym_units, render_dialect="sci_text").expr
+                        _, node_unit = _infer_expr(side, sym_units, [])
+                    except UnitAlgebraError:
+                        continue
+                    derived = f"{ob_id}_value"
+                    symbol_decls.append(SymbolDecl(
+                        name=derived, role=SlotRole.DERIVED_OBSERVABLE,
+                        dimension=SiDimension(exponents=[(f.numerator, f.denominator) for f in node_unit.dim], unit_label="1"),
+                        description=f"Quantity bounded by claim {item.id}",
+                    ))
+                    obs_drafts.append(RawEquationDraft(target=derived, semantics="ASSIGN", expr_text=render_for_sciir(rewritten)))
+                    if side is cmp_node.lhs:
+                        lhs_text = derived
+                    else:
+                        rhs_text = derived
             obligations.append(
                 RawObligationDraft(
                     id=ob_id,

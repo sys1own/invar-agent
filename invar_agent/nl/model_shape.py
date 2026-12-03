@@ -152,3 +152,32 @@ def declare_independent_variable(bp: IntentBlueprint, unit: str) -> IntentBluepr
     )
     return bp.model_copy(update={"symbols": [symbol, *bp.symbols],
                                  "assumptions_ledger": [*bp.assumptions_ledger, note]})
+
+
+_TARGET = re.compile(r"\s*(?:d\(\s*([A-Za-z][A-Za-z0-9_]*)\s*\)\s*/.*|([A-Za-z][A-Za-z0-9_]*)(?:\s*\[.*)?)\s*")
+_PREFIX = re.compile(r"\s*(exists|forall)\b([^:<>=]*):\s*", re.IGNORECASE)
+
+
+def promote_swept_quantities(bp: IntentBlueprint) -> tuple[IntentBlueprint, list[str]]:
+    """A bounded quantity that nothing defines is swept over its box; a restated quantifier prefix is dropped."""
+    defined = {e.solve_for.strip() for e in bp.equations} | {f.state_name for f in bp.families}
+    for e in bp.equations:
+        if m := _TARGET.fullmatch(e.lhs):
+            defined.add(m.group(1) or m.group(2))
+    notes: list[str] = []
+    symbols = []
+    for s in bp.symbols:
+        if (s.role in ("state", "auxiliary") and s.name not in defined and not s.value_expr.strip()
+                and s.domain_low.strip() and s.domain_high.strip()):
+            s = s.model_copy(update={"role": "parameter"})
+            notes.append(f"{s.name} has a range and no defining equation: swept as a parameter")
+        symbols.append(s)
+    swept = {s.name for s in symbols if s.role == "parameter"}
+    items = []
+    for item in bp.intent_items:
+        m = _PREFIX.match(item.predicate_expr)
+        if m and item.quantifier == f"{m.group(1).lower()}_domain" and set(_IDENT.findall(m.group(2))) - {"in", "and"} <= swept:
+            item = item.model_copy(update={"predicate_expr": item.predicate_expr[m.end():]})
+            notes.append(f"claim {item.id}: quantifier prefix restates {item.quantifier}")
+        items.append(item)
+    return bp.model_copy(update={"symbols": symbols, "intent_items": items}), notes

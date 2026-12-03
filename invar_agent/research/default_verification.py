@@ -877,8 +877,7 @@ class DefaultVerificationRunner:
     def evaluate(self, *, phase, state, code, uast=None, results=()):
         graph = state.ihcg
         if phase == "deductive":
-            deductive_eligible = graph.quantifier_mode != "EXISTS" or bool(graph.environmental_assumptions) or any(o.obligation_class == "CONSERVATION_GUARD" for o in graph.obligations)
-            if not deductive_eligible: return None
+            if not m.deductive_refutation_eligible(graph): return None
             audit = m.classify_contract_vacuity(graph,list(_model_constraints(graph).values()))
             if audit.classification != "INFEASIBLE_UNDER_MODEL": return None
         if graph.archetype in {"MONTE_CARLO", "FIXED_POINT"}:
@@ -1005,7 +1004,9 @@ class DefaultVerificationRunner:
         else:
             rows = []
             for fraction in (0.25,0.5,0.75):
-                anchor = {p:graph.omega[p][0]+fraction*(graph.omega[p][1]-graph.omega[p][0]) for p in parameters}
+                # Per-parameter golden-ratio offsets: anchors on the box diagonal can sit on a stationary manifold.
+                anchor = {p:graph.omega[p][0]+(0.05+0.9*((fraction+k*0.6180339887498949)%1.0))*(graph.omega[p][1]-graph.omega[p][0])
+                    for k,p in enumerate(parameters)}
                 columns = []
                 for parameter in parameters:
                     lo,hi = graph.omega[parameter]

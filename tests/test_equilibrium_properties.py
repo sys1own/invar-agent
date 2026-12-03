@@ -93,3 +93,23 @@ def test_claimless_run_reports_certified_values_not_residuals(build, tmp_path: P
     for name, truth in (("u", 2.0), ("v", 1.75)):
         found = quantities[f"{name}[equilibrium 1]"]
         assert found.method == "FIXED_POINT_KRAWCZYK" and found.lo <= truth <= found.hi
+
+
+def _existence_claim(threshold: int):
+    quote = f"m * n > {threshold}"
+    return doc(
+        "EXISTENTIAL", "ENGINEERING_CTRL", "Two settings.",
+        [sym("m", "parameter", "1", "2", "1", "4"), sym("n", "parameter", "1", "2", "1", "5")], [],
+        items=[claim("c1", "HYPOTHESIS_CLAIM", quote, quote, "exists_domain", "none", "1")],
+        indep="", lo="", hi="",
+    )
+
+
+def test_impossible_existence_claim_over_a_swept_box_is_refuted_exactly(tmp_path: Path) -> None:
+    state = _run("Is there any setting with m * n > 30 for m from 1 to 4 and n from 1 to 5?", _existence_claim(30), tmp_path)
+    assert state.status == "VERIFIED_FALSIFICATION", (state.reason_code, state.last_error)
+
+
+def test_attainable_existence_claim_is_never_refuted(tmp_path: Path) -> None:
+    state = _run("Is there any setting with m * n > 12 for m from 1 to 4 and n from 1 to 5?", _existence_claim(12), tmp_path)
+    assert state.status != "VERIFIED_FALSIFICATION", state.reason_code

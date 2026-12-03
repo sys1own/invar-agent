@@ -182,3 +182,22 @@ def test_expression_lhs_with_an_open_unknown_becomes_a_residual() -> None:
     equation = result.blueprint.equations[0]
     assert (equation.form, equation.lhs, equation.solve_for) == ("implicit_residual", "0", "a")
     assert "E_PARSE_SYNTAX" not in {d.error_code for d in result.diagnostics}
+
+
+def _existential(items):
+    return doc(
+        "EXISTENTIAL", "ENGINEERING_CTRL", "Two settings.",
+        [sym("m", "auxiliary", "1", "", "1", "4"), sym("n", "parameter", "1", "2", "1", "5")],
+        [],
+        items=items, indep="", lo="", hi="",
+    )
+
+
+def test_bounded_undefined_quantity_is_swept_and_quantifier_prefix_dropped() -> None:
+    raw = _existential([claim("c1", "HYPOTHESIS_CLAIM", "exists m, n: m * n > 30", "m * n > 30",
+                              "exists_domain", "none", "1")])
+    result = _compile(raw, "Whether some settings give m * n > 30.")
+    assert result.ok, result.diagnostics
+    assert {s.name: s.role for s in result.blueprint.symbols} == {"m": "parameter", "n": "parameter"}
+    assert result.blueprint.intent_items[0].predicate_expr == "m * n > 30"
+    assert any(o.target == "c1_value" for o in result.sealed_sciir.ir.observables)

@@ -2078,6 +2078,14 @@ def cross_check_krawczyk_jacobian(executable: Callable[[Sequence[float]], Sequen
     return JacobianAudit(passed=True, samples_checked=len(points), maximum_inflation=maximum)
 
 
+def deductive_refutation_eligible(graph: Any) -> bool:
+    """An unsatisfiable model-and-claim system refutes directly. For an existence claim that is exact
+    only when the model carries a scope condition or is purely algebraic (no dynamics, samples or roots)."""
+    return (graph.quantifier_mode != "EXISTS" or bool(graph.environmental_assumptions)
+            or any(o.obligation_class == "CONSERVATION_GUARD" for o in graph.obligations)
+            or bool(graph.equations) and all(e.kind == "ALGEBRAIC" for e in graph.equations.values()))
+
+
 def _csel(node: ast.AST) -> dict[str, Any]:
     if isinstance(node, ast.Constant) and type(node.value) in (int, float): return {"kind": "literal", "value": float(node.value)}
     if isinstance(node, ast.Name): return {"kind": "symbol", "name": node.id}
@@ -2404,7 +2412,7 @@ def route_post_execution(ihcg: IhcgGraph, smt_audit: ContractAudit, purity_audit
     if unreliable: return RouteDecision(action="TERMINATE_INCONCLUSIVE" if eval_res.precision_refined else "REFINE_PRECISION_ONCE", reason="CONVERGENCE_ESTIMATOR_UNRELIABLE")
     if fidelity.failure_reason == "STATISTICAL_ESTIMATOR_UNRELIABLE" or fidelity.statistical_audit is not None and not fidelity.statistical_audit.passed:
         return RouteDecision(action="TERMINATE_INCONCLUSIVE", reason="STATISTICAL_ESTIMATOR_UNRELIABLE")
-    deductive_eligible = ihcg.quantifier_mode != "EXISTS" or bool(ihcg.environmental_assumptions) or any(o.obligation_class == "CONSERVATION_GUARD" for o in ihcg.obligations)
+    deductive_eligible = deductive_refutation_eligible(ihcg)
     if smt_audit.classification == "INFEASIBLE_UNDER_MODEL" and fidelity.passed and deductive_eligible:
         return RouteDecision(action="RUN_MODE1_FALSIFICATION_CERTIFIER", halt_healing=True)
     if not fidelity.passed: return heal(fidelity.failure_reason or "FIDELITY_UNCERTIFIED")

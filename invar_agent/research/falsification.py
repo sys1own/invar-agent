@@ -137,6 +137,8 @@ def _run_mode1_locked(ihcg, locked, mode, fidelity, deadline, run_carcara):
         for name, expression in sorted(locked.items()): sources[f"model:{name}"] = expression
         for i, expression in enumerate(ihcg.environmental_assumptions): sources[f"env:{i}"] = expression
         for name, (lo, hi) in ihcg.omega.items():
+            # The enclosure of an algebraically defined quantity follows from the model; it is never a premise.
+            if (defined := ihcg.equations.get(name)) is not None and defined.kind == "ALGEBRAIC": continue
             sources[f"domain:{name}:lo"] = f"{name} >= {lo!r}"
             sources[f"domain:{name}:hi"] = f"{name} <= {hi!r}"
         sources["h_user"] = m._and([o.expression for o in ihcg.obligations if o.obligation_class == "HYPOTHESIS_TARGET"])
