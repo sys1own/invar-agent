@@ -116,7 +116,10 @@ def compile_blueprint(
             and not s.value_expr.strip() and not (s.domain_low.strip() and s.domain_high.strip())
             and not s.discrete_values
         ]
-        if bp.feasibility_verdict == "NEEDS_CLARIFICATION" and bp.clarification_needed and unbound_user_inputs:
+        invented = [s.name for s in bp.symbols if s.role in ("parameter", "constant") and s.provenance == "assumed_default"]
+        only_invented = bool(invented) and not any(c.isdigit() for c in user_prompt or "") and all(
+            any(name in question for name in invented) for question in bp.clarification_needed)
+        if bp.feasibility_verdict == "NEEDS_CLARIFICATION" and bp.clarification_needed and (unbound_user_inputs or only_invented):
             return CompileResult(
                 ok=True,
                 mode=mode,

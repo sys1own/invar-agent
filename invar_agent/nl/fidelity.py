@@ -102,6 +102,7 @@ def _collect_blueprint_numbers(bp: IntentBlueprint) -> set[Fraction]:
         for c in p.coefficients:
             _scan(c)
     for fn in bp.functionals:
+        _scan(fn.target)
         _scan(fn.window_low)
         _scan(fn.window_high)
     for it in bp.intent_items:
@@ -162,24 +163,24 @@ def _span_overlaps_any(start: int, end: int, spans: list[tuple[int, int]]) -> bo
     return any(not (end <= s or start >= e) for s, e in spans)
 
 
-_EVENT_TIME_RE = re.compile(r"\b(?:when|first time|time (?:at|by) which|how long|at what time)\b", re.I)
-_ASSERTION_RE = re.compile(r"\b(?:claims?|hypothesis|whether|prove|disprove|falsify|verify|check that|never|always)\b", re.I)
+_REQUEST_RE = re.compile(r"\b(?:report|compute|calculate|give|evaluate|tabulate|when|first time|time (?:at|by) which|how long|at what time)\b", re.I)
+_ASSERTION_RE = re.compile(r"\b(?:claims?|hypothesis|whether|prove|disprove|falsify|verify|check|confirm|show that|ensure|never|always)\b", re.I)
 
 
-def _event_query_covers(prompt: str, bp: IntentBlueprint, clause, numbers: set) -> bool:
-    """A requested event time owns the clause stating its threshold; a sentence asserting something never does."""
+def _requested_quantity_covers(prompt: str, bp: IntentBlueprint, clause, numbers: set) -> bool:
+    """A requested quantity owns the clause whose number its definition uses; an assertion never does."""
     sentence = next((m.group(0) for m in re.finditer(r".+?(?:[.!?;](?=\s)|$)", prompt, re.S) if m.end() > clause.start), prompt)
-    if not _EVENT_TIME_RE.search(sentence) or _ASSERTION_RE.search(sentence):
+    if not _REQUEST_RE.search(sentence) or _ASSERTION_RE.search(sentence):
         return False
     values = {s.name: s.value_expr for s in bp.symbols}
-    events = {f.id: f.target for f in bp.functionals if f.op == "first_time"}
+    targets = {f.id: f.target for f in bp.functionals}
     for item in bp.intent_items:
         quote = unicodedata.normalize("NFC", item.source_quote or "")
         start = prompt.find(quote) if quote else -1
         if item.role != "REQUESTED_QUANTITY" or start < 0 or not _span_overlaps_any(clause.start, clause.end, [(start, start + len(quote))]):
             continue
-        for fid in set(_IDENT_RE.findall(item.predicate_expr)) & set(events):
-            text = " ".join([events[fid], *(values.get(n, "") for n in _IDENT_RE.findall(events[fid]))])
+        for fid in set(_IDENT_RE.findall(item.predicate_expr)) & set(targets):
+            text = " ".join([targets[fid], *(values.get(n, "") for n in _IDENT_RE.findall(targets[fid]))])
             if numbers & {_to_fraction(m.group(0)) for m in _NUMBER.finditer(text)}:
                 return True
     return False
@@ -379,9 +380,13 @@ def check_fidelity(
             if e.regime_condition
         ]
         all_guard_nums = set().union(*per_eq_guard_nums) if per_eq_guard_nums else set()
+        ranges = {s.name: (_to_fraction(s.domain_low), _to_fraction(s.domain_high)) for s in blueprint.symbols}
+        split = {n for e in blueprint.equations for n in _IDENT_RE.findall(e.regime_condition)}
         for m in _CHAINED_INTERVAL_RE.finditer(prompt):
             lo_f = _to_fraction(m.group(1))
             hi_f = _to_fraction(m.group(5))
+            if m.group(3) not in split and ranges.get(m.group(3)) == (lo_f, hi_f):
+                continue  # the declared range of a variable, not a branch of a piecewise law
             if not any(lo_f in gn and hi_f in gn for gn in per_eq_guard_nums):
                 diags.append(
                     DiagnosticItem(
@@ -419,7 +424,7 @@ def check_fidelity(
             cl_nums = {_to_fraction(nm.group(0)) for nm in _NUMBER.finditer(cl.quote)} - {None}
             covered_ls = bool(ls_thresholds and (cl_nums & ls_thresholds))
             covered_regime = bool(cl_nums and guard_nums and cl_nums <= guard_nums)
-            covered_event = _event_query_covers(prompt, blueprint, cl, cl_nums)
+            covered_event = _requested_quantity_covers(prompt, blueprint, cl, cl_nums)
             if not (_span_overlaps_any(cl.start, cl.end, bound_hypothesis_spans) or covered_ls or covered_regime or covered_event):
                 diags.append(
                     DiagnosticItem(

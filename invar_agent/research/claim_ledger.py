@@ -87,6 +87,7 @@ class ClaimLedger:
     pinned_literals: List[PinnedLiteral] = field(default_factory=list)
     intervals: Dict[str, Tuple[float, float]] = field(default_factory=dict)
     claim_clauses: List[ClaimClause] = field(default_factory=list)
+    ranges: Dict[str, Tuple[float, float]] = field(default_factory=dict)  # `lo < x <= hi`; binds inputs only
     duration_si_s: Optional[float] = None
     duration_raw: Optional[str] = None
 
@@ -100,6 +101,8 @@ _PROSE_INTERVAL_RE = re.compile(
     rf"\b([A-Za-z][A-Za-z0-9_]{{0,24}})\s+(?:between\s+({_NUM_RE})\s+and\s+({_NUM_RE})|"
     rf"from\s+({_NUM_RE})\s+to\s+({_NUM_RE}))\b"
 )
+
+_CHAINED_RANGE_RE = re.compile(rf"({_NUM_RE})\s*(<=|<)\s*([A-Za-z][A-Za-z0-9_]{{0,24}})\s*(<=|<)\s*({_NUM_RE})")
 
 _PINNED_ASSIGN_RE = re.compile(
     rf"\b([A-Za-z][A-Za-z0-9_]{{0,24}})\s*=\s*({_NUM_RE})\s*(?:/\s*(day|days|hr|hour|hours|min|s|sec|yr|year|years)\b|(K|kg|m|s|W|J|Pa|Hz|V|mV|mol|F/m\^?2|W/\(m\^?2\*?K\)|GtC|%))?"
@@ -163,6 +166,11 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
         lo, hi = float(lower or from_value), float(upper or to_value)
         if math.isfinite(lo) and math.isfinite(hi) and lo < hi:
             ledger.intervals.setdefault(name, (lo, hi))
+
+    for m in _CHAINED_RANGE_RE.finditer(text):
+        lo, hi = float(m[1]), float(m[5])
+        if lo < hi:  # a strict end excludes the endpoint itself
+            ledger.ranges.setdefault(m[3], (math.nextafter(lo, hi) if m[2] == "<" else lo, math.nextafter(hi, lo) if m[4] == "<" else hi))
 
     for m_as in _PINNED_ASSIGN_RE.finditer(text):
         sym = m_as.group(1)
@@ -267,6 +275,14 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
 def boundary_target_span(prompt: str) -> tuple[int, int] | None:
     match = _BOUNDARY_TARGET_RE.search(prompt)
     return match.span() if match else None
+
+
+_DESIGN_IMPERATIVE_RE = re.compile(r"(?:^|[.;:]\s+)(?:please\s+)?(?:choose|select|design|size|pick|specify|dimension)\b", re.I)
+
+
+def is_design_request(prompt: str) -> bool:
+    """An order to construct something, not a question whether it exists."""
+    return "?" not in prompt and bool(_DESIGN_IMPERATIVE_RE.search(prompt.strip()))
 
 
 def reconcile_question_kind(prompt: str, question_kind: str) -> str:
@@ -461,6 +477,9 @@ def verify_claim_fidelity(
     all_hyp_text = " ".join(str(ob.get("expression") or "") for ob in hyp_obs)
     hyp_nums = [float(x) for x in re.findall(_NUM_RE, all_hyp_text)]
     for clause in ledger.claim_clauses:
+        declared = box.get(clause.symbol_hint or "", ())
+        if clause.symbol_hint not in (equations or {}) and any(math.isclose(clause.threshold, edge, rel_tol=1e-9) for edge in declared):
+            continue  # the stated range of an input is its domain, already part of the box
         matched = any(
             math.isclose(n, clause.threshold, rel_tol=1e-3, abs_tol=1e-6)
             for n in hyp_nums

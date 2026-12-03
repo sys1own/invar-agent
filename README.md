@@ -90,6 +90,18 @@ PLANNED ──_admit()──► ADMITTED ──_execute()──► EXECUTED ─�
 - **Kernel Byte Identity (`tests/test_v2_kernel_byte_identity.py`)**: Sealed v2 `code_template` bytes pass unmodified (after `instrument_purity` only) to C++/Python execution and match `sciir_commitment_blake3`.
 - **v2 Vault Admission (Fail-Closed)**: `builder/ingestion/vault_adapter.py` verifies `manifest.json` (`invar.vault.manifest.v2`), loads `sci_ir.json`, asserts `sealed.sciir_commitment_blake3 == manifest["sciir_commitment_blake3"]`, and admits strictly via `CanonicalResearchIR.from_sci_ir`. Pre-v2 entries fail closed with `VAULT_PRE_V2_UNSUPPORTED`.
 
+### What Is Computed Without a Claim
+
+| Request | Result | Limit |
+|---|---|---|
+| Peak, minimum, final value, point value, integral, period, first event time of a time-dependent model | `COMPUTED_NO_CLAIM` with an error bound from three nested time grids and, for spatial probes, a coarse spatial companion (`research/query_runner.py`) | A refinement that does not contract, an event that never happens or an unbounded value ends `INCONCLUSIVE_UNVERIFIED` with a typed reason |
+| Equilibria of a steady-state system with eigenvalues and stability | Krawczyk-certified roots, listed in the report (`research/equilibrium.py`) | Claims are not yet judged per equilibrium |
+| Smallest or largest parameter satisfying a condition on a query | A bracket found by scanning, reported as `INCONCLUSIVE_UNVERIFIED` / `BOUNDARY_BRACKET_NOT_CERTIFIED` | Never certified: a scan cannot prove that no smaller value exists |
+| Ensemble statistics (`mean`, `std`, `variance`, `prob`) as queries | `INCONCLUSIVE_UNVERIFIED` / `QUERY_ENSEMBLE_NOT_EXECUTABLE` | Not yet wired to execution |
+| A claim about a query result | Refused at planning with `QUERY_CLAIM_NOT_CERTIFIABLE` | Not yet certifiable |
+
+`python scripts/canonical_digest.py <vault>/sci_ir.json` prints a digest of the compiled model without prose fields, for comparing repeated runs of one prompt.
+
 ## Native Rust Core & Solvers (`invar_agent/_native/`)
 
 - **Scope, Type, DAG & JCS**: Zero-eval Pratt parser (`expr_parser.rs`), 4-scope lexical graph, Kahn/Tarjan SCC cycle detection, bidirectional `Q^7` SI dimensional checking (`scope_check.rs`), self-contained RFC 8785 UTF-16 JCS (`his.rs`), and 1-byte domain-separated BLAKE3 commitments (`0x01`..`0x07`).

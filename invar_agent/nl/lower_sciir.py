@@ -923,7 +923,8 @@ def lower_to_sciir(
                 )
             )
 
-    # Pillar 2: lower min_satisfying / max_satisfying analyses into LevelSetSpec (+ BOUNDARY obligation)
+    # Pillar 2: a min_satisfying / max_satisfying analysis becomes a LevelSetSpec; its level is the
+    # condition of the search, never a hypothesis about the model.
     level_set_spec: LevelSetSpec | None = None
     ls_analyses = [a for a in blueprint.analyses if a.kind in ("min_satisfying", "max_satisfying")]
     if len(ls_analyses) == 1:
@@ -941,12 +942,6 @@ def lower_to_sciir(
                 tau_f, _ = _eval_numeric_field(tau_txt, frozenset(), item.id)
                 if tau_f is not None:
                     level_set_spec = LevelSetSpec(parameter=an.parameter, query_output=an.output, comparator=op_final, threshold=float(tau_f), want=want)  # type: ignore[arg-type]
-                    if item.role == "REQUESTED_QUANTITY" and not any(ob.id == item.id for ob in obligations):
-                        obligations.append(RawObligationDraft(
-                            id=item.id, quantifier="BOUNDARY", lhs_text=an.output, comparator=op_final, rhs_text=tau_txt,
-                            tolerance=1e-9, epistemic_origin="USER_PROMPT", source_text=item.predicate_expr,
-                            provenance={"origin": "USER_PROMPT", "quote": item.source_quote, "thresholds": _NUMBER.findall(item.predicate_expr)},
-                        ))
                     break
     if ls_analyses and level_set_spec is None:
         diags.append(DiagnosticItem(error_code="E_UNDERDETERMINED_SYSTEM", offending_collection="analyses", offending_id=ls_analyses[0].id,

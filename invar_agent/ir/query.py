@@ -186,6 +186,8 @@ def parse_functional_target(
         return ph
 
     lifted = _PROBE_AT_RE.sub(_lift_probe, lifted)
+    for name in sorted(set(re.findall(r"\b[A-Za-z]\w*", lifted)) & (set(fam_map) - set(declared_symbols))):
+        raise ValueError(f"Functional {output!r}: {name!r} is a field; set target to {name}@<coordinate>, {name}[<index>], {name}[first] or {name}[last].")
     allowed = (set(declared_symbols) | expanded) if declared_symbols else set()
     if op == "first_time" or agg == "PROB":
         try:

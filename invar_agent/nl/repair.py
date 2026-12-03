@@ -197,6 +197,9 @@ def build_diagnostic_slice(
         "assumptions_ledger": [a.model_dump(mode="json") for a in blueprint.assumptions_ledger
                                if a.symbol_or_eq_ref in named],
     }
+    for key, items in (("functionals", blueprint.functionals), ("analyses", blueprint.analyses)):
+        if failing := [x.model_dump(mode="json") for x in items if f"{key}:{x.id}" in allowed]:
+            context_obj[key] = failing
     ctx_json = json.dumps(context_obj, separators=(",", ":"), ensure_ascii=True)
     if len(ctx_json) > _MAX_CONTEXT_CHARS:
         # Trim descriptions first to stay within the 400-token budget

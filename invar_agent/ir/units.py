@@ -234,6 +234,9 @@ _UNITS: dict[str, _UnitDef] = {
     "°F": _u(_d(Th=1), Fraction(5, 9), False, offset=Fraction(45967, 100) * Fraction(5, 9), kind="affine"),
     "delta_degF": _u(_d(Th=1), Fraction(5, 9), False, kind="linear"),
     "ddegF": _u(_d(Th=1), Fraction(5, 9), False, kind="linear"),
+    **{n: _u(DIM_ZERO, Fraction(1), False) for n in (
+        "count", "counts", "individual", "individuals", "person", "persons", "people", "cell", "cells",
+        "organism", "organisms", "animal", "animals")},
     "Morgan": _u(DIM_ZERO, Fraction(1), True),
     "M_centi": _u(DIM_ZERO, Fraction(1, 100), False),
     "cM": _u(DIM_ZERO, Fraction(1, 100), False),

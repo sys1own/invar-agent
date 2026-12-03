@@ -1,6 +1,7 @@
 """Passes 3, 4, 5: Dependency DAG, bipartite matching, regimes, archetype, conservation pools."""
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass
 from fractions import Fraction
 import math
@@ -355,6 +356,32 @@ def _constant_value(text: str) -> Fraction | float | None:
         return None
     exact = eval_constant_expr(parsed.ast)
     return exact if exact is not None else eval_constant_float(parsed.ast)
+
+
+def _pole_ranges(blueprint: IntentBlueprint) -> list[DiagnosticItem]:
+    """A range the user did not state must not put a divisor parameter on its pole; nothing is shrunk here."""
+    divisors: dict[str, str] = {}
+    for eq in blueprint.equations:
+        try:
+            tree = ast.parse(eq.rhs.replace("^", "**"), mode="eval")
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) and isinstance(node.right, ast.Name):
+                divisors.setdefault(node.right.id, eq.id)
+    out = []
+    for s in blueprint.symbols:
+        if s.role != "parameter" or s.provenance == "user_explicit" or s.name not in divisors:
+            continue
+        lo, hi = _constant_value(s.domain_low), _constant_value(s.domain_high)
+        if lo is not None and hi is not None and lo < hi and lo <= 0 <= hi:
+            out.append(DiagnosticItem(
+                error_code="E_DOMAIN_UNBOUND", offending_collection="symbols", offending_id=s.name,
+                math_explanation=f"{s.name!r} divides in equation {divisors[s.name]!r} and its range "
+                                 f"[{s.domain_low}, {s.domain_high}] contains 0; give a range that excludes 0.",
+                valid_options=[],
+            ))
+    return out
 
 
 def analyze_structure(
@@ -1083,6 +1110,8 @@ def analyze_structure(
                             valid_options=[],
                         )
                     )
+
+    diags.extend(_pole_ranges(blueprint))  # last, so it never hides a structural defect
 
     return StructuralAnalysis(
         ok=(len(diags) == 0),

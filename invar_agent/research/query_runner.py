@@ -39,6 +39,7 @@ class _TraceRunner:
         self.t0 = float(self.initial[self.slots[self.clock]]) if self.clock in self.slots else 0.0
         self.base_steps = max(_MIN_COARSE_STEPS, int(contract.steps))
         self.families = dict(families or {})
+        self._traces: dict[int, tuple] = {}
         # Fixed parameters read only by a query own no kernel slot; their value is the declared one.
         self.constants = {
             s["name"]: float(s["initial_or_default"]) for s in sci.get("symbols", [])
@@ -53,6 +54,13 @@ class _TraceRunner:
         return result
 
     def trace(self, steps: int, overrides: Mapping[str, float]) -> tuple[list[float], list[dict[str, float]]]:
+        if overrides:  # parameter searches solve many models: keep only the nominal traces
+            return self._solve(steps, overrides)
+        if steps not in self._traces:
+            self._traces[steps] = self._solve(steps, overrides)
+        return self._traces[steps]
+
+    def _solve(self, steps: int, overrides: Mapping[str, float]) -> tuple[list[float], list[dict[str, float]]]:
         names = sorted(self.slots, key=self.slots.__getitem__)
         indices = tuple(self.slots[n] for n in names)
         init = list(self.initial)
@@ -112,6 +120,14 @@ def _query_for_output(sci: Mapping[str, Any], output: str) -> dict[str, Any]:
     return {"output": output, "op": "final", "body": output}
 
 
+# A scan proves nothing about the points it did not visit, so its statuses are never reported as verdicts.
+_SCAN_STATUS = {
+    "CERTIFIED": "SCAN_CROSSING_BRACKETED", "VERIFIED_EVERYWHERE": "SCAN_SATISFIED_AT_EVERY_SAMPLE",
+    "VERIFIED_NOWHERE": "SCAN_SATISFIED_AT_NO_SAMPLE", "BOUNDARY_NOT_IN_DOMAIN": "SCAN_FOUND_NO_CROSSING",
+    "INCONCLUSIVE_UNVERIFIED": "SCAN_UNRESOLVED",
+}
+
+
 def _search_boundary(runner: _TraceRunner, sci: Mapping[str, Any]) -> dict[str, Any]:
     spec = sci["level_set"]
     parameter = spec["parameter"]
@@ -125,24 +141,33 @@ def _search_boundary(runner: _TraceRunner, sci: Mapping[str, Any]) -> dict[str, 
         lambda p: runner.evaluate(query, {parameter: p}), p_min=lo, p_max=hi,
         comparator=spec["comparator"], threshold=spec["threshold"], want=spec["want"],
     )
-    return {"level_set": {**asdict(found), "parameter": parameter, "output": spec["query_output"],
+    return {"level_set": {**asdict(found), "status": _SCAN_STATUS[found.status], "parameter": parameter, "output": spec["query_output"],
                           "comparator": spec["comparator"], "threshold": spec["threshold"], "certified_verdict": False}}
 
 
 def _telemetry_quantities(state: Any) -> list[ComputedQuantity]:
+    """Observables of a model without a time axis; run diagnostics are not results."""
     return [
-        ComputedQuantity(name=str(k), expression=str(k), unit="1", value=float(v), lo=float(v), hi=float(v),
-                         epsilon_total=0.0, method="ALGEBRAIC_INTERVAL")
+        ComputedQuantity(name=str(k), expression=str(k), unit="1", value=float(v), lo=float(v) - 1e-12 * max(1.0, abs(v)),
+                         hi=float(v) + 1e-12 * max(1.0, abs(v)), epsilon_total=1e-12 * max(1.0, abs(v)), method="ALGEBRAIC_INTERVAL")
         for r in state.results for k, v in (getattr(r, "telemetry", None) or {}).items()
-        if isinstance(v, (int, float)) and math.isfinite(float(v))
-    ] or [ComputedQuantity(name="computed_state", expression="state", unit="1", value=0.0, lo=0.0, hi=0.0,
-                           epsilon_total=0.0, method="ALGEBRAIC_INTERVAL")]
+        if str(k).startswith("obs_") and isinstance(v, (int, float)) and math.isfinite(float(v))
+    ]
 
 
-def _query_quantities(runner: _TraceRunner, sci: Mapping[str, Any]) -> list[ComputedQuantity]:
+def _requested_queries(sci: Mapping[str, Any], steady: bool) -> list[dict[str, Any]]:
+    """Explicit queries plus requested trajectory reductions; a bare time model reports its final states."""
+    queries = [dict(q) for q in sci.get("queries") or []]
+    queries += [_query_for_output(sci, o["target"]) for o in sci.get("observables") or [] if o.get("reduction") in _REDUCTION_OPS]
+    if not queries and not steady and sci.get("archetype") == "ODE_PDE":
+        queries = [{"output": s["name"], "op": "final", "body": s["name"]} for s in sci.get("symbols", []) if s.get("role") == "STATE"]
+    return queries[:32]
+
+
+def _query_quantities(runner: _TraceRunner, sci: Mapping[str, Any], queries: list[dict[str, Any]]) -> list[ComputedQuantity]:
     units = {s["name"]: s["dimension"].get("unit_label") or "1" for s in sci.get("symbols", [])}
     out = []
-    for query in sci["queries"]:
+    for query in queries:
         value, bound = runner.evaluate(query)
         out.append(ComputedQuantity(
             name=query["output"], expression=f"{query['op']}({query['body']})", unit=units.get(query["output"], "1"),
@@ -177,9 +202,11 @@ def _unverified(state: Any, reason: str, detail: str, diagnostics: Mapping[str, 
 def seal_claimless_run(state: Any, planner_result: Mapping[str, Any], bridge: Any) -> None:
     """Attach the computation certificate of a claimless run, or fail closed with a typed reason."""
     sci = planner_result.get("sci_ir") if isinstance(planner_result.get("sci_ir"), Mapping) else {}
+    steady = planner_result.get("equilibrium_analytics") or {}
+    queries = _requested_queries(sci, bool(steady))
     try:
         runner = None
-        if sci.get("queries") or sci.get("level_set"):
+        if queries or sci.get("level_set"):
             runner = _TraceRunner(state, bridge, sci, planner_result.get("state_families") or {})
         if runner is not None and sci.get("level_set"):
             found = _search_boundary(runner, sci)
@@ -187,16 +214,17 @@ def seal_claimless_run(state: Any, planner_result: Mapping[str, Any], bridge: An
             _unverified(state, "BOUNDARY_BRACKET_NOT_CERTIFIED",
                         f"{summary['status']} p* in [{summary['p_lo']}, {summary['p_hi']}] for {summary['parameter']}", found)
             return
-        steady = planner_result.get("equilibrium_analytics") or {}
         if steady and not steady.get("equilibria"):
             _unverified(state, steady.get("error", "NO_CERTIFIED_EQUILIBRIUM"), steady.get("detail", ""),
                         {"equilibrium": dict(steady)})
             return
         quantities = _equilibrium_quantities(sci, steady) if steady else []
         if runner is not None:
-            quantities += _query_quantities(runner, sci)
-        elif sci.get("archetype") != "FIXED_POINT":  # a fixed-point kernel trace holds residuals, not values
+            quantities += _query_quantities(runner, sci, queries)
+        elif not steady and sci.get("archetype") != "FIXED_POINT":  # a fixed-point kernel trace holds residuals, not values
             quantities += _telemetry_quantities(state)
+        if not quantities:
+            raise QueryEvaluationError("NO_COMPUTED_QUANTITY", "The run produced no bounded value for this request")
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
         _unverified(state, getattr(exc, "code", "QUERY_EXECUTION_UNVERIFIED"), str(exc)[:300])
         return

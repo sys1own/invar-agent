@@ -1,0 +1,163 @@
+"""Offline regressions for general request shapes that planning used to reject (mock model)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+from pathlib import Path
+
+import pytest
+
+from invar_agent.ir.query import parse_functional_target
+from invar_agent.ir.units import DIM_ZERO, parse_unit
+from invar_agent.llm.structured import StructuredResult
+from invar_agent.nl import compile_blueprint
+from invar_agent.nl.contracts import DiagnosticItem
+from invar_agent.nl.repair import build_diagnostic_slice
+from invar_agent.research.claim_ledger import is_design_request
+from invar_agent.research.nl_plan import plan_with_nl_frontend
+from tests.fixtures.nl.golden_blueprints import asm, claim, doc, eq, sym
+from tests.nl.test_query_execution import _PREAMBLE, _document, _functional, _run
+
+
+def _plan(prompt: str, document: dict):
+    async def caller(stage, messages, schema):
+        if stage == "nl_stage1":
+            return StructuredResult(ok=True, raw_text="derivation")
+        return StructuredResult(ok=True, raw_text=json.dumps(document), parsed=document)
+
+    return asyncio.run(plan_with_nl_frontend(prompt, nl_caller=caller))
+
+
+@pytest.mark.parametrize("label", ["individuals", "cells", "persons/day", "organisms/m^2"])
+def test_count_nouns_are_dimensionless_units(label) -> None:
+    head = parse_unit(label.split("/")[0])
+    assert head.dim == DIM_ZERO and head.scale == 1
+    parse_unit(label)
+
+
+@pytest.mark.parametrize("least, text, impossible", [("0.002", "0.002 m^3", True), ("0.0005", "0.0005 m^3", False)])
+def test_choice_within_stated_ranges_is_refused_by_smt_only_when_unreachable(least, text, impossible) -> None:
+    assert not is_design_request(f"Is there a square plate whose volume is at least {text}?")
+    prompt = (
+        "Choose a square plate side with 0 < s <= 0.3 m and a thickness with 0 < w <= 0.01 m whose volume "
+        f"V = s*s*w is at least {text}."
+    )
+    document = doc(
+        "EXISTENTIAL", "ENGINEERING_CTRL", "Plate sizing.",
+        [sym("s", "parameter", "m", "", "0", "0.3"), sym("w", "parameter", "m", "", "0", "0.01"),
+         sym("V", "output_metric", "m^3", "")],
+        [eq("eq_V", "algebraic_explicit", "V", "s*s*w")],
+        items=[
+            claim("d1", "OPERATING_DOMAIN", "0 < s and s <= 0.3", "0 < s <= 0.3 m"),
+            claim("d2", "OPERATING_DOMAIN", "0 < w and w <= 0.01", "0 < w <= 0.01 m"),
+            claim("c1", "HYPOTHESIS_CLAIM", f"V >= {least}", f"is at least {text}", "exists_domain", "none", "m^3"),
+        ],
+        functionals=[], ledger=[], indep="", lo="", hi="",
+    )
+    planned = _plan(prompt, document)
+    refused = planned["feasibility"].verdict.value == "REFUSED_IMPOSSIBLE"
+    assert refused is impossible, planned["feasibility"]
+    if impossible:
+        assert planned["blueprint"] is None
+        assert planned["feasibility"].assessed_by == "deterministic_smt"
+    else:
+        assert planned["blueprint"] is not None
+
+
+def test_a_descriptive_threshold_inside_a_requested_definition_is_not_a_claim() -> None:
+    prompt = _PREAMBLE + "Report the integral of the excess of z above 1.5."
+    document = _document(
+        [claim("q1", "REQUESTED_QUANTITY", "excess", "the integral of the excess of z above 1.5")],
+        [_functional("excess", "integral", "z - 1.5")],
+    )
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert compiled.ok, compiled.diagnostics
+
+
+def test_search_whose_output_names_the_sought_value_runs_on_the_quoted_condition(tmp_path: Path) -> None:
+    prompt = _PREAMBLE + "Find the smallest r for which the final level of z stays at or below 1."
+    document = _document(
+        [claim("c1", "HYPOTHESIS_CLAIM", "z_end <= 1", "the final level of z stays at or below 1", "forall_domain"),
+         claim("q1", "REQUESTED_QUANTITY", "r_least", "Find the smallest r for which the final level of z stays at or below 1")],
+        [_functional("z_end", "final", "z")],
+        [{"id": "an_1", "kind": "min_satisfying", "states": [], "parameter": "r", "output": "r_least"}],
+        kind="MIXED",
+    )
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert compiled.ok, compiled.diagnostics
+    ir = compiled.sealed_sciir.ir
+    assert (ir.level_set.parameter, ir.level_set.query_output) == ("r", "z_end")
+    assert not [o for o in ir.obligations if o.quantifier == "BOUNDARY"]
+
+
+def test_questions_about_invented_values_stand_when_the_user_gave_no_numbers() -> None:
+    prompt = "Predict when our reservoir will run dry from the level readings we keep."
+    document = doc(
+        "COMPUTE", "ENGINEERING_CTRL", "Reservoir forecast.",
+        [sym("level", "parameter", "m", "4", prov="assumed_default"),
+         sym("loss", "parameter", "m/day", "0.1", prov="assumed_default"),
+         sym("days_left", "output_metric", "day", "")],
+        [eq("eq_d", "algebraic_explicit", "days_left", "level/loss")],
+        items=[claim("q1", "REQUESTED_QUANTITY", "days_left", "when our reservoir will run dry")],
+        functionals=[], ledger=[asm("a1", "level", "guess", "none"), asm("a2", "loss", "guess", "none")],
+        indep="", lo="", hi="",
+    )
+    document["feasibility_verdict"] = "NEEDS_CLARIFICATION"
+    document["clarification_needed"] = ["What is the current level (m)?", "What is the daily loss (m/day)?"]
+    result = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert result.early_verdict == "NEEDS_CLARIFICATION"
+    assert len(result.clarification_questions) == 2
+
+
+@pytest.mark.serial
+def test_requested_peaks_and_bare_models_report_bounded_values_only(tmp_path: Path) -> None:
+    prompt = _PREAMBLE + "Report the largest value of z and the integral of z."
+    document = _document(
+        [claim("q1", "REQUESTED_QUANTITY", "z_top", "the largest value of z")],
+        [_functional("z_top", "max", "z"), _functional("area", "integral", "z")],
+    )
+    state = _run(prompt, document, tmp_path / "a")
+    assert state.status == "COMPUTED_NO_CLAIM", state.reason_code
+    quantities = {q.name: q for q in state.meaningfulness_certificate.quantities}
+    assert set(quantities) == {"z_top", "area"}
+    assert quantities["z_top"].lo <= 6.0 + 1e-9 and quantities["z_top"].hi >= 6.0 - 1e-9
+
+    bare = _run(_PREAMBLE + "Simulate it.", _document([], []), tmp_path / "b")
+    assert bare.status == "COMPUTED_NO_CLAIM", bare.reason_code
+    (level,) = bare.meaningfulness_certificate.quantities
+    assert level.lo <= 6.0 * math.exp(-3.6) <= level.hi
+
+
+def test_reading_a_whole_field_names_the_accepted_forms() -> None:
+    with pytest.raises(ValueError, match="is a field; set target to q@<coordinate>"):
+        parse_functional_target(
+            "q", output="mid", op="point", window_low="2", horizon_low="0", horizon_high="5",
+            declared_symbols=["q__0", "q__1"], families={"q": {"shape": [2], "lengths": [1.0]}},
+        )
+
+
+def test_repair_context_shows_the_failing_reduction() -> None:
+    document = _document([], [_functional("mid", "integral", "z"), _functional("other", "max", "z")])
+    compiled = compile_blueprint(document, mode="research", user_prompt=_PREAMBLE + "Report the integral of z.")
+    assert compiled.blueprint is not None, compiled.diagnostics
+    broken = compiled.blueprint.functionals[0]
+    diagnostic = DiagnosticItem(error_code="E_UNDEFINED_SYMBOL", offending_collection="functionals",
+                                offending_id=broken.id, math_explanation="unreadable target", valid_options=[])
+    context = json.loads(build_diagnostic_slice(compiled.blueprint, [diagnostic], attempt_number=1).def_use_context_json)
+    assert [f["id"] for f in context["functionals"]] == [broken.id]
+
+
+@pytest.mark.parametrize("low, prov, flagged", [
+    ("0", "literature_standard", True), ("0.5", "literature_standard", False), ("0", "user_explicit", False),
+])
+def test_an_unstated_range_may_not_put_a_divisor_on_its_pole(low, prov, flagged) -> None:
+    document = doc(
+        "COMPUTE", "ENGINEERING_CTRL", "Drain time.",
+        [sym("width", "parameter", "m", "2", low, "9", prov=prov), sym("gap", "output_metric", "1", "")],
+        [eq("eq_g", "algebraic_explicit", "gap", "3/width")],
+        items=[claim("q1", "REQUESTED_QUANTITY", "gap", "Report the gap")],
+        functionals=[], ledger=[asm("a1", "width", "typical", "none")], indep="", lo="", hi="",
+    )
+    result = compile_blueprint(document, mode="research", user_prompt="Report the gap of a typical channel.")
+    assert any("contains 0" in d.math_explanation for d in result.diagnostics) is flagged, result.diagnostics

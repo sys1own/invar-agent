@@ -869,6 +869,23 @@ def normalize_blueprint(
             )
             ledger_notes.append(f"rerouted_eigenvalue_analysis:{s.name}")
 
+    # A smallest/largest-value search whose output names the sought value itself runs on the condition
+    # quoted inside that request, stated over a functional or symbol.
+    for index, an in enumerate(analyses_out):
+        declared = {s.name for s in symbols} | {f.id for f in functionals}
+        if an.kind not in ("min_satisfying", "max_satisfying") or an.output in declared:
+            continue
+        asks = [i for i in new_items if i.role == "REQUESTED_QUANTITY" and i.predicate_expr.strip() == an.output]
+        levels = [(i, m.group(1)) for i in new_items if i.source_quote and any(i.source_quote in a.source_quote for a in asks)
+                  and (m := re.match(r"\s*([A-Za-z]\w*)\s*(?:<=|>=|<|>)", i.predicate_expr)) and m.group(1) in declared]
+        if len(levels) != 1:
+            continue
+        level, target = levels[0]
+        analyses_out[index] = an.model_copy(update={"output": target})
+        new_items = [i.model_copy(update={"role": "REQUESTED_QUANTITY", "quantifier": "boundary_threshold"}) if i is level else i
+                     for i in new_items if i not in asks]
+        ledger_notes.append(f"search_level_bound:{an.id}->{target}")
+
     # Drop genuinely unreferenced, equation-less derived symbols.  A symbol mentioned by
     # any equation, claim, functional, analysis, or Builder port is never pruned.
     ref_text_parts: list[str] = []

@@ -90,6 +90,7 @@ def sciir_to_research_blueprint(
     control_names = {s.name for s in symbols_sorted if s.role in (SlotRole.CONSTANT, SlotRole.CONTROL_PARAM)}
     locked = user_locked_constants(ledger, control_names)
     claim_bounds = {name: list(bounds) for name, bounds in ledger.intervals.items() if name in sym_names}
+    claim_bounds |= {name: list(bounds) for name, bounds in ledger.ranges.items() if name in control_names}
 
     for idx, s in enumerate(symbols_sorted):
         si_dim = [
