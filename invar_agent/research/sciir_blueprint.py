@@ -61,7 +61,7 @@ def sciir_to_research_blueprint(
         raise LoweringError(diagnostics)
     temporal = sciir_temporal_scope_diagnostics(ir, user_prompt, question_kind)
     if temporal:
-        from .diagnostics import Diagnostic, LoweringError
+        from invar_agent.ir.diagnostics import Diagnostic, LoweringError
         raise LoweringError([
             Diagnostic(code=d["code"], field="obligations", symbol=d["claim_id"], message=d["message"])
             for d in temporal
@@ -337,6 +337,10 @@ def sciir_to_research_blueprint(
         ihcg_obligations.append(grounded)
         if grounded["obligation_class"] != "HYPOTHESIS_TARGET":
             continue
+        if used := sorted({q.output for q in ir.queries} & set(_re.findall(r"[A-Za-z_]\w*", expr_t))):
+            from invar_agent.ir.diagnostics import Diagnostic, LoweringError
+            raise LoweringError([Diagnostic(code="QUERY_CLAIM_NOT_CERTIFIABLE", field="obligations", symbol=ob.id,
+                                            message=f"Claims on trajectory query outputs {used} cannot be certified yet.")])
         if ob.quantifier.upper() in {"EXISTS", "BOUNDARY", "FORALL"}:
             q_mode = ob.quantifier.upper()
         invariants.append({

@@ -1634,7 +1634,7 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                     "nl_report": {"ok": True, "blueprint": ibp.model_dump(mode="json"), "repair_rounds": 0},
                     "intent_blueprint_jcs": cres.blueprint_jcs,
                     "compile_repair_count": 0,
-                    "sci_ir": sealed.ir.model_dump(mode="json"),
+                    "sci_ir": sealed.ir.model_dump(mode="json"), "state_families": cres.state_families,
                 },
             )
             if finalized is None or not finalized.get("blueprint"):

@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 from typing import List
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG_ROOT = REPO_ROOT / "invar_agent"
 SCRIPTS_ROOT = REPO_ROOT / "scripts"

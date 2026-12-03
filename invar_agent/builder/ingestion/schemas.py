@@ -356,12 +356,11 @@ class CanonicalResearchIR(StrictModel):
         from invar_agent.ir.units import sci_to_builder
         from .equation_lowerer import FormalGateError
 
-        query_outputs = {q.output for q in getattr(ir, "queries", ()) or ()}
+        if ir.queries or ir.level_set is not None:
+            raise FormalGateError("SCIIR_QUERY_NOT_PORTABLE", "Builder Studio cannot carry trajectory queries or level sets")
         states: list[StateVariableSpec] = []
         consts: list[ExtractedConstant] = []
         for sym in ir.symbols:
-            if sym.name in query_outputs:
-                continue
             sci_ints: list[int] = []
             for n, d in sym.dimension.exponents:
                 if d == 0:

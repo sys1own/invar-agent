@@ -135,7 +135,7 @@ def eval_spatial_probe(
     if coarse_values is not None and coarse_shape is not None:
         max_diff = 0.0
         for c_idx, c_val in zip(itertools.product(*(range(nc) for nc in coarse_shape)), coarse_values):
-            c_coords = [(ci * float(L) / float(nc)) if p else (ci * float(L) / float(max(1, nc - 1))) for ci, nc, L, p in zip(c_idx, coarse_shape, lengths, per)]
+            c_coords = [float(L) * ((ci / float(nc)) if p else (ci / float(max(1, nc - 1)))) for ci, nc, L, p in zip(c_idx, coarse_shape, lengths, per)]
             diff = abs(_interp_grid(values_flat, shape, lengths, c_coords, per)[0] - float(c_val))
             if diff > max_diff:
                 max_diff = diff

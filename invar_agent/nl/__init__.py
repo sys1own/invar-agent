@@ -38,6 +38,7 @@ class CompileResult:
     horizon_override: tuple[float, float] | None = None
     min_steps: int | None = None
     analyses: tuple[dict[str, Any], ...] = ()
+    state_families: dict[str, dict[str, Any]] | None = None
     # Builder outputs
     builder_payload: BuilderPayload | None = None
     # Refusal / clarification passthrough
@@ -192,6 +193,7 @@ def compile_blueprint(
                 horizon_override=lowered.horizon_override,
                 min_steps=lowered.min_steps,
                 analyses=lowered.analyses,
+                state_families=lowered.state_families,
             )
 
         # Builder mode

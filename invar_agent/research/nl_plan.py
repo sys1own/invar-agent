@@ -5,6 +5,7 @@ import asyncio
 import inspect
 from typing import Any, Callable, Optional
 
+from invar_agent.ir.diagnostics import LoweringError
 from invar_agent.nl.contracts import IntentBlueprint
 from invar_agent.nl.frontend import FrontendResult, NLCaller, project_blueprint_once, run_frontend
 from invar_agent.research.fidelity import compute_equilibrium_analytics
@@ -202,10 +203,18 @@ async def plan_with_nl_frontend(
 
     # Unchanged SHBT gate evaluated strictly AFTER compilation (Section 3.4, G8)
     shbt_res = resolve_shbt_solvability(question)
-    sciir_bp_dict = await asyncio.to_thread(
-        sciir_to_research_blueprint, sealed, user_prompt=question, title=bp.problem_summary[:120],
-        question_kind=bp.question_kind, horizon_override=cres.horizon_override, min_steps=cres.min_steps,
-    )
+    try:
+        sciir_bp_dict = await asyncio.to_thread(
+            sciir_to_research_blueprint, sealed, user_prompt=question, title=bp.problem_summary[:120],
+            question_kind=bp.question_kind, horizon_override=cres.horizon_override, min_steps=cres.min_steps,
+        )
+    except LoweringError as exc:
+        codes = [d.code for d in exc.diagnostics]
+        raise FormalizationError([{
+            "attempt": fe.compile_repair_count + 1, "ok": False, "error_type": "NLBlueprintLoweringError",
+            "code": codes[0] if codes else "NL_FRONTEND_UNRESOLVED", "error": str(exc)[:600],
+            "diagnostics": [d.model_dump(mode="json") for d in exc.diagnostics], "nl_report": nl_report,
+        }]) from exc
     if shbt_res.should_activate:
         sciir_bp_dict["shbt_federation_enabled"] = True
         sciir_bp_dict["shbt_evidence_markdown"] = shbt_res.evidence_markdown
@@ -218,7 +227,7 @@ async def plan_with_nl_frontend(
         extra_result={
             "nl_report": nl_report, "intent_blueprint_jcs": cres.blueprint_jcs,
             "compile_repair_count": fe.compile_repair_count, "equilibrium_analytics": analyses_res,
-            "sci_ir": sealed.ir.model_dump(mode="json"),
+            "sci_ir": sealed.ir.model_dump(mode="json"), "state_families": cres.state_families,
         },
     )
     if finalized is None:

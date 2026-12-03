@@ -10,7 +10,6 @@ import gc
 import hashlib
 import inspect
 import logging
-import math
 import os
 import traceback
 import uuid
@@ -400,6 +399,7 @@ class ResearchStateMachine:
         """CERTIFIED | TERMINAL_INCONCLUSIVE -> SEALED: certificate, report, Vault v2, SSE terminal."""
         from ..llm.telemetry import get_llm_telemetry_summary
         from .epistemic import incomplete_certificate
+        from .query_runner import seal_claimless_run
         from .report import render_meaningfulness_certificate
         from .reporter import generate_comprehensive_research_report
         from .vault import ResearchVaultManager
@@ -408,8 +408,7 @@ class ResearchStateMachine:
         if state.meaningfulness_certificate is None:
             is_nl_v2 = str(state.blueprint.blueprint_id or "").startswith("nl_") or pr.get("source") == "llm_nl_v2"
             if is_nl_v2 and state.ihcg is not None and state.ihcg.claimless and state.status == "VERIFIED" and state.results:
-                state.meaningfulness_certificate = self._seal_computation_cert(state)
-                state.epistemic_verdict = state.status = "COMPUTED_NO_CLAIM"
+                seal_claimless_run(state, pr, self.bridge)
             else:
                 reason = state.reason_code or (
                     "NO_PROMPT_GROUNDED_HYPOTHESIS" if state.ihcg is not None and state.ihcg.claimless
@@ -476,21 +475,3 @@ class ResearchStateMachine:
             "run_id": state.blueprint.blueprint_id, "report_path": str(report_path) if report_path else "",
             "literature_count": self._literature_count() or len(state.literature),
         })
-
-    @staticmethod
-    def _seal_computation_cert(state: ResearchRunState) -> Any:
-        import blake3 as _b3
-        from .claims import ComputationCertificate, ComputedQuantity, seal_computation_certificate
-
-        qtys = [
-            ComputedQuantity(name=str(k), expression=str(k), unit="1", value=float(v), lo=float(v), hi=float(v), epsilon_total=0.0, method="ALGEBRAIC_INTERVAL")
-            for r in state.results for k, v in (getattr(r, "telemetry", None) or {}).items()
-            if isinstance(v, (int, float)) and math.isfinite(float(v))
-        ] or [ComputedQuantity(name="computed_state", expression="state", unit="1", value=0.0, lo=0.0, hi=0.0, epsilon_total=0.0, method="ALGEBRAIC_INTERVAL")]
-        return seal_computation_certificate(ComputationCertificate(
-            run_id=state.blueprint.blueprint_id,
-            ihcg_digest=getattr(state.ihcg, "ihcg_digest", "") or "0" * 64,
-            uast_digest=state.executed_module_digest or "0" * 64,
-            purity_audit={"preserved_vs_enforced": {k: str(v) for k, v in state.preserved_vs_enforced.items()}},
-            quantities=tuple(qtys[:32]), claim_set_digest=_b3.blake3(b"claimless").hexdigest(), blake3_receipt="0" * 64,
-        ))

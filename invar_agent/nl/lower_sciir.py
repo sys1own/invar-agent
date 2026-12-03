@@ -855,9 +855,6 @@ def lower_to_sciir(
                 l_txt, r_txt, cmp_str = render_for_sciir(p_ast.lhs), render_for_sciir(p_ast.rhs), _CMP_OP_STR[p_ast.op]
                 tau_txt, op_final = (r_txt, cmp_str) if l_txt == an.output else (l_txt, flip_cmp[cmp_str])
                 tau_f, _ = _eval_numeric_field(tau_txt, frozenset(), item.id)
-                if tau_f is None:
-                    try: tau_f = float(eval_constant_float(tau_txt))
-                    except Exception: tau_f = None
                 if tau_f is not None:
                     level_set_spec = LevelSetSpec(parameter=an.parameter, query_output=an.output, comparator=op_final, threshold=float(tau_f), want=want)  # type: ignore[arg-type]
                     if item.role == "REQUESTED_QUANTITY" and not any(ob.id == item.id for ob in obligations):
@@ -867,6 +864,9 @@ def lower_to_sciir(
                             provenance={"origin": "USER_PROMPT", "quote": item.source_quote, "thresholds": _NUMBER.findall(item.predicate_expr)},
                         ))
                     break
+    if ls_analyses and level_set_spec is None:
+        diags.append(DiagnosticItem(error_code="E_UNDERDETERMINED_SYSTEM", offending_collection="analyses", offending_id=ls_analyses[0].id,
+                                    math_explanation="Exactly one boundary search with one numeric boundary_threshold comparison is supported per request.", valid_options=[]))
 
     if diags:
         return ResearchLoweringResult(ok=False, diagnostics=tuple(diags), blueprint_jcs=bp_jcs, blueprint_digest=bp_digest)

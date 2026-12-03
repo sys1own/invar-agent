@@ -15,6 +15,7 @@ from invar_agent.nl.expressions import (
     ValidatedExpr,
     ast_to_sympy,
     eval_constant_expr,
+    eval_constant_float,
     parse_and_validate_expr,
     parse_lhs,
     parse_predicate,
@@ -347,6 +348,15 @@ def _pred_symbols(pred: Pred) -> set[str]:
     return out
 
 
+def _constant_value(text: str) -> Fraction | float | None:
+    """Numeric value of a closed constant expression, or None."""
+    parsed, diags = parse_and_validate_expr(text.strip(), declared_symbols=frozenset(), collection="symbols", item_id="constant")
+    if diags or parsed is None:
+        return None
+    exact = eval_constant_expr(parsed.ast)
+    return exact if exact is not None else eval_constant_float(parsed.ast)
+
+
 def analyze_structure(
     blueprint: IntentBlueprint,
     *,
@@ -450,11 +460,8 @@ def analyze_structure(
         shape = [ax.grid_points for ax in fam.axes]
         for ax in fam.axes:
             l_tok = const_vals.get(ax.length_symbol, ax.length_symbol)
-            try:
-                lengths.append(Fraction(l_tok))
-            except Exception:
-                val, _ = eval_constant_expr(l_tok)
-                lengths.append(Fraction(str(val if val is not None else 1.0)))
+            val = _constant_value(l_tok)
+            lengths.append(Fraction(str(val)) if val is not None else Fraction(1))
         fam_meta[fam.state_name] = {"shape": shape, "lengths": lengths}
         if len(shape) == 1:
             expanded_fam_syms.update(f"{fam.state_name}__{i}" for i in range(shape[0]))
@@ -482,8 +489,7 @@ def analyze_structure(
             psym = sym_by_name.get(an.parameter)
             p_ok = psym is not None and bool(psym.domain_low.strip()) and bool(psym.domain_high.strip())
             if p_ok and psym is not None:
-                lo_v, _ = eval_constant_expr(psym.domain_low)
-                hi_v, _ = eval_constant_expr(psym.domain_high)
+                lo_v, hi_v = _constant_value(psym.domain_low), _constant_value(psym.domain_high)
                 p_ok = lo_v is not None and hi_v is not None and lo_v < hi_v
             if not p_ok:
                 diags.append(DiagnosticItem(error_code="E_UNDERDETERMINED_SYSTEM", offending_collection="analyses", offending_id=an.id, math_explanation=f"Analysis {an.id!r} ({an.kind}) requires parameter {an.parameter!r} with domain_low < domain_high.", valid_options=[]))
