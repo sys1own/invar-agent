@@ -9,6 +9,8 @@ import pytest
 
 from invar_agent.nl import compile_blueprint
 from invar_agent.research.equilibrium import analyze_equilibria
+from invar_agent.research.epistemic import incomplete_certificate
+from invar_agent.research.report import render_meaningfulness_certificate
 from tests.fixtures.nl.golden_blueprints import claim, doc, eq, sym
 from tests.nl.test_query_execution import _run
 
@@ -126,3 +128,17 @@ def test_builder_import_carries_every_residual_of_a_fixed_point_model() -> None:
     except FormalGateError:
         return  # a typed refusal is acceptable; silently dropping a residual is not
     assert {e.lhs_symbol for e in imported.equations} >= {"u", "v"}
+
+
+def test_claim_certificates_report_equilibria_without_judging_them() -> None:
+    certificate = incomplete_certificate("run_x", "a hypothesis", "NOT_RUN")
+    found = {"equilibria": [{"values": {"u": {"value": 1.25, "lo": 1.2499, "hi": 1.2501}}, "eigenvalues": [{"re": -2.0, "im": 0.0}],
+                             "stability_certified": True, "sensitivities": {"k": {"u": 0.5}}}],
+             "search": "further equilibria are not excluded", "assumptions": [], "uncertified_candidates": 1}
+    text = render_meaningfulness_certificate(certificate, None, found)
+    for expected in ("## Equilibrium Analysis", "does not decide", "| `u` | 1.25 | [1.2499, 1.2501] |", "du/dk = 0.5",
+                     "further equilibria are not excluded", "1 further numerical candidate"):
+        assert expected in text
+    failed = render_meaningfulness_certificate(certificate, None, {"error": "EQUILIBRIUM_NOT_SMOOTH", "equilibria": []})
+    assert "Not established: `EQUILIBRIUM_NOT_SMOOTH`" in failed
+    assert "Equilibrium Analysis" not in render_meaningfulness_certificate(certificate)

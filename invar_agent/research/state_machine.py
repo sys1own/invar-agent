@@ -436,7 +436,7 @@ class ResearchStateMachine:
             )
         except Exception as exc:  # noqa: BLE001
             state.report = f"(report synthesis failed: {str(exc)[:200]})"
-        state.report += "\n\n" + render_meaningfulness_certificate(state.meaningfulness_certificate, state.preserved_vs_enforced)
+        state.report += "\n\n" + render_meaningfulness_certificate(state.meaningfulness_certificate, state.preserved_vs_enforced, pr.get("equilibrium_analytics"))
 
         report_path: Optional[Path] = None
         try:

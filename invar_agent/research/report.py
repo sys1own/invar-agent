@@ -111,7 +111,7 @@ def rank_literature_by_relevance(
     return [x[2] for x in scored]
 
 
-def render_meaningfulness_certificate(certificate, preserved=None) -> str:
+def render_meaningfulness_certificate(certificate, preserved=None, equilibria=None) -> str:
     from .epistemic import TRUST_BOUNDARY, parse_run_certificate
     certificate = parse_run_certificate(certificate)
     if getattr(certificate, "schema_version", "") in ("computation_certificate.v1", "computation_no_claim.v1"):
@@ -155,5 +155,8 @@ def render_meaningfulness_certificate(certificate, preserved=None) -> str:
             rat = str(getattr(item, "rationale", None) or (item.get("rationale") if isinstance(item, dict) else "")).replace("|", "/")
             lines.append(f"| `{kind}` | `{sym}` | `{val}` | `{src}` | {rat} |")
     lines += ["", "**Trust Boundary (TCB):** " + "; ".join(TRUST_BOUNDARY) + "."]
+    if equilibria:
+        from .equilibrium import render_equilibrium_section
+        lines += ["", render_equilibrium_section(equilibria)]
     lines += ["", "_Formal conclusions are conditional on the TCB. Rewrite sampling and differential/FD checks are empirical; libm bounds are assumed, and cooperative deadlines are not hard preemption. Unsupported interval operations fail closed._"]
     return "\n".join(lines)

@@ -204,6 +204,21 @@ def analyze_equilibria(ir: Any, analyses: Sequence[Mapping[str, Any]]) -> dict[s
         return {"error": getattr(exc, "code", "EQUILIBRIUM_UNRESOLVED"), "detail": str(exc)[:300], "equilibria": []}
 
 
+def render_equilibrium_section(result: Mapping[str, Any]) -> str:
+    """Report section for runs whose certificate carries a claim verdict; it judges no claim itself."""
+    lines = ["## Equilibrium Analysis", "", "_Computed from the sealed equations. It does not decide any hypothesis._", ""]
+    if not result.get("equilibria"):
+        reason = result.get("error", "NO_CERTIFIED_EQUILIBRIUM")
+        return "\n".join([*lines, f"Not established: `{reason}` {result.get('detail', '')}".rstrip()])
+    for index, record in enumerate(result["equilibria"]):
+        lines += [f"### Equilibrium {index + 1}", "", "| Unknown | Value | Proven enclosure [lo, hi] |", "|---|---:|---|"]
+        lines += [f"| `{n}` | {v['value']:.10g} | [{v['lo']:.10g}, {v['hi']:.10g}] |" for n, v in record["values"].items()]
+        lines += ["", equilibrium_summary(result, index), ""]
+    if result.get("uncertified_candidates"):
+        lines.append(f"{result['uncertified_candidates']} further numerical candidate(s) could not be certified.")
+    return "\n".join(lines).rstrip()
+
+
 def equilibrium_summary(result: Mapping[str, Any], index: int) -> str:
     """One line of uncertified midpoint diagnostics for a certified root."""
     record = result["equilibria"][index]
