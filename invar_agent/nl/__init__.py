@@ -19,6 +19,7 @@ from invar_agent.nl.contracts import (
 )
 from invar_agent.nl.fidelity import FidelityResult, check_fidelity
 from invar_agent.nl.lower_sciir import ResearchLoweringResult, lower_to_sciir
+from invar_agent.nl.model_shape import declare_independent_variable, undeclared_independent_variable
 from invar_agent.nl.normalize import NormalizationResult, normalize_blueprint
 from invar_agent.nl.structure import analyze_structure
 
@@ -77,6 +78,18 @@ def compile_blueprint(
                 ),
             ),
         )
+
+    if undeclared_independent_variable(bp):
+        # Declare it with the first unit (fixed order) under which the model is dimensionally sound.
+        attempts = []
+        for unit in ("s", "1"):
+            attempts.append(compile_blueprint(
+                declare_independent_variable(bp, unit), mode=mode, user_prompt=user_prompt,
+                locked_symbols=locked_symbols, assume_feasible=assume_feasible,
+            ))
+            if not any("DIMENSION" in d.error_code or "UNIT" in d.error_code for d in attempts[-1].diagnostics):
+                return attempts[-1]
+        return attempts[0]
 
     try:
         # Refusal always short-circuits immediately; NEEDS_CLARIFICATION short-circuits when

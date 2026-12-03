@@ -212,6 +212,12 @@ def check_fidelity(
         and _CLAIM.search(cl.quote) is not None
     ]
 
+    # The same test without trusting the model's item labels: used before discarding one of its claims.
+    own_spans = _covered_spans(prompt, blueprint.model_copy(update={"intent_items": []}))
+    prompt_asks = any(
+        _CLAIM.search(cl.quote) and not _span_overlaps_any(cl.start, cl.end, own_spans) for cl in raw_clauses
+    )
+
     updated_items: list[IntentClaim] = []
     bound_hypothesis_spans: list[tuple[int, int]] = []
 
@@ -225,6 +231,10 @@ def check_fidelity(
                 # Builder specs assert nothing the user did not write: an invented verification
                 # claim is discarded rather than spent on a repair round.
                 advisories.append(f"dropped_unverifiable_builder_claim:{item.id}: source_quote is not a verbatim prompt substring")
+                continue
+            if not quote_in_prompt and not prompt_asks:
+                # The prompt asks no testable quantitative question, so this claim is the model's own.
+                advisories.append(f"dropped_model_invented_claim:{item.id}: source_quote is not a verbatim prompt substring")
                 continue
             if not quote_in_prompt:
                 diags.append(

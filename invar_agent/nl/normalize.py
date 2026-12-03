@@ -4,7 +4,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import copy
 import difflib
-import math
 import re
 from typing import Any
 import unicodedata
@@ -16,6 +15,8 @@ from invar_agent.ir.provenance import (
     _TEMPORAL_SCOPE,
     bind_obligation_provenance,
 )
+from invar_agent.nl.model_shape import infer_kinematic_units, rewrite_expression_lhs
+from invar_agent.nl.identifiers import is_builtin_redeclaration, remap_identifiers
 from invar_agent.nl.contracts import (
     IntentAnalysis,
     IntentAssumption,
@@ -24,7 +25,6 @@ from invar_agent.nl.contracts import (
     IntentEquation,
     IntentFunctional,
     IntentSymbol,
-    RESERVED_NAMES,
 )
 
 _IDENT_SCAN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*)\b")
@@ -160,8 +160,10 @@ def normalize_blueprint(
     """Apply deterministic Line 1 normalizations without mutating any user claim literal."""
     prompt_nfc = unicodedata.normalize("NFC", user_prompt or "")
     blueprint, hygiene_advisories = _normalize_hygiene(blueprint)
-    advisories: list[str] = list(hygiene_advisories)
-    ledger_notes: list[str] = []
+    blueprint, shape_notes = rewrite_expression_lhs(blueprint)
+    blueprint, unit_notes = infer_kinematic_units(blueprint)
+    advisories: list[str] = list(hygiene_advisories) + shape_notes + unit_notes
+    ledger_notes: list[str] = shape_notes + unit_notes
     temporal_bindings: dict[str, tuple[str, str]] = {}
 
     # 1. NFC & strip stray `$` from units and non-claim expressions
@@ -1147,84 +1149,6 @@ def normalize_blueprint(
     )
 
 
-def _is_builtin_value(sym: dict[str, Any]) -> bool:
-    """True when a `pi`/`e` declaration is the mathematical constant (empty or equal to its value)."""
-    raw = str(sym.get("value_expr", "") or "").strip()
-    if not raw:
-        return True
-    try:
-        val = float(raw)
-    except ValueError:
-        return raw in ("pi", "e")
-    target = math.pi if sym.get("name") == "pi" else math.e
-    return abs(val - target) <= 1e-5 * target
-
-
-_REMAP_FIELDS = {
-    "equations": ("lhs", "rhs", "solve_for", "regime_condition"),
-    "families": ("state_name", "rhs_expr"),
-    "conservation_pools": ("total_expr",),
-    "functionals": ("target",),
-    "intent_items": ("predicate_expr",),
-}
-
-
-def _remap_reserved_symbol_names(out: dict[str, Any]) -> dict[str, str]:
-    """Rename user symbols whose names collide with reserved math names (`e`, `d`, `state`, ...).
-
-    A physical `e` (roughness) must never be confused with Euler's number: the declared symbol gets
-    a compiler-safe alias (`<name>_sym`) in every machine field. Prose fields (`source_quote`,
-    descriptions, units) are untouched, and names used as call heads (`d(x)/dt`, `max(a, b)`) stay.
-    """
-    syms = out.get("symbols")
-    if not isinstance(syms, list):
-        return {}
-    taken = {str(s.get("name")) for s in syms if isinstance(s, dict)}
-    mapping: dict[str, str] = {}
-    for s in syms:
-        if not isinstance(s, dict):
-            continue
-        name = str(s.get("name", ""))
-        if name in ("pi", "e") and s.get("role") == "constant" and _is_builtin_value(s):
-            continue  # a faithful redeclaration of the math constant is dropped later, not renamed
-        if name in RESERVED_NAMES and "__" not in name and not name.startswith("_"):
-            alias = f"{name}_sym"
-            while alias in taken:
-                alias += "_"
-            taken.add(alias)
-            mapping[name] = alias
-            s["name"] = alias
-    if not mapping:
-        return mapping
-    pattern = re.compile(
-        r"(?<![A-Za-z0-9_.])(" + "|".join(re.escape(n) for n in sorted(mapping, key=len, reverse=True)) + r")(?![A-Za-z0-9_])(?!\s*\()"
-    )
-    sub = lambda text: pattern.sub(lambda m: mapping[m.group(1)], text)
-    for col, fields in _REMAP_FIELDS.items():
-        for item in out.get(col) or []:
-            if isinstance(item, dict):
-                for f in fields:
-                    if isinstance(item.get(f), str):
-                        item[f] = sub(item[f])
-    for col, fields in (("symbols", ("value_expr", "domain_low", "domain_high")),):
-        for item in out.get(col) or []:
-            if isinstance(item, dict):
-                for f in fields:
-                    if isinstance(item.get(f), str):
-                        item[f] = sub(item[f])
-    for a in out.get("analyses") or []:
-        if isinstance(a, dict):
-            for f in ("parameter", "output"):
-                if isinstance(a.get(f), str):
-                    a[f] = mapping.get(a[f], a[f])
-            if isinstance(a.get("states"), list):
-                a["states"] = [mapping.get(x, x) if isinstance(x, str) else x for x in a["states"]]
-    for r in ("independent_var",):
-        if isinstance(out.get(r), str):
-            out[r] = mapping.get(out[r], out[r])
-    return mapping
-
-
 def _fix_leading_slash_unit(unit: str) -> str:
     """`/kWh` -> `1/kWh`: a bare reciprocal unit is not valid grammar but its meaning is unambiguous."""
     u = unit.strip()
@@ -1243,7 +1167,7 @@ def pre_normalize_raw_blueprint(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return raw
     out = copy.deepcopy(raw)
-    _remap_reserved_symbol_names(out)
+    remap_identifiers(out)
 
     def _to_str(v: Any) -> Any:
         if v is None:
@@ -1283,7 +1207,7 @@ def pre_normalize_raw_blueprint(raw: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(s, dict):
                 kept_syms.append(s)
                 continue
-            if s.get("name") in ("pi", "e") and s.get("role") == "constant" and _is_builtin_value(s):
+            if is_builtin_redeclaration(s):
                 dropped_builtins.add(str(s.get("name")))
                 continue
             sc = dict(s)

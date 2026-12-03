@@ -283,9 +283,11 @@ def lower_to_sciir(
     # Rule (Section 4.4): auxiliary / input_signal -> LetBinding if any dynamics depends on it, else DERIVED_OBSERVABLE
     let_targets: list[str] = []
     obs_targets: list[str] = []
+    # The unknown of a residual or fixed-point map is solved for, whatever role it was declared with.
+    solved_unknowns = {t for t, g in analysis.groups.items() if g.form in ("implicit_residual", "fixed_point_map")}
     for t in analysis.let_order:
         s = next((x for x in blueprint.symbols if x.name == t), None)
-        if s is None:
+        if s is None or t in solved_unknowns:
             continue
         if s.role in ("auxiliary", "input_signal", "output_metric") and t in analysis.dynamic_deps:
             let_targets.append(t)
@@ -374,7 +376,7 @@ def lower_to_sciir(
             )
             continue
 
-        if s.role == "state":
+        if s.role == "state" or s.name in solved_unknowns:
             slot_role = SlotRole.STATE
         elif s.role == "parameter" or (s.role == "input_signal" and s.name not in analysis.groups):
             slot_role = SlotRole.CONTROL_PARAM
@@ -912,7 +914,7 @@ def lower_to_sciir(
     elif arch_enum == Archetype.FIXED_POINT:
         config = FixedPointConfig(
             max_newton_iters=int(cfg_vals.get("max_iterations", 64)),
-            tol=cfg_vals.get("abs_tol", 1e-10),
+            residual_tol=cfg_vals.get("abs_tol", 1e-10),
         )
     elif arch_enum == Archetype.PARAM_SWEEP:
         config = ParamSweepConfig(points_per_axis=int(cfg_vals.get("grid_points", 25)))
