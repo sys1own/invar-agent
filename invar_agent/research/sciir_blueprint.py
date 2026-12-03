@@ -502,29 +502,39 @@ def sciir_to_research_blueprint(
     )
     missing_states = {s.name for s in symbols_sorted if s.role == SlotRole.STATE and s.name not in domain}
     pilot_ledger = []
-    if missing_states:
+    # A claimless ODE run with declared state boxes still needs a resolved step; claim runs keep their sealed one.
+    claimless = not any(o["obligation_class"] == "HYPOTHESIS_TARGET" for o in ihcg_obligations)
+    if missing_states or (claimless and ir.archetype.value == "ODE_PDE"):
         from pathlib import Path
         from tempfile import TemporaryDirectory
         from types import SimpleNamespace
 
-        from invar_agent.research.pilot_domain import propose_domains
+        from invar_agent.research.pilot_domain import PilotDomainError, propose_domains
         from invar_agent.runtime.cabi_bridge import DynamicCABIBridge
 
-        with TemporaryDirectory(prefix="invar-pilot-") as pilot_dir:
-            pilot = propose_domains(
-                kernel_code, ir, SimpleNamespace(initial_state=initial_state, dt=dt, steps=steps),
-                DynamicCABIBridge(Path(pilot_dir)), user_domains={name: tuple(b) for name, b in domain.items()},
-                mechanism_parameters=mechanism_params[:2],
-                forcing_schedule=forcing_schedule,
-                forcing_slots=slot_map,
-                forcing_rhs=forcing_rhs,
-            )
-        domain.update({name: list(pilot.omega[name]) for name in missing_states})
-        for name, eq in ihcg_equations.items():
-            if eq["kind"] in {"TRAJECTORY_MAX", "TRAJECTORY_MIN"} and name not in domain:
-                domain[name] = list(domain[eq["state_symbol"]])
-        pilot_ledger = [entry for entry in pilot.ledger_entries if entry["symbol"] in missing_states]
-        dt, steps = pilot.dt, pilot.steps
+        pilot_boxes = {name: tuple(b) for name, b in domain.items()}
+        if not missing_states:  # resolution only: a claimless run is evaluated at the nominal parameters
+            pilot_boxes |= {s.name: (float(s.initial_or_default),) * 2 for s in symbols_sorted if s.role == SlotRole.CONTROL_PARAM}
+        try:
+            with TemporaryDirectory(prefix="invar-pilot-") as pilot_dir:
+                pilot = propose_domains(
+                    kernel_code, ir, SimpleNamespace(initial_state=initial_state, dt=dt, steps=steps),
+                    DynamicCABIBridge(Path(pilot_dir)), user_domains=pilot_boxes,
+                    mechanism_parameters=mechanism_params[:2],
+                    forcing_schedule=forcing_schedule,
+                    forcing_slots=slot_map,
+                    forcing_rhs=forcing_rhs,
+                )
+        except PilotDomainError:
+            if missing_states:
+                raise
+        else:
+            domain.update({name: list(pilot.omega[name]) for name in missing_states})
+            for name, eq in ihcg_equations.items():
+                if eq["kind"] in {"TRAJECTORY_MAX", "TRAJECTORY_MIN"} and name not in domain:
+                    domain[name] = list(domain[eq["state_symbol"]])
+            pilot_ledger = [entry for entry in pilot.ledger_entries if entry["symbol"] in missing_states]
+            dt, steps = pilot.dt, pilot.steps
 
     if ir.archetype.value == "MONTE_CARLO" and not mechanism_params:
         dynamic_rhs_text = " ".join(

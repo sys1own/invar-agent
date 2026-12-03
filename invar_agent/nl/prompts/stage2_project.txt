@@ -34,6 +34,7 @@ RULES
    every unquoted inferred requirement.
    A linear difference equation is complete on its own: step response, frequency response and
    overshoot are native outputs of the built library, so add no equations or ports for them.
+   There are no complex numbers: never write an imaginary unit or a transfer function on the unit circle.
 
 GRAMMAR AND CONSTRUCTS (the compiler accepts exactly these)
 - Guards and predicates: comparisons < <= > >= == !=, joined by and, or, not. Never a single "="

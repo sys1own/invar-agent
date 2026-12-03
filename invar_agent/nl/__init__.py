@@ -118,8 +118,10 @@ def compile_blueprint(
             and not s.discrete_values
         ]
         invented = [s.name for s in bp.symbols if s.role in ("parameter", "constant") and s.provenance == "assumed_default"]
-        only_invented = bool(invented) and not any(c.isdigit() for c in user_prompt or "") and all(
-            any(name in question for name in invented) for question in bp.clarification_needed)
+        # With no number in the request, a numeric answer could only be made of invented values.
+        only_invented = not any(c.isdigit() for c in user_prompt or "") and (
+            bp.question_kind == "COMPUTE"
+            or bool(invented) and all(any(name in question for name in invented) for question in bp.clarification_needed))
         if bp.feasibility_verdict == "NEEDS_CLARIFICATION" and bp.clarification_needed and (unbound_user_inputs or only_invented):
             return CompileResult(
                 ok=True,

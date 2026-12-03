@@ -220,3 +220,37 @@ def test_an_opening_that_restates_the_horizon_is_not_a_claim(opening, covered) -
     compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
     gamed = any(d.error_code == "E_GAMED_CLAIM_DEMOTION" for d in compiled.diagnostics)
     assert compiled.ok is covered and gamed is not covered, compiled.diagnostics
+
+
+@pytest.mark.serial
+def test_a_long_claimless_run_with_declared_boxes_is_resolved(tmp_path: Path) -> None:
+    prompt = "A tank level h starts at 5 m and relaxes as dh/dt = -0.6*(h - 2) per second for 1800 s. Report the final level."
+    document = doc(
+        "COMPUTE", "ENGINEERING_CTRL", "Tank relaxation.",
+        [sym("t", "independent", "s", "0", "0", "1800"), sym("h", "state", "m", "5", "0", "10"),
+         sym("k", "constant", "1/s", "0.6"), sym("h_rest", "constant", "m", "2")],
+        [eq("eq_h", "ode", "d(h)/dt", "-k*(h - h_rest)")],
+        items=[claim("q1", "REQUESTED_QUANTITY", "h_end", "Report the final level")],
+        functionals=[_functional("h_end", "final", "h")], ledger=[], indep="t", lo="0", hi="1800",
+    )
+    state = _run(prompt, document, tmp_path)
+    assert state.status == "COMPUTED_NO_CLAIM", (state.reason_code, state.last_error)
+    (level,) = state.meaningfulness_certificate.quantities
+    assert level.lo <= 2.0 <= level.hi
+
+
+def test_a_clarification_survives_repairs_that_cannot_complete_the_model() -> None:
+    prompt = "Estimate how much paint our depot will need next season."
+    document = doc(
+        "COMPUTE", "ENGINEERING_CTRL", "Paint demand.",
+        [sym("area", "parameter", "m^2", "900", prov="assumed_default"), sym("need", "output_metric", "L", "")],
+        [eq("eq_need", "algebraic_explicit", "need", "area * spread")],
+        items=[claim("q1", "REQUESTED_QUANTITY", "need", "how much paint our depot will need")],
+        functionals=[], ledger=[asm("a1", "area", "guess", "none")], indep="", lo="", hi="",
+    )
+    document["feasibility_verdict"] = "NEEDS_CLARIFICATION"
+    document["clarification_needed"] = ["What do the depot records say about last season?"]
+    planned = _plan(prompt, document)
+    assert planned["blueprint"] is None
+    assert planned["feasibility"].verdict.value == "NEEDS_CLARIFICATION"
+    assert planned["feasibility"].questions == document["clarification_needed"]

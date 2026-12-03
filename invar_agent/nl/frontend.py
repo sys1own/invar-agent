@@ -343,6 +343,8 @@ async def run_frontend(
     drift_log: list[dict[str, str]] = []
     compile_repair_count = 0
     last_patch_error = ""
+    # Repairs rewrite the working blueprint; the model's own request for data must outlive them.
+    own_questions = tuple(bp.clarification_needed[:3]) if bp.feasibility_verdict == "NEEDS_CLARIFICATION" else ()
 
     while True:
         cres = compile_blueprint(
@@ -418,14 +420,14 @@ async def run_frontend(
         if stop or not slc.allowed_patch_targets:
             # Only the model's own explicit request becomes a question to the user; surviving
             # compiler diagnostics are reported as unresolved.
-            if bp.feasibility_verdict == "NEEDS_CLARIFICATION" and bp.clarification_needed:
+            if own_questions:
                 return FrontendResult(
                     ok=True,
                     mode=mode,
                     compile_result=cres,
                     compile_repair_count=compile_repair_count,
                     early_verdict="NEEDS_CLARIFICATION",
-                    clarification_questions=tuple(bp.clarification_needed[:3]),
+                    clarification_questions=own_questions,
                     diagnostics=cres.diagnostics,
                     advisories=cres.advisories,
                     claim_drift_log=tuple(drift_log),
