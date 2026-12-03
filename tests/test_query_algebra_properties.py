@@ -110,6 +110,28 @@ def test_first_time_and_integral_bounds_contain_truth(rate, level) -> None:
         assert abs(value - truth) <= bound + 1e-12
 
 
+@SEEDED
+@given(rate=st.floats(0.3, 3.0), scale=st.floats(0.5, 40.0), sign=st.sampled_from([1.0, -1.0]))
+def test_extremum_bounds_contain_truth(rate, scale, sign) -> None:
+    def signal(t: float) -> float:
+        return sign * scale * t * math.exp(-rate * t)
+
+    horizon = 6.0 / rate
+    fine, coarse = _trace(signal, horizon, 800), _trace(signal, horizon, 400)
+    peak = scale / (rate * math.e)
+    for op, truth in (("max" if sign > 0 else "min", sign * peak), ("peak_abs", peak)):
+        value, bound = eval_temporal_query({"op": op, "body": "x"}, *fine, coarse_times=coarse[0], coarse_rows=coarse[1])
+        assert abs(value - truth) <= bound + 1e-10 * scale
+
+
+@pytest.mark.parametrize("start", [0.3, 0.7, 2.1])
+def test_window_edge_on_a_rounded_node_keeps_the_extremum(start) -> None:
+    times = [k * 0.1 for k in range(31)]
+    rows = [{"x": t * t} for t in times]
+    value, bound = eval_temporal_query({"op": "min", "body": "x", "t_start": repr(start)}, times, rows)
+    assert value == pytest.approx(start * start, abs=bound + 1e-9)
+
+
 def test_unreached_event_is_never_reported_as_the_horizon() -> None:
     with pytest.raises(QueryEvaluationError) as error:
         eval_temporal_query({"op": "first_time", "body": "x < 0"}, *_trace(lambda t: 1.0 + t, 3.0, 30))

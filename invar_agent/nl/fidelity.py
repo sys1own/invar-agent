@@ -162,6 +162,29 @@ def _span_overlaps_any(start: int, end: int, spans: list[tuple[int, int]]) -> bo
     return any(not (end <= s or start >= e) for s, e in spans)
 
 
+_EVENT_TIME_RE = re.compile(r"\b(?:when|first time|time (?:at|by) which|how long|at what time)\b", re.I)
+_ASSERTION_RE = re.compile(r"\b(?:claims?|hypothesis|whether|prove|disprove|falsify|verify|check that|never|always)\b", re.I)
+
+
+def _event_query_covers(prompt: str, bp: IntentBlueprint, clause, numbers: set) -> bool:
+    """A requested event time owns the clause stating its threshold; a sentence asserting something never does."""
+    sentence = next((m.group(0) for m in re.finditer(r".+?(?:[.!?;](?=\s)|$)", prompt, re.S) if m.end() > clause.start), prompt)
+    if not _EVENT_TIME_RE.search(sentence) or _ASSERTION_RE.search(sentence):
+        return False
+    values = {s.name: s.value_expr for s in bp.symbols}
+    events = {f.id: f.target for f in bp.functionals if f.op == "first_time"}
+    for item in bp.intent_items:
+        quote = unicodedata.normalize("NFC", item.source_quote or "")
+        start = prompt.find(quote) if quote else -1
+        if item.role != "REQUESTED_QUANTITY" or start < 0 or not _span_overlaps_any(clause.start, clause.end, [(start, start + len(quote))]):
+            continue
+        for fid in set(_IDENT_RE.findall(item.predicate_expr)) & set(events):
+            text = " ".join([events[fid], *(values.get(n, "") for n in _IDENT_RE.findall(events[fid]))])
+            if numbers & {_to_fraction(m.group(0)) for m in _NUMBER.finditer(text)}:
+                return True
+    return False
+
+
 def compute_claim_lock(blueprint: IntentBlueprint) -> str:
     """Compute domain-separated BLAKE3 claim lock `0x07 || JCS([...])` (Section 7.3)."""
     sym_units = {s.name: s.unit for s in blueprint.symbols}
@@ -396,7 +419,8 @@ def check_fidelity(
             cl_nums = {_to_fraction(nm.group(0)) for nm in _NUMBER.finditer(cl.quote)} - {None}
             covered_ls = bool(ls_thresholds and (cl_nums & ls_thresholds))
             covered_regime = bool(cl_nums and guard_nums and cl_nums <= guard_nums)
-            if not (_span_overlaps_any(cl.start, cl.end, bound_hypothesis_spans) or covered_ls or covered_regime):
+            covered_event = _event_query_covers(prompt, blueprint, cl, cl_nums)
+            if not (_span_overlaps_any(cl.start, cl.end, bound_hypothesis_spans) or covered_ls or covered_regime or covered_event):
                 diags.append(
                     DiagnosticItem(
                         error_code="E_GAMED_CLAIM_DEMOTION",

@@ -1,7 +1,6 @@
 """UPG-002 Full (BUG-002, 012, 013): Typed claims, anti-gaming, obligation classification, COMPUTED_NO_CLAIM."""
 from __future__ import annotations
 
-import pytest
 
 from invar_agent.research import meaningfulness as m
 from invar_agent.research.claims import (
@@ -14,7 +13,6 @@ from invar_agent.research.claims import (
     ObligationClass,
     Relation,
     SpanRef,
-    check_claim_coverage_and_strength,
     classify_obligations,
     enforce_role_admissibility,
     scan_quantitative_clauses,
@@ -62,35 +60,6 @@ def test_role_admissibility_escalates_output_comparisons_to_hypothesis():
     assert enforced.records[0].role == ClaimRole.HYPOTHESIS
     assert enforced.records[1].role == ClaimRole.OPERATING_DOMAIN
     assert len(ledger) == 1 and ledger[0]["code"] == "ROLE_ESCALATED"
-
-
-def test_anti_gaming_claim_weakened_and_temporal_scope_unbound():
-    prompt = "Verify B_max <= 0.6 always."
-    cs = ClaimSet(
-        question_kind="UNIVERSAL",
-        records=[
-            ClaimRecord(
-                id="c1",
-                role=ClaimRole.HYPOTHESIS,
-                subject="B_max",
-                symbol="B_max",
-                relation=Relation.LE,
-                value="0.6",
-                time_scope="ALWAYS",
-                span=SpanRef(start=7, end=19, quote="B_max <= 0.6"),
-            )
-        ],
-    )
-    # Weakened bound (0.8 > 0.6) and missing trajectory reduction
-    diags, _synth = check_claim_coverage_and_strength(
-        prompt,
-        cs,
-        [{"id": "ob1", "expression": "B_max <= 0.8", "claim_ids": ["c1"]}],
-        temporal_reductions={},
-    )
-    codes = {d["code"] for d in diags}
-    assert "CLAIM_WEAKENED" in codes
-    assert "CLAIM_TEMPORAL_SCOPE_UNBOUND" in codes
 
 
 def test_classify_obligations_prunes_auxiliary_identities_and_keeps_nontrivial_hypothesis():

@@ -1,6 +1,7 @@
 """Pass 6–7 (Research): Lower `IntentBlueprint` to `FrozenSymbolTable` + `ModelBodyDraft` and seal via Rust."""
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass, field
 from fractions import Fraction
 import json
@@ -183,6 +184,57 @@ def _extract_config_settings(blueprint: IntentBlueprint) -> tuple[dict[str, floa
         except ValueError:
             pass
     return cfg, diags
+
+
+def _rescale_query(tq: TrajectoryQuery, q_units: dict[str, NodeUnit], predicate: bool) -> TrajectoryQuery:
+    """Insert the exact scale factors a query body needs; incompatible dimensions raise `UnitAlgebraError`."""
+    def rewrite(text: str, target: NodeUnit | None = None):
+        return rewrite_expression_units(text.replace("**", "^"), target, q_units, render_dialect="formal")
+
+    if not predicate:
+        found = rewrite(tq.body)
+        return tq.model_copy(update={"body": found.rendered}) if found.changed else tq
+    node = ast.parse(tq.body.replace("^", "**"), mode="eval").body
+    sides = [ast.unparse(node.left), ast.unparse(node.comparators[0])]
+    both = [rewrite(side) for side in sides]
+    ref = 1 if both[0].unit.wildcard else 0
+    if not both[ref].unit.wildcard:
+        both[1 - ref] = rewrite(sides[1 - ref], both[ref].unit)
+    if not any(r.changed for r in both):
+        return tq
+    node.left, node.comparators[0] = (ast.parse(r.rendered.replace("^", "**"), mode="eval").body for r in both)
+    return tq.model_copy(update={"body": ast.unparse(node).replace("**", "^")})
+
+
+def _unit_label(body: str, unit: NodeUnit, labels: dict[str, str]) -> str:
+    """A unit label for a query body, accepted only when it parses back to the inferred unit."""
+    def walk(n: ast.AST) -> str:
+        if isinstance(n, ast.Name):
+            return labels.get(n.id, "1")
+        if isinstance(n, ast.UnaryOp):
+            return walk(n.operand)
+        if isinstance(n, ast.Call) and n.args:
+            inner = walk(n.args[0])
+            return f"sqrt({inner})" if getattr(n.func, "id", "") == "sqrt" else inner
+        if not isinstance(n, ast.BinOp):
+            return "1"
+        a, b = walk(n.left), walk(n.right)
+        if isinstance(n.op, ast.Pow):
+            return f"({a})^{ast.unparse(n.right)}"
+        if isinstance(n.op, ast.Div):
+            return a if b == "1" else f"({a})/({b})"
+        if isinstance(n.op, ast.Mult):
+            return b if a == "1" else a if b == "1" else f"({a})*({b})"
+        return b if a == "1" else a
+
+    for label in (walk(ast.parse(body.replace("^", "**"), mode="eval").body), *labels.values(), "1"):
+        try:
+            parsed = parse_unit_checked(label)
+        except ValueError:
+            continue
+        if parsed.dim == unit.dim and Fraction(str(parsed.scale)) == unit.scale:
+            return label
+    raise UnitAlgebraError("E_DIMENSIONAL_MISMATCH", f"No declared unit expresses {body!r}; query an observable that has one")
 
 
 def lower_to_sciir(
@@ -474,21 +526,28 @@ def lower_to_sciir(
     queries: list[TrajectoryQuery] = []
     legacy_functionals: list[tuple[Any, str]] = []
 
-    def _query_node_unit(tq: TrajectoryQuery) -> NodeUnit:
-        if tq.aggregator == "PROB": return NodeUnit(dim=DIM_ZERO, scale=Fraction(1))
-        if tq.op == "first_time": return indep_unit or NodeUnit(dim=DIM_ZERO, scale=Fraction(1))
+    symbol_labels = {sd.name: sd.dimension.unit_label or "1" for sd in symbol_decls}
+    indep_label = symbol_labels.get(blueprint.independent_var or "", "1")
+
+    def _query_units(tq: TrajectoryQuery) -> tuple[TrajectoryQuery, NodeUnit, str]:
+        """Rescale the query body to consistent units and return its result unit with a label."""
+        labels = symbol_labels | {f"__probe_{i}": symbol_labels.get(pr.family, "1") for i, pr in enumerate(tq.probes)}
         q_units = dict(sym_units) | {f"__probe_{i}": sym_units[pr.family] for i, pr in enumerate(tq.probes) if pr.family in sym_units}
+        predicate = tq.op == "first_time" or tq.aggregator == "PROB"
+        tq = _rescale_query(tq, q_units, predicate)
+        if tq.op in ("first_time", "period") and tq.aggregator != "PROB":
+            return tq, indep_unit or NodeUnit(dim=DIM_ZERO, scale=Fraction(1)), indep_label
+        if predicate:
+            return tq, NodeUnit(dim=DIM_ZERO, scale=Fraction(1)), "1"
         try: _, b_nu = _infer_expr(parse_expr(tq.body, "formal"), q_units, [])
-        except Exception: b_nu = NodeUnit(dim=DIM_ZERO, scale=Fraction(1), wildcard=True)
-        sc = b_nu.scale if isinstance(b_nu.scale, Fraction) else Fraction(str(b_nu.scale))
+        except Exception: return tq, NodeUnit(dim=DIM_ZERO, scale=Fraction(1), wildcard=True), "1"
+        b_nu = NodeUnit(dim=b_nu.dim, scale=Fraction(str(b_nu.scale)), offset=b_nu.offset, kind=b_nu.kind)
+        label = _unit_label(tq.body, b_nu, labels)
         if tq.op == "integral" and indep_unit is not None:
-            i_sc = indep_unit.scale if isinstance(indep_unit.scale, Fraction) else Fraction(str(indep_unit.scale))
-            return NodeUnit(dim=_dim_add(b_nu.dim, indep_unit.dim), scale=sc * i_sc)
-        if tq.op == "period" and indep_unit is not None:
-            return NodeUnit(dim=indep_unit.dim, scale=indep_unit.scale if isinstance(indep_unit.scale, Fraction) else Fraction(str(indep_unit.scale)))
+            return tq, NodeUnit(dim=_dim_add(b_nu.dim, indep_unit.dim), scale=b_nu.scale * Fraction(str(indep_unit.scale))), f"({label})*({indep_label})"
         if tq.aggregator == "VARIANCE":
-            return NodeUnit(dim=_dim_scale(b_nu.dim, Fraction(2)), scale=sc * sc)
-        return NodeUnit(dim=b_nu.dim, scale=sc, offset=b_nu.offset, kind=b_nu.kind)
+            return tq, NodeUnit(dim=_dim_scale(b_nu.dim, Fraction(2)), scale=b_nu.scale * b_nu.scale), f"({label})^2"
+        return tq, b_nu, label
 
     for fn in blueprint.functionals:
         try:
@@ -503,14 +562,13 @@ def lower_to_sciir(
         except ValueError as exc:
             diags.append(DiagnosticItem(error_code="E_CONTRACT_VIOLATION", offending_collection="functionals", offending_id=fn.id, math_explanation=str(exc), valid_options=[]))
             continue
-        q_nu = _query_node_unit(tq); sym_units[fn.id] = q_nu
-        unit_lbl = "1"
-        if not tq.probes and tq.body in sym_units and q_nu.dim == sym_units[tq.body].dim and q_nu.scale == sym_units[tq.body].scale:
-            unit_lbl = next((sd.dimension.unit_label for sd in symbol_decls if sd.name == tq.body), "1") or "1"
-        elif tq.probes and tq.body == "__probe_0" and q_nu.dim == sym_units[tq.probes[0].family].dim:
-            unit_lbl = next((s.unit for s in blueprint.symbols if s.name == tq.probes[0].family), "1") or "1"
-        elif tq.op in ("first_time", "period") and blueprint.independent_var:
-            unit_lbl = next((s.unit for s in blueprint.symbols if s.name == blueprint.independent_var), "1") or "1"
+        try:
+            tq, q_nu, unit_lbl = _query_units(tq)
+        except ValueError as exc:
+            code, why = getattr(exc, "code", "E_CONTRACT_VIOLATION"), getattr(exc, "message", str(exc))
+            diags.append(DiagnosticItem(error_code=code, offending_collection="functionals", offending_id=fn.id, math_explanation=why, valid_options=[]))
+            continue
+        sym_units[fn.id] = q_nu
         symbol_decls.append(SymbolDecl(name=fn.id, role=SlotRole.DERIVED_OBSERVABLE, dimension=SiDimension(exponents=[(f.numerator, f.denominator) for f in q_nu.dim], unit_label=unit_lbl), description=f"Trajectory {fn.op} of {fn.target}"))
         if fn.op in ("max", "min", "final") and not tq.t_start and not tq.t_end and tq.aggregator == "NONE" and not tq.probes and tq.body in state_decl_names:
             legacy_functionals.append((fn, tq.body))

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ast
-import copy
 import functools
 import json
 import math
@@ -19,8 +18,6 @@ from .slot_schema import (
     _state_slots,
     classify_slot_roles,
 )
-from .evolution import check_evolution_reference
-from ..runtime.research_reference import ReferenceError, run_reference
 
 
 _NONNEGATIVE_PROOF = '''
@@ -588,31 +585,6 @@ def protected_observation_slots(tree, contracts=(), variable_map=None, physical_
     return protected | flow['clocks'] | (required - flow['writes'])
 
 
-def physical_projection_contracts(tree, contracts, variable_map=None, physical_slots=(), roles=None):
-    protected = protected_observation_slots(tree, contracts, variable_map, physical_slots, roles)
-    result = []
-    for contract in contracts:
-        value = copy.deepcopy(contract if isinstance(contract, dict) else contract.model_dump())
-        kept = []
-        for inv in value.get('invariants') or []:
-            try:
-                expr = ast.parse(inv.get('assertion', ''), mode='eval').body
-            except SyntaxError:
-                continue
-            parts = expr.values if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And) else [expr]
-            parts = [part for part in parts if not _state_slots(part) & protected
-                     and not any(isinstance(compare, ast.Compare)
-                                 and not any(_state_slot(side) is not None for side in [compare.left, *compare.comparators])
-                                 and any(isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) and _state_slots(node) for node in ast.walk(compare))
-                                 for compare in ast.walk(part))]
-            if parts:
-                predicate = parts[0] if len(parts) == 1 else ast.BoolOp(op=ast.And(), values=parts)
-                kept.append({**inv, 'assertion': ast.unparse(predicate)})
-        value['invariants'] = kept
-        result.append(value)
-    return result
-
-
 def validate_observables(code, contracts, variable_map, roles, physical_slots=()):
     flow = output_dataflow(code)
     slot_names = {}
@@ -876,127 +848,3 @@ def validate_observables(code, contracts, variable_map, roles, physical_slots=()
                         if callee_name in {'min', 'max'} and any(isinstance(arg, ast.Constant) for arg in node.value.args) and not _redundant_zero_guard(node.value, definitions):
                             raise _diag_err('clipped diagnostic', node, assigned_contracted)
     return flow
-
-
-def instrument_phases(code):
-    flow = output_dataflow(code)
-    tree = flow['tree']
-    labels = []
-    for name in flow['reachable']:
-        fn = flow['functions'][name]
-        aliases = set()
-        for node in ast.walk(fn):
-            if isinstance(node, ast.Assign) and _state_slots(node.value) & flow['clocks']:
-                aliases.update(t.id for t in node.targets if isinstance(t, ast.Name))
-        for node in ast.walk(fn):
-            if not isinstance(node, ast.If):
-                continue
-            is_time = bool(_state_slots(node.test) & flow['clocks']) or any(
-                isinstance(n, ast.Name) and n.id in aliases for n in ast.walk(node.test))
-            if is_time and any(isinstance(n, ast.Assign) for stmt in node.body + node.orelse for n in ast.walk(stmt)):
-                labels.append(f'{name}:{node.lineno}: {ast.unparse(node.test)}')
-                node.test = ast.Call(func=ast.Name(id='_invar_phase_check', ctx=ast.Load()),
-                    args=[ast.Constant(len(labels)-1), node.test], keywords=[])
-    if labels:
-        if '_invar_phase_hits' in code or '_invar_phase_check' in code:
-            raise ValueError('SCIENTIFIC_INTEGRITY: reserved phase-audit symbol')
-        helper = ast.parse('def _invar_phase_check(index, value):\n    _invar_phase_hits[2 * index + int(bool(value))] += 1\n    return value\n')
-        tree.body = ast.parse(f'_invar_phase_hits = {[0] * (2*len(labels))!r}').body + helper.body + tree.body
-        ast.fix_missing_locations(tree)
-    return ast.unparse(tree), labels
-
-
-def validate_protocol(code, contract, question, *, forcing_schedule=None):
-    if not re.search(r'\b(protocol|phase|phases|pulse|switch|piecewise)\b', question or '', re.I):
-        return {}
-    instrumented, labels = instrument_phases(code)
-    if not labels:
-        segs = (forcing_schedule or {}).get("segments") if isinstance(forcing_schedule, dict) else None
-        if segs and len(segs) >= 2:
-            return {
-                f"forcing_segment_{i}": {
-                    "t_start": s.get("t_start"),
-                    "t_end": s.get("t_end"),
-                    "values": s.get("values", {}),
-                }
-                for i, s in enumerate(segs)
-            }
-        if re.search(r'\b(phases|switch|piecewise)\b', question or '', re.I):
-            raise ValueError('SCIENTIFIC_INTEGRITY: no auditable time-phase conditions')
-        return {}
-    value = contract if isinstance(contract, dict) else contract.model_dump()
-    result = run_reference(instrumented, {**value, 'invariants': []}, sample_steps=[value['steps']])
-    hits = result['phase_hits']
-    coverage = {label: {'false': hits[2*i], 'true': hits[2*i+1]} for i, label in enumerate(labels)}
-    missing = [label for label, counts in coverage.items() if not all(counts.values())]
-    if missing:
-        raise ValueError(f'SCIENTIFIC_INTEGRITY: unreachable protocol phases within dt*steps={value["dt"]*value["steps"]}: {missing}; coverage={coverage}')
-    return coverage
-
-
-def validate_variant_schemes(code, blueprint, contracts):
-    tree = ast.parse(code)
-    entries = [node.name for node in tree.body if isinstance(node, ast.FunctionDef) and node.args.args and node.args.args[0].arg == 'buf'
-               and re.search(r'_(rk4|euler|midpoint|heun)$', node.name)]
-    if not contracts:
-        return {}
-    original = contracts[0] if isinstance(contracts[0], dict) else contracts[0].model_dump()
-    summaries = {}
-    for entry in entries:
-        variant = copy.deepcopy(tree)
-        for node in ast.walk(variant):
-            if isinstance(node, ast.FunctionDef) and node.name == 'simulation_step':
-                node.name = '_invar_benchmark_base'
-            elif isinstance(node, ast.Name) and node.id == 'simulation_step':
-                node.id = '_invar_benchmark_base'
-        variant.body.extend(ast.parse(f'def simulation_step(buf, dt):\n    {entry}(buf, dt)\n').body)
-        source = ast.unparse(ast.fix_missing_locations(variant))
-        flow = output_dataflow(source)
-        # Filter flow['physical'] via flow-sensitive entry-read check so algebraic
-        # conservation complements written without reading their entry buffer
-        # slot (e.g. amp_new = TOTAL - atp_new - adp_new) are not misclassified
-        # as differential states during scheme verification.
-        from .evolution import _entry_read_slots
-        entry_reads = _entry_read_slots(source)
-        vm_bp = getattr(blueprint, 'variable_map', None) or {}
-        roles_bp = getattr(blueprint, 'slot_roles', None) or {}
-        shared_roles = classify_slot_roles(
-            vm_bp,
-            source,
-            contracts,
-            explicit_roles=roles_bp,
-            physical_slots=flow['physical'],
-        )
-        physical = (flow['physical'] - flow['clocks'])
-        if entry_reads:
-            physical = (physical & entry_reads) or physical
-        physical = {
-            s for s in (physical or flow['physical'])
-            if shared_roles.get(s, ROLE_STATE) == ROLE_STATE
-        }
-        if not physical or len(physical) > 32:
-            raise ValueError(f'SCIENTIFIC_INTEGRITY: cannot verify scheme label {entry}: unsupported state shape')
-        slots = {name: slot for name, slot in vm_bp.items() if slot in flow['reads']}
-        for slot in flow['reads']:
-            if slot not in slots.values():
-                slots[f'state_{slot}'] = slot
-        initial = list(original.get('initial_state') or [])
-        initial += [0.0] * (max(flow['reads'], default=-1) + 1 - len(initial))
-        parameters = {
-            name: {'si_value': initial[slot], 'si_unit': '1'}
-            for name, slot in slots.items()
-            if slot not in physical and slot not in flow['clocks']
-        }
-        model = {'variable_map': slots, 'state_order': [name for name, slot in slots.items() if slot in physical],
-                 'structured_evidence': {'parameters': parameters},
-                 'contracts': [{**original, 'steps': 1, 'initial_state': initial, 'invariants': []}]}
-        try:
-            recovered = check_evolution_reference(model, {}, source)
-            actual = recovered['integration_scheme']
-        except (ReferenceError, ValueError, TypeError, KeyError, NameError, ArithmeticError) as error:
-            raise ValueError(f'SCIENTIFIC_INTEGRITY: cannot verify integration scheme {entry}: {error}') from error
-        claimed = entry.rsplit('_', 1)[1]
-        if claimed != actual:
-            raise ValueError(f'SCIENTIFIC_INTEGRITY: integration label {entry} claims {claimed}, executed scheme is {actual}')
-        summaries[entry] = actual
-    return summaries

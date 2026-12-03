@@ -214,8 +214,9 @@ def _slice_rows(times: Sequence[float], rows: Sequence[Mapping[str, float]], t_s
         r0 = _interp_row(times, rows, ts)
         return [ts], [r0], [float(times[i]) for i in range(lo_i, hi_i)], [dict(rows[i]) for i in range(lo_i, hi_i)]
     out_t, out_r = [ts], [_interp_row(times, rows, ts)]
+    tol = 1e-9 * (float(times[-1]) - float(times[0])) / len(times)  # a node equal to a window edge up to rounding
     for t, row in zip(times, rows):
-        if ts < t < te:
+        if ts + tol < t < te - tol:
             out_t.append(float(t)); out_r.append(dict(row))
     if te > out_t[-1] or len(out_t) == 1:
         out_t.append(te); out_r.append(_interp_row(times, rows, te))
@@ -241,12 +242,12 @@ def eval_series_reducer(
                     h_loc = max(h_loc, ts_f[j + 1] - ts_f[j], ts_f[j] - ts_f[j - 1])
         return float(w_vals[0]), 2.0 * (h_loc * h_loc / 8.0) * d2_max
     if op in ("max", "min"):
-        qval, _ = quadratic_peak(tuple(w_times), tuple(w_vals), minimum=(op == "min"))
+        qval = quadratic_peak(tuple(w_times), tuple(w_vals), minimum=(op == "min"))[0]
         samp = max(w_vals) if op == "max" else min(w_vals)
         return float(qval), abs(float(qval) - float(samp))
     if op == "peak_abs":
-        qmax, _ = quadratic_peak(tuple(w_times), tuple(w_vals), minimum=False)
-        qmin, _ = quadratic_peak(tuple(w_times), tuple(w_vals), minimum=True)
+        qmax = quadratic_peak(tuple(w_times), tuple(w_vals), minimum=False)[0]
+        qmin = quadratic_peak(tuple(w_times), tuple(w_vals), minimum=True)[0]
         qval = max(abs(float(qmax)), abs(float(qmin)))
         return qval, abs(qval - max(abs(v) for v in w_vals))
     if op == "integral":

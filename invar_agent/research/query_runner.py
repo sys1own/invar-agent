@@ -39,6 +39,12 @@ class _TraceRunner:
         self.t0 = float(self.initial[self.slots[self.clock]]) if self.clock in self.slots else 0.0
         self.base_steps = max(_MIN_COARSE_STEPS, int(contract.steps))
         self.families = dict(families or {})
+        # Fixed parameters read only by a query own no kernel slot; their value is the declared one.
+        self.constants = {
+            s["name"]: float(s["initial_or_default"]) for s in sci.get("symbols", [])
+            if s["name"] not in self.slots and (s.get("role") == "CONSTANT" or (
+                s.get("role") == "CONTROL_PARAM" and (s.get("domain") or {}).get("lo") == (s.get("domain") or {}).get("hi") is not None))
+        }
 
     def _execute(self, init: list[float], dt: float, steps: int, trace: tuple[int, ...]) -> dict[str, Any]:
         result = self.bridge.run_python(self.code, init, dt, steps, timeout_seconds=10.0, trace_slots=trace)
@@ -62,8 +68,8 @@ class _TraceRunner:
             state = apply_forcing(state, values)
             result = self._execute(state, dt, count, indices)
             state, merged = list(result["state"]), merge_segment_result(merged, result)
-        rows = [{n: float(head[self.slots[n]]) for n in names}]
-        rows += [dict(zip(names, map(float, row))) for row in merged["trace_values"]]
+        rows = [{**self.constants, **{n: float(head[self.slots[n]]) for n in names}}]
+        rows += [{**self.constants, **dict(zip(names, map(float, row)))} for row in merged["trace_values"]]
         return [self.t0 + k * dt for k in range(len(rows))], rows
 
     def evaluate(self, query: Mapping[str, Any], overrides: Mapping[str, float] | None = None) -> tuple[float, float]:

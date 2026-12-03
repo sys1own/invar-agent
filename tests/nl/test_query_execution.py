@@ -65,6 +65,40 @@ def test_requested_queries_are_computed_with_containing_bounds(tmp_path: Path) -
     assert "t_hit" in state.report
 
 
+def test_query_only_thresholds_units_and_peaks_of_observables(tmp_path: Path) -> None:
+    prompt = _PREAMBLE + (
+        "The level is in mg/L. Report when z falls below the alarm level 2000 ug/L, "
+        "the peak of w = 3*z and the integral of z."
+    )
+    document = _document(
+        [claim("q1", "REQUESTED_QUANTITY", "t_hit", "when z falls below the alarm level 2000 ug/L")],
+        [_functional("t_hit", "first_time", "z < alarm"), _functional("top", "max", "w"), _functional("area", "integral", "z")],
+    )
+    document["symbols"][1]["unit"] = "mg/L"
+    document["symbols"] += [sym("alarm", "parameter", "ug/L", "2000"), sym("w", "output_metric", "mg/L", "")]
+    document["equations"].append(eq("eq_w", "algebraic_explicit", "w", "3*z"))
+    state = _run(prompt, document, tmp_path)
+    assert state.status == "COMPUTED_NO_CLAIM", state.reason_code
+    quantities = {q.name: q for q in state.meaningfulness_certificate.quantities}
+    truths = {"t_hit": math.log(3.0) / 0.4, "top": 18.0, "area": 15.0 * (1.0 - math.exp(-3.6))}
+    for name, truth in truths.items():
+        assert quantities[name].lo - 1e-9 <= truth <= quantities[name].hi + 1e-9, (name, quantities[name])
+        assert quantities[name].epsilon_total < 1e-2
+    assert (quantities["t_hit"].unit, quantities["top"].unit, quantities["area"].unit) == ("s", "mg/L", "(mg/L)*(s)")
+
+
+def test_an_asserted_threshold_is_not_absorbed_by_an_event_query() -> None:
+    from invar_agent.nl import compile_blueprint
+
+    prompt = _PREAMBLE + "Verify that when r is nominal z stays above 1."
+    document = _document(
+        [claim("q1", "REQUESTED_QUANTITY", "t_hit", "when r is nominal z stays above 1")],
+        [_functional("t_hit", "first_time", "z < 1")],
+    )
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert "E_GAMED_CLAIM_DEMOTION" in [d.error_code for d in compiled.diagnostics]
+
+
 def test_unreached_event_ends_unverified_without_a_number(tmp_path: Path) -> None:
     prompt = _PREAMBLE + "Report when z reaches the level 11."
     document = _document(

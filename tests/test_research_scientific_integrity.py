@@ -1,16 +1,14 @@
 """Scientific predicates must test observations rather than manufacture them."""
 import ast
 import subprocess
-from types import SimpleNamespace
 
 import pytest
 
 from invar_agent.research.scientific_integrity import (
-    output_dataflow, physical_projection_contracts, validate_observables, validate_protocol, validate_variant_schemes,
+    validate_observables,
     prove_nonnegative, _bounded_nonnegative_proof, observed_roundoff_scales,
 )
-from invar_agent.research.kernel_exec import _BufView, _eval_invariant
-from invar_agent.schemas.research import VerificationContract
+from invar_agent.research.kernel_exec import _eval_invariant
 from invar_agent.runtime.research_reference import ReferenceError, _safe_namespace
 
 
@@ -46,43 +44,12 @@ def test_computed_boolean_outcome_and_empty_contracts():
 
 
 
-def test_relabelled_euler_does_not_pass_as_rk4():
-    code = 'def simulation_step_rk4(buf, dt):\n    buf.data[0] = buf.data[0] + dt * buf.data[0]\n\ndef simulation_step(buf, dt):\n    simulation_step_rk4(buf, dt)\n'
-    with pytest.raises(ValueError, match='executed scheme is euler'):
-        validate_variant_schemes(code, SimpleNamespace(variable_map={'x': 0}), [contract()])
-
-
-def test_actual_rk4_and_static_constant_arithmetic_are_supported():
-    code = '''RATE = 0.1 / 2.0
-def rhs(x):
-    return RATE * x
-def simulation_step_rk4(buf, dt):
-    x = buf.data[0]
-    k1 = rhs(x)
-    k2 = rhs(x + dt * k1 / 2)
-    k3 = rhs(x + dt * k2 / 2)
-    k4 = rhs(x + dt * k3)
-    buf.data[0] = x + dt * (k1 + 2*k2 + 2*k3 + k4) / 6
-def simulation_step(buf, dt):
-    simulation_step_rk4(buf, dt)
-'''
-    assert _safe_namespace(code)['RATE'] == 0.05
-    assert validate_variant_schemes(code, SimpleNamespace(variable_map={'x': 0}), [contract()]) == {'simulation_step_rk4': 'rk4'}
-
-
 @pytest.mark.parametrize('expression', ['__import__("os")', 'open("anything")', '2 ** 1000000000'])
 def test_module_constant_folding_does_not_enable_capabilities(expression):
     with pytest.raises((ReferenceError, ValueError)):
         _safe_namespace(f'X = {expression}\ndef simulation_step(buf, dt):\n    pass\n')
 
 
-
-
-
-
-@pytest.mark.parametrize('source', ['', 'def simulation_step(buf, dt):\n    pass\n'])
-def test_empty_projection_contract_filter(source):
-    assert physical_projection_contracts(ast.parse(source), []) == []
 
 
 
@@ -150,7 +117,3 @@ def test_roundoff_allowance_is_term_scaled_and_never_changes_observables():
     assert not _eval_invariant('state[2] > 0.0', [0.5, 0.5, 0.0], {}, extra)
     assert _eval_invariant('0.1 + 0.2 == 0.3', [], {})
     assert not _eval_invariant('1e-20 + 1e-20 == 2.00001e-20', [], {})
-
-
-
-
