@@ -4,13 +4,18 @@ and leaf runtime contract wrapper (C24).
 """
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import zipfile
 
+import numpy as np
 import pytest
+from scipy import signal
 
 from invar_agent.builder.emitters.base import infer_program_kind
+from invar_agent.builder.emitters.hybrid_compute import _extract_iir_coeffs
 from invar_agent.builder.error_taxonomy import BuildFault
 from invar_agent.builder.ingestion.equation_lowerer import FormalGateError
 from invar_agent.builder.ingestion.nl_adapter import builder_payload_to_canonical_ir
@@ -171,6 +176,45 @@ async def test_trace3b_butterworth_discrete_builds_with_stable_iir(tmp_path: Pat
     state = await sm.run(BuildRequest(ir=approved, uast=uast))
     assert state.status.startswith("COMPLETED"), f"status={state.status} error={state.error}"
     assert state.pytest_exit_code == 0
+
+    kernel_path = next(tmp_path.rglob("kernel_py.py"))
+    kernel: dict = {}
+    exec(kernel_path.read_text(encoding="utf-8"), kernel)
+    sdk = kernel_path.with_name("sdk.py").read_text(encoding="utf-8")
+    assert "from .kernel_py import filter_signal,step_response,frequency_response,overshoot_pct" in sdk
+    b, a = kernel["B_COEFFS"], kernel["A_COEFFS"]
+    names = ast.literal_eval(next(line for line in sdk.splitlines() if line.startswith("MODEL="))[len("MODEL="):])
+    zeros = [0.0] * len(names["states"])
+    values = [names["defaults"][n] for n in names["parameters"]]
+    assert names["defaults"]["x_in"] == 1.0 and kernel["step"](zeros, values, 1.0)[0] == pytest.approx(b[0])
+    values[names["parameters"].index("x_in")] = -3.0
+    assert kernel["step"](zeros, values, 1.0)[0] == pytest.approx(-3.0 * b[0])
+    z = np.exp(-0.7j)
+    expected = abs(np.polyval(b[::-1], z) / np.polyval(a[::-1], z))
+    assert kernel["frequency_response"](0.7) == pytest.approx(expected, rel=1e-12)
+    response = signal.lfilter(b, a, np.ones(128))
+    assert kernel["step_response"]() == pytest.approx(list(response), rel=1e-9)
+    # both second-order sections are built: an order-4 Butterworth at fc/fs = 0.1, checked against SciPy
+    design_b, design_a = signal.butter(4, 100.0, fs=1000.0)
+    assert b == pytest.approx(list(design_b), rel=1e-9) and a == pytest.approx(list(design_a), rel=1e-9)
+    gain = sum(b) / sum(a)
+    assert kernel["overshoot_pct"]() == pytest.approx((max(response) / gain - 1.0) * 100.0, rel=1e-9)
+
+
+@pytest.mark.parametrize(("law", "expected"), [
+    ("y[n] = 0.25*u[n] + 0.5*y[n-1]", "u"), ("y[n] = 0.5*y[n-1] + 3", "DISCRETE_INPUT_UNBOUND"),
+    ("y[n] = u[n] + 3", "DISCRETE_NOT_LINEAR"), ("y[n] = u[n]*y[n-1]", "DISCRETE_NOT_LINEAR"),
+    ("y[n] = u[n] + v[n]", "DISCRETE_TOPOLOGY_UNSUPPORTED"),
+])
+def test_filter_input_is_identified_or_refused_never_assumed(law: str, expected: str) -> None:
+    equation = SimpleNamespace(sympy_expr=law, canonical_latex=law, raw_latex=law, lhs_symbol="y")
+    model = SimpleNamespace(constants=[], equations=[])
+    if expected.startswith("DISCRETE_"):
+        with pytest.raises(ValueError, match=expected):
+            _extract_iir_coeffs(equation, model)
+    else:
+        b, a, in_sym, _, _ = _extract_iir_coeffs(equation, model)
+        assert (b, a, in_sym) == ([0.25], [1.0, -0.5], expected)
 
 
 def test_kernel_immutability_lock_and_leaf_runtime_contract_wrapper(tmp_path: Path) -> None:

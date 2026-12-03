@@ -389,23 +389,95 @@ def _extract_iir_coeffs(eq, ir):
     rhs_text = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*[a-z]\s*-\s*(\d+)\s*\]", r"\1__lag\2", rhs_text)
     rhs_text = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*[a-z]\s*\]", r"\1", rhs_text)
     sym_locals = {k: sp.Float(v) for k, v in const_vals.items()}
-    # Identify input signal symbol (not lhs_sym and not a constant)
-    lag_tokens = set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)__lag(\d+)\b", rhs_text))
-    max_y_lag = max((int(k) for s, k in lag_tokens if s == lhs_sym), default=0)
-    in_syms = sorted({s for s, _ in lag_tokens if s != lhs_sym and s not in const_vals})
-    in_sym = in_syms[0] if in_syms else "x"
-    max_x_lag = max((int(k) for s, k in lag_tokens if s == in_sym), default=0)
-    x_syms = [sp.Symbol(in_sym)] + [sp.Symbol(f"{in_sym}__lag{k}") for k in range(1, max_x_lag + 1)]
-    y_lag_syms = [sp.Symbol(f"{lhs_sym}__lag{k}") for k in range(1, max_y_lag + 1)]
-    for sym_obj in (*x_syms, *y_lag_syms):
-        sym_locals[str(sym_obj)] = sym_obj
+    for token in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b(?!\s*\()", rhs_text):
+        if token not in ("pi", "E"):
+            sym_locals.setdefault(token, sp.Symbol(token))
     rhs_sp = sp.expand(sp.sympify(rhs_text, locals=sym_locals))
-    b_coeffs = [float(rhs_sp.coeff(xs).evalf()) for xs in x_syms]
+    lags: dict[str, int] = {}
+    for symbol in rhs_sp.free_symbols:
+        base, _, lag = str(symbol).partition("__lag")
+        lags[base] = max(lags.get(base, 0), int(lag or 0))
+    in_syms = sorted(set(lags) - {lhs_sym})
+    if not in_syms:
+        raise ValueError(f"DISCRETE_INPUT_UNBOUND: the difference law for {lhs_sym!r} has no input signal")
+    if len(in_syms) > 1:
+        raise ValueError(f"DISCRETE_TOPOLOGY_UNSUPPORTED: {lhs_sym!r} reads several signals or unvalued symbols {in_syms}")
+    in_sym = in_syms[0]
+    x_syms = [sp.Symbol(in_sym)] + [sp.Symbol(f"{in_sym}__lag{k}") for k in range(1, lags[in_sym] + 1)]
+    y_lag_syms = [sp.Symbol(f"{lhs_sym}__lag{k}") for k in range(1, lags.get(lhs_sym, 0) + 1)]
+    coefficients = [rhs_sp.coeff(term) for term in (*x_syms, *y_lag_syms)]
+    residual = sp.expand(rhs_sp - sum(c * term for c, term in zip(coefficients, (*x_syms, *y_lag_syms))))
+    if any(c.free_symbols for c in coefficients) or residual.free_symbols or abs(float(residual)) > 1e-12:
+        raise ValueError(f"DISCRETE_NOT_LINEAR: the difference law for {lhs_sym!r} is not linear and offset-free")
+    b_coeffs = [float(c) for c in coefficients[:len(x_syms)]]
     # Standard Direct Form I: y[n] + a[1]*y[n-1] + ... = b[0]*x[n] + ... => a[k] = -coeff(y__lagK)
-    a_coeffs = [1.0] + [float(-rhs_sp.coeff(ys).evalf()) for ys in y_lag_syms]
-    if not any(abs(c) > 0 for c in b_coeffs):
-        b_coeffs = [1.0]
+    a_coeffs = [1.0] + [-float(c) for c in coefficients[len(x_syms):]]
     return b_coeffs, a_coeffs, in_sym, lhs_sym, parsed_info
+
+
+def _compose_cascade(ir):
+    """One transfer function for a series chain of difference laws; any other wiring is refused."""
+    sections = {}
+    for eq in ir.equations:
+        if eq.role == EquationRole.DIFFERENCE_LAW:
+            b, a, source, target, _ = _extract_iir_coeffs(eq, ir)
+            if target in sections:
+                raise ValueError(f"DISCRETE_TOPOLOGY_UNSUPPORTED: {target!r} is defined twice")
+            sections[target] = (b, a, source)
+    outputs = set(sections) - {source for _, _, source in sections.values()}
+    if len(outputs) != 1:
+        raise ValueError(f"DISCRETE_TOPOLOGY_UNSUPPORTED: expected one chain output, found {sorted(outputs)}")
+    output = signal = next(iter(outputs))
+    b_total, a_total, chain = [1.0], [1.0], []
+    while signal in sections:
+        b, a, source = sections.pop(signal)
+        b_total, a_total = _convolve(b_total, b), _convolve(a_total, a)
+        chain.insert(0, (b, a, source, signal))
+        signal = source
+    if sections:
+        raise ValueError(f"DISCRETE_TOPOLOGY_UNSUPPORTED: {sorted(sections)} are outside the chain to {output!r}")
+    return b_total, a_total, signal, output, chain
+
+
+def _cascade_program(chain, in_sym):
+    """State layout and per-language step bodies: every section keeps its own Direct Form I delay lines."""
+    depth = {}
+    for b, a, source, target in chain:
+        depth[source] = max(depth.get(source, 1), len(b) - 1)
+        depth[target] = max(depth.get(target, 1), len(a) - 1)
+    states = []
+    for *_, target in reversed(chain):
+        states += [target] + [f"{target}_d{k}" for k in range(1, depth[target] + 1)]
+    states += [f"{in_sym}_d{k}" for k in range(1, depth[in_sym] + 1)]
+    index = {name: i for i, name in enumerate(states)}
+
+    def body(state, sample, literal):
+        current = {in_sym: sample}
+        sums = []
+        for number, (b, a, source, target) in enumerate(chain):
+            terms = [f"{literal(b[0])}*{current[source]}"]
+            terms += [f"{literal(b[k])}*{state(index[f'{source}_d{k}'])}" for k in range(1, len(b))]
+            terms += [f"{literal(-a[k])}*{state(index[f'{target}_d{k}'])}" for k in range(1, len(a))]
+            current[target] = f"v{number}"
+            sums.append((current[target], " + ".join(terms)))
+        updates = []
+        for name in states:
+            if name in current and name != in_sym:
+                updates.append(current[name])
+                continue
+            signal, _, lag = name.rpartition("_d")
+            updates.append(current[signal] if lag == "1" else state(index[f"{signal}_d{int(lag) - 1}"]))
+        return sums, updates
+
+    return states, body
+
+
+def _convolve(left, right):
+    out = [0.0] * (len(left) + len(right) - 1)
+    for i, u in enumerate(left):
+        for j, v in enumerate(right):
+            out[i + j] += u * v
+    return out
 
 
 def _build_manifest_text(pkg: str, context) -> str:
@@ -563,6 +635,22 @@ def _sources_root_find(context, pkg: str, prefix: str):
     return result
 
 
+_IIR_OUTPUT_NAMES = ("filter_signal", "step_response", "frequency_response", "overshoot_pct")
+_IIR_OUTPUTS = '''def step_response(samples=128):
+    return filter_signal([1.0] * samples)
+
+def frequency_response(omega):
+    z = cmath.exp(-1j * omega)
+    return abs(sum(v * z ** k for k, v in enumerate(B_COEFFS)) / sum(v * z ** k for k, v in enumerate(A_COEFFS)))
+
+def overshoot_pct(samples=128):
+    gain = sum(B_COEFFS) / sum(A_COEFFS)
+    if IIR_STABILITY['status'] != 'STABLE' or gain == 0.0:
+        raise ValueError('DOMAIN_ERROR: overshoot needs a stable filter with nonzero DC gain')
+    return (max(v / gain for v in step_response(samples)) - 1.0) * 100.0
+'''
+
+
 def _sources_discrete(context, pkg: str, prefix: str):
     """Emit Python, C++20, and Rust Direct Form I kernels for ProgramKind.DISCRETE_TIME_SYSTEM (Trace 3b)."""
     from invar_agent.redact import sanitize_tree
@@ -573,40 +661,40 @@ def _sources_discrete(context, pkg: str, prefix: str):
     )
 
     ir = context.ir
-    diff_eq = next(eq for eq in ir.equations if eq.role == EquationRole.DIFFERENCE_LAW)
-    b_coeffs, a_coeffs, in_sym, lhs_sym, _ = _extract_iir_coeffs(diff_eq, ir)
+    b_coeffs, a_coeffs, in_sym, lhs_sym, chain = _compose_cascade(ir)
     iir_report = analyze_discrete_iir(b_coeffs, a_coeffs)
     py_iir = emit_discrete_iir_python("filter_signal", b_coeffs, a_coeffs)
     rs_iir = emit_discrete_iir_rust("filter_signal", b_coeffs, a_coeffs)
 
-    # State layout: [y_curr, y_lag1..y_lagM, x_lag1..x_lagK]
-    n_y = max(1, len(a_coeffs) - 1)
-    n_x = max(1, len(b_coeffs) - 1)
-    state_names = [lhs_sym] + [f"{lhs_sym}_d{i}" for i in range(1, n_y + 1)] + [f"{in_sym}_d{i}" for i in range(1, n_x + 1)]
+    state_names, step_body = _cascade_program(chain, in_sym)
     n_st = len(state_names)
     params = [c.symbol for c in ir.constants]
-    # Drive input with unit step (1.0) during single-step simulation unless overridden
+    definitions = {c.symbol: c.model_dump(mode="json") for c in ir.constants}
+    defaults = {c.symbol: c.si_value for c in ir.constants}
+    if in_sym not in defaults:  # the input sample is an ordinary parameter; its default is the unit step
+        params.append(in_sym)
+        defaults[in_sym] = 1.0
+        definitions[in_sym] = {"symbol": in_sym, "si_value": 1.0, "description": "input sample, default unit step"}
+    x_at = params.index(in_sym)
+    py_sums, py_out = step_body(lambda i: f"state[{i}]", f"params[{x_at}]", lambda c: repr(float(c)))
+    cpp_sums, cpp_out = step_body(lambda i: f"x[{i}]", f"p[{x_at}]", lambda c: repr(float(c)))
+    rs_sums, rs_out = step_body(lambda i: f"*x.add({i})", f"*p.add({x_at})", lambda c: f"{float(c)!r}_f64")
+    py_body = "".join(f"    {n} = {e}\n" for n, e in py_sums) + f"    return [{', '.join(py_out)}]\n"
+    cpp_body = "".join(f"    double {n} = {e};\n" for n, e in cpp_sums)
+    cpp_body += "".join(f"    out[{i}] = {e};\n" for i, e in enumerate(cpp_out))
+    rs_body = "".join(f"    let {n}: f64 = {e};\n" for n, e in rs_sums)
+    rs_body += "".join(f"    *out.add({i}) = {e};\n" for i, e in enumerate(rs_out))
     b_lit = ", ".join(repr(float(c)) for c in b_coeffs)
     a_lit = ", ".join(repr(float(c)) for c in a_coeffs)
     kernel = (
-        f"{py_iir}\n"
+        f"import cmath\n{py_iir}\n"
+        f"{_IIR_OUTPUTS}"
         f"PROGRAM_KIND='DiscreteTimeSystem'\nINTEGRATION_SCHEME='direct_form_1'\n"
         f"B_COEFFS=[{b_lit}]\nA_COEFFS=[{a_lit}]\n"
         f"IIR_STABILITY={iir_report!r}\n"
         f"def rhs(state, params, t=0.):\n"
         f"    return step(state, params, 1.0, t)\n"
-        f"def step(state, params, dt, t=0.):\n"
-        f"    x_in = 1.0\n"
-        f"    y_hist = list(state[1:{1 + n_y}])\n"
-        f"    x_hist = list(state[{1 + n_y}:{1 + n_y + n_x}])\n"
-        f"    y_val = B_COEFFS[0] * x_in\n"
-        f"    for k in range(1, len(B_COEFFS)):\n"
-        f"        y_val += B_COEFFS[k] * x_hist[k - 1]\n"
-        f"    for k in range(1, len(A_COEFFS)):\n"
-        f"        y_val -= A_COEFFS[k] * y_hist[k - 1]\n"
-        f"    new_y_hist = ([y_val] + y_hist)[:{n_y}]\n"
-        f"    new_x_hist = ([x_in] + x_hist)[:{n_x}]\n"
-        f"    return [y_val] + new_y_hist + new_x_hist\n"
+        f"def step(state, params, dt, t=0.):\n{py_body}"
         f"def jacobian(state, params, t=0.):\n"
         f"    return [[0.0] * {n_st + len(params)} for _ in range({n_st})]\n"
         f"INVARIANTS={{}}\n"
@@ -616,17 +704,7 @@ def _sources_discrete(context, pkg: str, prefix: str):
         '#include <cmath>\n#include "kernel.h"\n'
         f"static const double B_COEFFS[{nb}] = {{{b_lit}}};\n"
         f"static const double A_COEFFS[{na}] = {{{a_lit}}};\n"
-        f'extern "C" void invar_step(const double*x,const double*p,double dt,double t,double*out){{\n'
-        f"    double x_in = 1.0;\n"
-        f"    double y_val = B_COEFFS[0] * x_in;\n"
-        f"    for(int k=1;k<{nb};++k) y_val += B_COEFFS[k] * x[{1 + n_y} + k - 1];\n"
-        f"    for(int k=1;k<{na};++k) y_val -= A_COEFFS[k] * x[1 + k - 1];\n"
-        f"    out[0] = y_val;\n"
-        f"    out[1] = y_val;\n"
-        f"    for(int k=1;k<{n_y};++k) out[1 + k] = x[1 + k - 1];\n"
-        f"    out[{1 + n_y}] = x_in;\n"
-        f"    for(int k=1;k<{n_x};++k) out[{1 + n_y} + k] = x[{1 + n_y} + k - 1];\n"
-        f"}}\n"
+        f'extern "C" void invar_step(const double*x,const double*p,double dt,double t,double*out){{\n{cpp_body}}}\n'
         f'extern "C" void invar_jacobian(const double*x,const double*p,double t,double*out){{for(int i=0;i<{n_st * (n_st + len(params))};++i)out[i]=0.0;}}\n'
     )
     header = '#pragma once\nextern "C" {void invar_step(const double*,const double*,double,double,double*);void invar_jacobian(const double*,const double*,double,double*);}\n'
@@ -637,17 +715,7 @@ def _sources_discrete(context, pkg: str, prefix: str):
         f"{rs_iir}\n"
         f"const B_COEFFS: [f64; {nb}] = [{b_rs}];\n"
         f"const A_COEFFS: [f64; {na}] = [{a_rs}];\n"
-        f"#[no_mangle]\npub unsafe extern \"C\" fn invar_step(x: *const f64, p: *const f64, dt: f64, t: f64, out: *mut f64) {{\n"
-        f"    let x_in: f64 = 1.0;\n"
-        f"    let mut y_val: f64 = B_COEFFS[0] * x_in;\n"
-        f"    for k in 1..{nb} {{ y_val += B_COEFFS[k] * *x.add({1 + n_y} + k - 1); }}\n"
-        f"    for k in 1..{na} {{ y_val -= A_COEFFS[k] * *x.add(1 + k - 1); }}\n"
-        f"    *out.add(0) = y_val;\n"
-        f"    *out.add(1) = y_val;\n"
-        f"    for k in 1..{n_y} {{ *out.add(1 + k) = *x.add(1 + k - 1); }}\n"
-        f"    *out.add({1 + n_y}) = x_in;\n"
-        f"    for k in 1..{n_x} {{ *out.add({1 + n_y} + k) = *x.add({1 + n_y} + k - 1); }}\n"
-        f"}}\n"
+        f"#[no_mangle]\npub unsafe extern \"C\" fn invar_step(x: *const f64, p: *const f64, dt: f64, t: f64, out: *mut f64) {{\n{rs_body}}}\n"
         f"#[no_mangle]\npub unsafe extern \"C\" fn invar_jacobian(x: *const f64, p: *const f64, t: f64, out: *mut f64) {{ for i in 0..{n_st * (n_st + len(params))} {{ *out.add(i) = 0.0; }} }}\n"
     )
     cargo_toml = f'[package]\nname = "{pkg}_native"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\nname = "{pkg}_native"\npath = "lib.rs"\ncrate-type = ["cdylib", "rlib"]\n'
@@ -657,10 +725,11 @@ def _sources_discrete(context, pkg: str, prefix: str):
             program_kind="DiscreteTimeSystem",
             states=state_names,
             parameters=params,
-            defaults={c.symbol: c.si_value for c in ir.constants},
+            defaults=defaults,
             initial={s: 0.0 for s in state_names},
             state_definitions={s: {"symbol": s, "slot_index": i, "initial_value": 0.0} for i, s in enumerate(state_names)},
-            parameter_definitions={c.symbol: c.model_dump(mode="json") for c in ir.constants},
+            parameter_definitions=definitions,
+            native_outputs=list(_IIR_OUTPUT_NAMES),
             dt=ir.default_dt_si_s or 1.0,
             steps=ir.default_steps or 32,
             derivative_backend="discrete_direct_form_1",
@@ -674,7 +743,8 @@ def _sources_discrete(context, pkg: str, prefix: str):
     result = {
         "pyproject.toml": _build_manifest_text(pkg, context),
         f"{prefix}/kernel_py.py": kernel,
-        f"{prefix}/sdk.py": SDK.replace("__MODEL__", repr(metadata)),
+        f"{prefix}/sdk.py": SDK.replace("__MODEL__", repr(metadata))
+        + f"from .kernel_py import {','.join(_IIR_OUTPUT_NAMES)}\n",
         f"{prefix}/native/kernel.cpp": native,
         f"{prefix}/native/kernel.h": header,
         f"{prefix}/native/Cargo.toml": cargo_toml,
@@ -684,7 +754,11 @@ def _sources_discrete(context, pkg: str, prefix: str):
         f"{prefix}/serializers.py": SERIALIZERS,
         f"{prefix}/cli.py": f"from {pkg}.sdk import simulate\nif __name__=='__main__':\n    print(simulate().to_dict())\n",
     }
-    ref_step0 = [float(b_coeffs[0])] + ([float(b_coeffs[0])] + [0.0] * (n_y - 1))[:n_y] + ([1.0] + [0.0] * (n_x - 1))[:n_x]
+    sample = {in_sym: float(defaults[in_sym])}
+    for b, _, source, target in chain:  # response of the cascade from rest, computed apart from the kernel
+        sample[target] = float(b[0]) * sample[source]
+    ref_step0 = [sample[n] if n in sample else sample[n[: n.rindex("_d")]] if n.endswith("_d1") else 0.0
+                 for n in state_names]
     result.update(test_sources(pkg, ref_step0))
     return result
 

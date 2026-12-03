@@ -32,6 +32,8 @@ RULES
    languages and ports by symbol name, and give each leaf output its type and allowed values.
    Emit only profiles, leaves, datasets and requirements explicitly requested by the user; omit
    every unquoted inferred requirement.
+   A linear difference equation is complete on its own: step response, frequency response and
+   overshoot are native outputs of the built library, so add no equations or ports for them.
 
 GRAMMAR AND CONSTRUCTS (the compiler accepts exactly these)
 - Guards and predicates: comparisons < <= > >= == !=, joined by and, or, not. Never a single "="
