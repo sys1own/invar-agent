@@ -520,6 +520,40 @@ fn collect_raw_idents(expr: &RawExpr, out: &mut BTreeSet<String>) {
 
 /// Resolve a `RawExpr` in a lexical scope, applying Theorem A.1 alias resolution and
 /// returning `(ExprNode, inferred_si_dim)`.
+/// Fold a pure-constant expression subtree (constants joined by + - * / and unary minus).
+fn fold_const_expr(node: &ExprNode) -> Option<f64> {
+    match node {
+        ExprNode::Const { value, .. } => Some(*value),
+        ExprNode::Unary { op: UnaryOp::Neg, arg } => fold_const_expr(arg).map(|v| -v),
+        ExprNode::Binary { op, lhs, rhs } => {
+            let (a, b) = (fold_const_expr(lhs)?, fold_const_expr(rhs)?);
+            match op {
+                BinaryOp::Add => Some(a + b),
+                BinaryOp::Sub => Some(a - b),
+                BinaryOp::Mul => Some(a * b),
+                BinaryOp::Div if b != 0.0 => Some(a / b),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Recognise `value` as a small rational n/d (d <= 12) so dimensional exponents stay exact.
+fn rational_exponent(value: f64) -> Option<(i32, i32)> {
+    if !value.is_finite() || value.abs() > 64.0 {
+        return None;
+    }
+    for d in 1..=12 {
+        let scaled = value * d as f64;
+        let n = scaled.round();
+        if (scaled - n).abs() < 1e-9 {
+            return Some((n as i32, d));
+        }
+    }
+    None
+}
+
 type OptDim = Option<[(i32, i32); 7]>;
 
 fn merge_additive_dim(
@@ -775,16 +809,25 @@ fn lower_and_check_expr(
                             }
                         }
                     }
-                    if let ExprNode::Const { value, .. } = r_node {
-                        if value.fract() == 0.0 && value.abs() <= 16.0 {
-                            l_dim.map(|ld| dim_scale(&ld, Rat::new(value as i32, 1)))
-                        } else if (value * 2.0).fract() == 0.0 && value.abs() <= 16.0 {
-                            l_dim.map(|ld| dim_scale(&ld, Rat::new((value * 2.0) as i32, 2)))
-                        } else {
+                    match fold_const_expr(&r_node).and_then(rational_exponent) {
+                        Some((n, d)) => l_dim.map(|ld| dim_scale(&ld, Rat::new(n, d))),
+                        None => {
+                            // Exponent is not a compile-time rational: a dimensional base would have an
+                            // undefined dimension, so it is rejected instead of silently reported as 1.
+                            if check_dimensions {
+                                if let Some(ld) = l_dim {
+                                    if !dim_is_zero(&ld) {
+                                        diags.push(ScopeDiagnostic {
+                                            code: "DIMENSIONAL_INCONSISTENCY".into(),
+                                            field: field.into(),
+                                            symbol: None,
+                                            message: "Power with a dimensional base requires a constant rational exponent".into(),
+                                        });
+                                    }
+                                }
+                            }
                             Some([(0, 1); 7])
                         }
-                    } else {
-                        Some([(0, 1); 7])
                     }
                 }
             };
@@ -1292,5 +1335,15 @@ mod tests {
         let res = check_scope_and_lower(&req);
         assert!(!res.ok);
         assert!(res.diagnostics.iter().any(|d| d.code == "DERIVED_OBSERVABLE_IN_DYNAMICS"));
+    }
+
+    #[test]
+    fn pow_with_constant_rational_exponent_keeps_dimensions() {
+        let ex = |e: f64| ExprNode::Const { value: e, exact: None };
+        assert_eq!(fold_const_expr(&ExprNode::Binary { op: BinaryOp::Div, lhs: Box::new(ex(1.0)), rhs: Box::new(ex(2.0)) }), Some(0.5));
+        assert_eq!(rational_exponent(0.5), Some((1, 2)));
+        assert_eq!(rational_exponent(1.0 / 3.0), Some((1, 3)));
+        assert_eq!(rational_exponent(-2.0), Some((-2, 1)));
+        assert_eq!(rational_exponent(0.123456), None);
     }
 }

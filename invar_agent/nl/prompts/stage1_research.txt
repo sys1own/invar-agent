@@ -14,6 +14,9 @@ One line per state, parameter, constant, independent variable, auxiliary flux, i
 ASCII name | role | unit exactly as the user wrote it (mV, mM/s, uF/cm^2, degC, 1) | value or initial
 condition | domain bounds | provenance (user_explicit, literature_standard, assumed_default, derived).
 Keep the user's units and numbers. Never convert units; the compiler does that.
+Every parameter and constant gets a numeric value: the user's number, else a representative
+literature or engineering value marked literature_standard or assumed_default. Never write "TBD".
+Do not name a symbol e, pi, d or state.
 Use R_gas, F_far, k_B, c_light, N_A, g_0, h_planck, hbar, sigma_SB for physical constants.
 
 ## 3. Governing Equations
@@ -55,8 +58,9 @@ underlying microscopic mechanism unless that mechanism is itself a required unsp
 One of OPTIMAL_DIRECT, REFORMULATED_SURROGATE, REFUSED_IMPOSSIBLE, REFUSED_UNSUITABLE,
 NEEDS_CLARIFICATION, with one sentence of justification. Use REFUSED_UNSUITABLE immediately when
 the request has no governing relation, no measurable scientific quantity, and no computable claim;
-do not manufacture equations merely to make it executable. If clarification is needed, list at most
-three precise questions.
+do not manufacture equations merely to make it executable. If clarification is needed (for example the
+user refers to data, a file or values that were not provided), list two or three precise questions,
+one per distinct missing input, each naming the quantity and its unit.
 
 Good partition: "ATP stays at or above 4.0 mM for all t" is a HYPOTHESIS_CLAIM. "Use at least 2000
 steps" is SIMULATION_CONFIG. "T_K = T_C + 273.15" is a DEFINITIONAL_IDENTITY.

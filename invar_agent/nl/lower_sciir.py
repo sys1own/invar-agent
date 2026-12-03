@@ -49,6 +49,7 @@ from invar_agent.ir.units import _dim_sub
 from invar_agent.nl.contracts import DiagnosticItem, IntentBlueprint, IntentSymbol
 from invar_agent.nl.expressions import (
     eval_constant_expr,
+    eval_constant_float,
     parse_and_validate_expr,
     parse_predicate,
     render_for_sciir,
@@ -129,6 +130,9 @@ def _eval_numeric_field(text: str, declared: frozenset[str], sym_id: str) -> tup
         )
     frac = eval_constant_expr(val.ast)
     if frac is None:
+        fval_c = eval_constant_float(val.ast)
+        if fval_c is not None and math.isfinite(fval_c):
+            return (0.0 if fval_c == 0.0 else fval_c), None
         return None, DiagnosticItem(
             error_code="E_PARSE_SYNTAX",
             offending_collection="symbols",

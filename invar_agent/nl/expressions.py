@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from difflib import get_close_matches
 from fractions import Fraction
+import math
 import re
 from typing import Any, Mapping
 
@@ -43,7 +44,11 @@ _LAG_RE = re.compile(
 _BAD_LAG_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_]*\s*\[[^\]]*\]")
 _BARE_LOG_RE = re.compile(r"\blog\s*\(")
 _LATEX_RE = re.compile(r"\\[A-Za-z]+|\$")
-_IMPLICIT_MUL_RE = re.compile(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?\s*(?![eE][+\-]?\d)[A-Za-z_]")
+# A number directly followed by a letter is implicit multiplication ("2x"); a number followed by a
+# boolean keyword is an ordinary guard ("t < 10 or t > 40").
+_IMPLICIT_MUL_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?\s*(?![eE][+\-]?\d)(?!(?:and|or|not)\b)[A-Za-z_]"
+)
 _DUNDER_IDENT_RE = re.compile(r"\b[A-Za-z0-9_]*__[A-Za-z0-9_]*\b")
 _SPATIAL_OPS = frozenset({"lap", "ddx", "ddy", "ddz"})
 _BUILTIN_MATH_CONSTS = frozenset({"pi", "e"})
@@ -675,6 +680,44 @@ def eval_constant_expr(node: Expr) -> Fraction | None:
             return a / b
         if node.op == "pow" and b.denominator == 1:
             return a ** b.numerator
+    return None
+
+
+_CONST_FLOAT_FUNCS = {
+    "sqrt": math.sqrt, "exp": math.exp, "ln": math.log, "log10": math.log10,
+    "sin": math.sin, "cos": math.cos, "tan": math.tan, "abs": abs,
+}
+
+
+def eval_constant_float(node: Expr) -> float | None:
+    """Evaluate a pure numeric constant AST that may use `pi`, `e` and elementary functions."""
+    try:
+        if isinstance(node, Const):
+            return float(node.as_fraction())
+        if isinstance(node, Sym):
+            return {"pi": math.pi, "e": math.e}.get(node.name)
+        if isinstance(node, Unary):
+            v = eval_constant_float(node.arg)
+            return -v if v is not None else None
+        if isinstance(node, Binary):
+            a, b = eval_constant_float(node.lhs), eval_constant_float(node.rhs)
+            if a is None or b is None:
+                return None
+            if node.op == "add":
+                return a + b
+            if node.op == "sub":
+                return a - b
+            if node.op == "mul":
+                return a * b
+            if node.op == "div":
+                return a / b if b != 0 else None
+            if node.op == "pow":
+                return float(a ** b) if not (a < 0 and b != int(b)) else None
+        if isinstance(node, Call) and node.fn in _CONST_FLOAT_FUNCS and len(node.args) == 1:
+            v = eval_constant_float(node.args[0])
+            return float(_CONST_FLOAT_FUNCS[node.fn](v)) if v is not None else None
+    except (ValueError, OverflowError, ZeroDivisionError):
+        return None
     return None
 
 

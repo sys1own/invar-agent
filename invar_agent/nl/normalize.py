@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import copy
 import difflib
+import math
 import re
 from typing import Any
 import unicodedata
@@ -22,6 +24,7 @@ from invar_agent.nl.contracts import (
     IntentEquation,
     IntentFunctional,
     IntentSymbol,
+    RESERVED_NAMES,
 )
 
 _IDENT_SCAN_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*)\b")
@@ -190,7 +193,7 @@ def normalize_blueprint(
                 pass
         return s.model_copy(
             update={
-                "unit": _strip_stray_dollars(s.unit) or "1",
+                "unit": _fix_leading_slash_unit(_strip_stray_dollars(s.unit)) or "1",
                 "value_expr": _strip_stray_dollars(s.value_expr),
                 "domain_low": d_lo,
                 "domain_high": d_hi,
@@ -1030,7 +1033,21 @@ def normalize_blueprint(
     indep_var_out = blueprint.independent_var
     if not has_time_or_step:
         alg_syms: list[IntentSymbol] = []
+        referenced_text = " ".join(
+            [f"{e.lhs} {e.rhs} {e.regime_condition} {e.solve_for}" for e in equations]
+            + [f"{f.state_name} {f.rhs_expr}" for f in blueprint.families]
+            + [f"{f.target}" for f in functionals]
+            + [i.predicate_expr for i in new_items]
+            + [f"{a.parameter} {' '.join(a.states)}" for a in analyses_out]
+        )
         for s in symbols:
+            if s.role == "independent" and not re.search(rf"(?<![A-Za-z0-9_]){re.escape(s.name)}(?![A-Za-z0-9_])", referenced_text):
+                # A time axis nothing refers to carries no mathematical content in an algebraic model;
+                # keeping it as a parameter would only invite case-only name collisions (t vs T).
+                if indep_var_out == s.name:
+                    indep_var_out = ""
+                ledger_notes.append(f"dropped_unreferenced_algebraic_independent:{s.name}")
+                continue
             if s.role == "independent" and s.domain_low.strip() and s.domain_high.strip():
                 alg_syms.append(s.model_copy(update={"role": "parameter"}))
                 if indep_var_out == s.name:
@@ -1048,13 +1065,23 @@ def normalize_blueprint(
         for e in equations
         if e.form in ("algebraic_explicit", "monte_carlo_estimand") and not e.regime_condition
     }
+    # A binding written twice identically (`S = (10/33)^2` as value and as equation) loses nothing
+    # when the equation keeps it, so it is demoted even when the user stated it.
+    restated = {
+        (re.sub(r"\s+", "", e.lhs), re.sub(r"\s+", "", e.rhs))
+        for e in equations
+        if e.form == "algebraic_explicit" and not e.regime_condition
+    }
     symbols = [
         s.model_copy(update={"value_expr": "", "role": "auxiliary", "provenance": "derived"})
         if (
             s.role in ("constant", "parameter")
-            and s.provenance != "user_explicit"
             and s.value_expr.strip()
             and re.sub(r"\s+", "", s.name) in target_names_norm
+            and (
+                s.provenance != "user_explicit"
+                or (re.sub(r"\s+", "", s.name), re.sub(r"\s+", "", s.value_expr)) in restated
+            )
         )
         else s
         for s in symbols
@@ -1120,6 +1147,90 @@ def normalize_blueprint(
     )
 
 
+def _is_builtin_value(sym: dict[str, Any]) -> bool:
+    """True when a `pi`/`e` declaration is the mathematical constant (empty or equal to its value)."""
+    raw = str(sym.get("value_expr", "") or "").strip()
+    if not raw:
+        return True
+    try:
+        val = float(raw)
+    except ValueError:
+        return raw in ("pi", "e")
+    target = math.pi if sym.get("name") == "pi" else math.e
+    return abs(val - target) <= 1e-5 * target
+
+
+_REMAP_FIELDS = {
+    "equations": ("lhs", "rhs", "solve_for", "regime_condition"),
+    "families": ("state_name", "rhs_expr"),
+    "conservation_pools": ("total_expr",),
+    "functionals": ("target",),
+    "intent_items": ("predicate_expr",),
+}
+
+
+def _remap_reserved_symbol_names(out: dict[str, Any]) -> dict[str, str]:
+    """Rename user symbols whose names collide with reserved math names (`e`, `d`, `state`, ...).
+
+    A physical `e` (roughness) must never be confused with Euler's number: the declared symbol gets
+    a compiler-safe alias (`<name>_sym`) in every machine field. Prose fields (`source_quote`,
+    descriptions, units) are untouched, and names used as call heads (`d(x)/dt`, `max(a, b)`) stay.
+    """
+    syms = out.get("symbols")
+    if not isinstance(syms, list):
+        return {}
+    taken = {str(s.get("name")) for s in syms if isinstance(s, dict)}
+    mapping: dict[str, str] = {}
+    for s in syms:
+        if not isinstance(s, dict):
+            continue
+        name = str(s.get("name", ""))
+        if name in ("pi", "e") and s.get("role") == "constant" and _is_builtin_value(s):
+            continue  # a faithful redeclaration of the math constant is dropped later, not renamed
+        if name in RESERVED_NAMES and "__" not in name and not name.startswith("_"):
+            alias = f"{name}_sym"
+            while alias in taken:
+                alias += "_"
+            taken.add(alias)
+            mapping[name] = alias
+            s["name"] = alias
+    if not mapping:
+        return mapping
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_.])(" + "|".join(re.escape(n) for n in sorted(mapping, key=len, reverse=True)) + r")(?![A-Za-z0-9_])(?!\s*\()"
+    )
+    sub = lambda text: pattern.sub(lambda m: mapping[m.group(1)], text)
+    for col, fields in _REMAP_FIELDS.items():
+        for item in out.get(col) or []:
+            if isinstance(item, dict):
+                for f in fields:
+                    if isinstance(item.get(f), str):
+                        item[f] = sub(item[f])
+    for col, fields in (("symbols", ("value_expr", "domain_low", "domain_high")),):
+        for item in out.get(col) or []:
+            if isinstance(item, dict):
+                for f in fields:
+                    if isinstance(item.get(f), str):
+                        item[f] = sub(item[f])
+    for a in out.get("analyses") or []:
+        if isinstance(a, dict):
+            for f in ("parameter", "output"):
+                if isinstance(a.get(f), str):
+                    a[f] = mapping.get(a[f], a[f])
+            if isinstance(a.get("states"), list):
+                a["states"] = [mapping.get(x, x) if isinstance(x, str) else x for x in a["states"]]
+    for r in ("independent_var",):
+        if isinstance(out.get(r), str):
+            out[r] = mapping.get(out[r], out[r])
+    return mapping
+
+
+def _fix_leading_slash_unit(unit: str) -> str:
+    """`/kWh` -> `1/kWh`: a bare reciprocal unit is not valid grammar but its meaning is unambiguous."""
+    u = unit.strip()
+    return "1" + u if u.startswith("/") else unit
+
+
 def pre_normalize_raw_blueprint(raw: dict[str, Any]) -> dict[str, Any]:
     """Deterministic lossless pre-validation cleanup on raw Stage 2 JSON before Pydantic validation.
 
@@ -1131,7 +1242,8 @@ def pre_normalize_raw_blueprint(raw: dict[str, Any]) -> dict[str, Any]:
     """
     if not isinstance(raw, dict):
         return raw
-    out = dict(raw)
+    out = copy.deepcopy(raw)
+    _remap_reserved_symbol_names(out)
 
     def _to_str(v: Any) -> Any:
         if v is None:
@@ -1144,6 +1256,24 @@ def pre_normalize_raw_blueprint(raw: dict[str, Any]) -> dict[str, Any]:
         if rk in out:
             out[rk] = _to_str(out[rk])
 
+    # A `families` entry owns the dynamics of its field: a duplicate `d(F)/dt = ...ddx(...)` ode
+    # equation (spatial operators are legal only inside families.rhs_expr) is redundant, so drop it.
+    fam_states = {
+        str(f.get("state_name", "")).strip()
+        for f in (out.get("families") or [])
+        if isinstance(f, dict) and f.get("state_name")
+    }
+    if fam_states and isinstance(out.get("equations"), list):
+        out["equations"] = [
+            e for e in out["equations"]
+            if not (
+                isinstance(e, dict)
+                and e.get("form") == "ode"
+                and re.fullmatch(r"d\(\s*([A-Za-z_]\w*)\s*\)\s*/\s*d[A-Za-z_]\w*", str(e.get("lhs", "")).strip())
+                and re.fullmatch(r"d\(\s*([A-Za-z_]\w*)\s*\)\s*/\s*d[A-Za-z_]\w*", str(e.get("lhs", "")).strip()).group(1) in fam_states
+            )
+        ]
+
     # 1. Coerce numeric scalars on symbols + drop built-in constant re-declarations ("pi", "e")
     dropped_builtins: set[str] = set()
     syms = out.get("symbols")
@@ -1153,13 +1283,15 @@ def pre_normalize_raw_blueprint(raw: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(s, dict):
                 kept_syms.append(s)
                 continue
-            if s.get("name") in ("pi", "e") and s.get("role") == "constant":
+            if s.get("name") in ("pi", "e") and s.get("role") == "constant" and _is_builtin_value(s):
                 dropped_builtins.add(str(s.get("name")))
                 continue
             sc = dict(s)
             for sk in ("value_expr", "domain_low", "domain_high", "unit", "description"):
                 if sk in sc:
                     sc[sk] = _to_str(sc[sk])
+            if isinstance(sc.get("unit"), str):
+                sc["unit"] = _fix_leading_slash_unit(sc["unit"])
             if isinstance(sc.get("discrete_values"), list):
                 sc["discrete_values"] = [_to_str(x) for x in sc["discrete_values"]]
             kept_syms.append(sc)
@@ -1220,6 +1352,10 @@ def pre_normalize_raw_blueprint(raw: dict[str, Any]) -> dict[str, Any]:
                                 ck,
                                 (difflib.get_close_matches(ck, sorted(valid_config_keys), n=1, cutoff=0.72) or ["none"])[0],
                             )
+                    if col == "intent_items" and ic.get("provenance") not in ("user_explicit", "derived_from_user"):
+                        ic["provenance"] = "derived_from_user"  # claims are user-derived by construction
+                    if isinstance(ic.get("unit"), str):
+                        ic["unit"] = _fix_leading_slash_unit(ic["unit"])
                     if col == "conservation_pools" and isinstance(ic.get("coefficients"), list):
                         ic["coefficients"] = [_to_str(c) for c in ic["coefficients"]]
                     fixed.append(ic)

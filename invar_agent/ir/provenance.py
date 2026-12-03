@@ -30,6 +30,17 @@ _QUANT_PHRASE_RE = re.compile(
 _NUM_TOKEN_RE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 
 
+_LITERAL_QUOTIENT = re.compile(r"\(\s*(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*\)")
+
+
+def _fold_quotient(match: re.Match[str]) -> str:
+    """`(1.0 / 20.0)` -> `0.05`, only when the quotient is an exact finite decimal."""
+    num, den = Decimal(match[1]), Decimal(match[2])
+    if den == 0 or (num / den) * den != num:
+        return match[0]
+    return format(num / den, "f")
+
+
 class QuantitativeClause(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -51,16 +62,19 @@ def bind_obligation_provenance(prompt: str, obligation: dict, *, question_kind: 
     quote_matches = tuple(_NUMBER.finditer(quote))
     quote_numbers = {match[0] for match in quote_matches}
     expression = str(obligation.get("expression") or "")
-    expression_numbers = {
-        Decimal(value.replace("−", "-")) for value in _NUMBER.findall(expression)
-    }
+    quoted = {Decimal(value.replace("−", "-")) for value in quote_numbers}
+    # The lowering renders the user's `0.05` as the exact rational `(1.0 / 20.0)`: fold it back.
+    numbers_grounded = any(
+        {Decimal(value.replace("−", "-")) for value in _NUMBER.findall(text)} <= quoted
+        for text in (expression, _LITERAL_QUOTIENT.sub(_fold_quotient, expression))
+    )
     span = None
     if (
         question_kind != "COMPUTE"
         and provenance.origin == "USER_PROMPT"
         and _CLAIM.search(quote) is not None
         and set(provenance.thresholds) <= quote_numbers
-        and expression_numbers <= {Decimal(value.replace("−", "-")) for value in quote_numbers}
+        and numbers_grounded
     ):
         prompt_number_spans = {match.span() for match in _NUMBER.finditer(prompt)}
         start = prompt.find(quote)

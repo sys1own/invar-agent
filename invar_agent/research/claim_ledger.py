@@ -105,6 +105,10 @@ _PINNED_ASSIGN_RE = re.compile(
     rf"\b([A-Za-z][A-Za-z0-9_]{{0,24}})\s*=\s*({_NUM_RE})\s*(?:/\s*(day|days|hr|hour|hours|min|s|sec|yr|year|years)\b|(K|kg|m|s|W|J|Pa|Hz|V|mV|mol|F/m\^?2|W/\(m\^?2\*?K\)|GtC|%))?"
 )
 
+_UNIT_CHAIN_RE = re.compile(
+    rf"\s*(?:(?!(?:and|or|with|at|for|if|then|where|over|to)\b)[A-Za-z][A-Za-z]*\s+){{1,3}}?=\s*{_NUM_RE}"
+)
+
 _CLAIM_CMP_RE = re.compile(
     rf"\b([A-Za-z][A-Za-z0-9_]{{0,24}})\s*(<=|>=|<|>)\s*({_NUM_RE})\s*(%|K|W|nW|mV|V)?"
 )
@@ -173,6 +177,9 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
             continue
         # Check if inside an unclosed parenthesis (e.g., `(u_c = 1.0 - ...)` or `f(x = 1.0)`)
         if pre.count("(") > pre.count(")") and ")" in post[:40]:
+            continue
+        # `M = 1.0 solar mass = 1.98847e30 kg`: `1.0` is the multiplier of a named unit, not M's value.
+        if _UNIT_CHAIN_RE.match(text, m_as.end(2)):
             continue
         try:
             raw_val = float(m_as.group(2))

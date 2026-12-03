@@ -33,6 +33,39 @@ RULES
    Emit only profiles, leaves, datasets and requirements explicitly requested by the user; omit
    every unquoted inferred requirement.
 
+GRAMMAR AND CONSTRUCTS (the compiler accepts exactly these)
+- Guards and predicates: comparisons < <= > >= == !=, joined by and, or, not. Never a single "="
+  inside a guard or if(...). if(cond, a, b) is the only conditional form.
+- There is no call syntax to read a state at a time or an estimator: never write T(0.5, 600),
+  x(5) or expectation(v, t=3). Reduce a trajectory with a functionals entry (op min, max or
+  final over the full horizon, empty window) and refer to the functional id in predicates.
+- Never name a symbol e, pi, d, state, dt or a function name; write e_rough, d_pipe, and so on.
+- Every parameter, constant and initial state in the DERIVATION table keeps its numeric value_expr,
+  including assumed_default and literature_standard ones. Never leave a value empty when the
+  derivation gave one.
+- In an equilibrium or eigenvalue question with no initial condition, every ode state still needs
+  a numeric value_expr: give an initial guess near the expected equilibrium (assumed_default,
+  with an assumptions_ledger entry) and a short horizon.
+- Eigenvalues, Jacobians, equilibria and their sensitivities go in analyses, for example
+  {"id":"an_eig","kind":"eigenvalues","states":["x","y"],"parameter":"","output":"lambda"}
+  (kinds: equilibrium, jacobian, eigenvalues, stability, sensitivity). Never write closed-form
+  sqrt() eigenvalue equations: the roots may be complex. A nonlinear fixed point is an
+  implicit_residual equation with lhs "0" and solve_for set to the unknown.
+- Stochastic model: discrete_recurrence x[n+1] = x[n] + drift * dt + diffusion * dW with the
+  estimator as a monte_carlo_estimand equation; mc_samples is SIMULATION_CONFIG.
+- PDE: one families entry per field, for example {"id":"fam_T","state_name":"T","rhs_expr":
+  "alpha * lap(T)","axes":[{"length_symbol":"L","coordinate_symbol":"x","grid_points":16,
+  "bc_low_kind":"dirichlet","bc_low_value":"20","bc_high_kind":"dirichlet","bc_high_value":"20"}]};
+  the state's value_expr is its initial profile as a function of the coordinate symbol.
+  The PDE is stated ONLY in families (lap/ddx are legal nowhere else): add no ode equation for
+  that field. The coordinate symbol is an independent symbol with domain 0..L, the time symbol is
+  the independent_var, and a pointwise read such as the midpoint value is a requested quantity,
+  not a call like T(0.5, 600).
+- A swept or free variable is a parameter with both domain_low and domain_high set.
+- A problem with no dynamics (pure algebra) has independent_var "" and declares no time symbol.
+- When the user's data (a file, spreadsheet or table) was not supplied, set feasibility_verdict
+  NEEDS_CLARIFICATION and list two or three precise questions in clarification_needed.
+
 EXAMPLE (shape only; never copy its content)
 {"schema_version":"invar.intent.v1","feasibility_verdict":"OPTIMAL_DIRECT","question_kind":"UNIVERSAL","scientific_domain":"PHYSICS_THERMO","problem_summary":"Decay of one state with a bound on its minimum.","independent_var":"t","horizon_low":"0","horizon_high":"5","symbols":[{"name":"t","role":"independent","unit":"s","value_expr":"0","domain_low":"","domain_high":"","positivity":"unspecified","discrete_values":[],"provenance":"user_explicit","description":"time"},{"name":"q","role":"state","unit":"mM","value_expr":"3.0","domain_low":"","domain_high":"","positivity":"nonnegative","discrete_values":[],"provenance":"user_explicit","description":"concentration"},{"name":"k","role":"constant","unit":"1/s","value_expr":"0.1","domain_low":"","domain_high":"","positivity":"positive","discrete_values":[],"provenance":"user_explicit","description":"rate"}],"equations":[{"id":"eq_q","form":"ode","lhs":"d(q)/dt","rhs":"-k * q","solve_for":"","regime_condition":"","provenance":"user_explicit"}],"families":[],"conservation_pools":[],"functionals":[{"id":"q_min","op":"min","target":"q","window_low":"","window_high":""}],"intent_items":[{"id":"claim_1","role":"HYPOTHESIS_CLAIM","predicate_expr":"q_min >= 1.0","quantifier":"forall_domain","time_scope":"always","unit":"mM","config_key":"none","provenance":"user_explicit","source_quote":"q stays at least 1.0 mM"}],"analyses":[],"assumptions_ledger":[],"clarification_needed":[]}
 
@@ -47,3 +80,10 @@ STOCHASTIC MODELS
 - SDE input may be written as dX = drift * dt + diffusion * dW; the deterministic compiler
   desugars it to Euler-Maruyama. Do not declare symbols named dt or dW.
 - mc_samples and seed are SIMULATION_CONFIG values, never HYPOTHESIS_CLAIM predicates.
+- The recurrence index is the independent_var written as x[n]; never declare a separate step
+  count or step size symbol. Estimators such as mean_over_paths or variance_over_paths do not
+  exist: an expectation or variance of a terminal state is stated as a claim on the state itself
+  (functionals op final) and the engine evaluates it over the seeded ensemble.
+- An existence search over a swept parameter ("the smallest k such that ...") has no search
+  primitive: keep the swept parameter with its domain, state the threshold as a HYPOTHESIS_CLAIM
+  about the output (forall_domain over the sweep), and never encode "min"/"argmin" in a predicate.

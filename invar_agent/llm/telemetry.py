@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, List, Optional
@@ -141,8 +141,14 @@ def run_context_scope(
     deadline: Optional[float] = None,
     literature_digest: Optional[str] = None,
 ):
-    """Create a run-scoped RunContext with an isolated LLMTelemetrySession."""
-    with llm_telemetry_scope(run_id=run_uid) as session:
+    """Create a run-scoped RunContext; reuse the active session when it already belongs to `run_uid`.
+
+    Planning and execution of one run share a single `LLMTelemetrySession`, so the sealed Vault
+    manifest accounts for the planning calls (Stage 1/2/repair) as well as execution calls.
+    """
+    active = _ACTIVE_SESSION.get()
+    scope = nullcontext(active) if active is not None and active.run_id == run_uid else llm_telemetry_scope(run_id=run_uid)
+    with scope as session:
         ctx = RunContext(
             run_uid=run_uid,
             telemetry_session=session,

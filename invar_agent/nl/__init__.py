@@ -90,6 +90,22 @@ def compile_blueprint(
                 early_verdict=bp.feasibility_verdict,
                 clarification_questions=tuple(bp.clarification_needed[:3]),
             )
+        # A model whose user-supplied inputs have no value (the data the user pointed at was never
+        # provided) is genuinely incomplete: the clarification stands instead of being promoted.
+        unbound_user_inputs = [
+            s.name for s in bp.symbols
+            if s.role in ("parameter", "constant") and s.provenance == "user_explicit"
+            and not s.value_expr.strip() and not (s.domain_low.strip() and s.domain_high.strip())
+            and not s.discrete_values
+        ]
+        if bp.feasibility_verdict == "NEEDS_CLARIFICATION" and bp.clarification_needed and unbound_user_inputs:
+            return CompileResult(
+                ok=True,
+                mode=mode,
+                blueprint=bp,
+                early_verdict="NEEDS_CLARIFICATION",
+                clarification_questions=tuple(bp.clarification_needed[:3]),
+            )
         if bp.feasibility_verdict == "NEEDS_CLARIFICATION" and not bp.equations and not bp.families:
             return CompileResult(
                 ok=True,

@@ -27,6 +27,10 @@ _EXPLICIT_PROMPT_RE = re.compile(
 )
 
 # Attached numbers in prompt: number next to comparator, '=', unit, interval bracket, or time word
+_UNIT_CONVERSION_RE = re.compile(
+    r"\s*(?:(?!(?:and|or|with|at|for|if|then|where|over|to)\b)[A-Za-z][A-Za-z]*\s+){1,3}?=\s*"
+    r"([+\-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?)"
+)
 _ATTACHED_NUM_RE = re.compile(
     r"(?:(?:<=|>=|<|>|==|≤|≥|=|\[|\bfor\b|\bover\b|\bto\b|\bat\b|\bof\b)\s*([+\-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?))"
     r"|(?:([+\-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?)\s*(?:mM/s|mM|mol|mV|V|kJ/mol|kJ|J/mol|J|Hz|kHz|Pa|degC|°C|K|s\b|ms\b|min\b|steps\b|bits\b|m\^-2|m/s|kg/m\^3))"
@@ -217,6 +221,11 @@ def check_fidelity(
         quote_in_prompt = bool(quote) and (quote in prompt)
 
         if item.role == "HYPOTHESIS_CLAIM":
+            if not quote_in_prompt and mode == "builder":
+                # Builder specs assert nothing the user did not write: an invented verification
+                # claim is discarded rather than spent on a repair round.
+                advisories.append(f"dropped_unverifiable_builder_claim:{item.id}: source_quote is not a verbatim prompt substring")
+                continue
             if not quote_in_prompt:
                 diags.append(
                     DiagnosticItem(
@@ -303,7 +312,12 @@ def check_fidelity(
             if not raw_num:
                 continue
             frac = _to_fraction(raw_num)
-            if frac is None or frac in bp_nums:
+            # A leading sign belongs to the expression (`-4*x` is `-(omega_sq*x)` with omega_sq = 4).
+            if frac is None or frac in bp_nums or abs(frac) in bp_nums:
+                continue
+            # `M = 1.0 solar mass = 1.98847e30 kg`: the multiplier of a named unit is realised by its SI value.
+            conv = _UNIT_CONVERSION_RE.match(prompt, m.end())
+            if conv is not None and (_to_fraction(conv.group(1)) in bp_nums):
                 continue
             # Also ignore standalone index `0` in `A(0)` or `2-pool`
             if raw_num in ("0", "1", "2") and "(" in prompt[max(0, m.start() - 3):m.end() + 2]:
