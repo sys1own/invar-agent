@@ -1,17 +1,23 @@
 """Line 3 surgical repair, allow-list, Claim Lock, and FingerprintBreaker tests (Section 7.4, 9.2)."""
 from __future__ import annotations
 
+import asyncio
 import copy
+import json
 
+import pytest
+
+from invar_agent.llm.structured import StructuredResult
 from invar_agent.nl import compile_blueprint
 from invar_agent.nl.contracts import BlueprintPatch, PatchOp, blueprint_from_wire
 from invar_agent.nl.fidelity import compute_claim_lock
+from invar_agent.nl.frontend import run_frontend
 from invar_agent.nl.repair import (
     FingerprintBreaker,
     apply_blueprint_patch,
     build_diagnostic_slice,
 )
-from tests.fixtures.nl.golden_blueprints import REPAIR_PATCH, TRACE2, TRACE2_PROMPT
+from tests.fixtures.nl.golden_blueprints import REPAIR_PATCH, TRACE2, TRACE2_PROMPT, claim, doc, eq, sym
 
 
 def test_worked_repair_walkthrough2_unit_fix_preserves_claim_lock() -> None:
@@ -164,3 +170,55 @@ def test_user_explicit_equations_are_immutable_and_underdetermined_can_add_deriv
     assert added.blueprint is not None
     assert added.blueprint.equations[-1].id == "eq_u"
     assert added.blueprint.equations[-1].provenance == "derived"
+
+
+_DRAIN_PROMPT = "A level z starts at 6 and drains at some relative rate k for 9 s. Report the final level z."
+
+
+def _drain_without_rate():
+    return doc(
+        "COMPUTE", "ENGINEERING_CTRL", "Draining level.",
+        [sym("t", "independent", "s", "0"), sym("z", "state", "1", "6", "0", "12"), sym("k", "constant", "1/s", prov="derived")],
+        [eq("eq_z", "ode", "d(z)/dt", "-k*z")],
+        items=[claim("q1", "REQUESTED_QUANTITY", "z", "the final level z")], indep="t", lo="0", hi="9",
+    )
+
+
+def test_missing_number_repair_is_recorded_as_an_assumed_default() -> None:
+    broken = compile_blueprint(_drain_without_rate(), mode="research", user_prompt=_DRAIN_PROMPT)
+    assert not broken.ok and broken.blueprint is not None
+    slc = build_diagnostic_slice(broken.blueprint, broken.diagnostics, attempt_number=1)
+    assert "symbols:k.value_expr" in slc.allowed_patch_targets, broken.diagnostics
+    patch = BlueprintPatch(
+        patch_version="invar.patch.v1", residual_clarification=[],
+        operations=[PatchOp(op="replace", collection="symbols", target_id="k", field="value_expr", value_json='"0.4"')],
+    )
+    applied = apply_blueprint_patch(
+        broken.blueprint, patch, allowed_targets=slc.allowed_patch_targets, mode="research",
+        claim_lock_before=broken.claim_lock,
+    )
+    assert applied.ok, applied.error
+    rate = next(s for s in applied.blueprint.symbols if s.name == "k")
+    assert rate.provenance == "assumed_default"
+    assert [a.symbol_or_eq_ref for a in applied.blueprint.assumptions_ledger] == ["k"]
+    repaired = compile_blueprint(applied.blueprint, mode="research", user_prompt=_DRAIN_PROMPT)
+    assert repaired.ok, repaired.diagnostics
+
+
+@pytest.mark.parametrize(("verdict", "expected"), [("OPTIMAL_DIRECT", ""), ("NEEDS_CLARIFICATION", "NEEDS_CLARIFICATION")])
+def test_clarification_is_returned_only_when_the_model_asked_for_it(verdict: str, expected: str) -> None:
+    document = _drain_without_rate()
+    document["feasibility_verdict"] = verdict
+    document["clarification_needed"] = ["Which drain model do you mean?"]
+
+    async def caller(stage, messages, schema):
+        if stage == "nl_stage1":
+            return StructuredResult(ok=True, raw_text="derivation")
+        if stage.startswith("nl_repair"):
+            return StructuredResult(ok=False, error="no patch")
+        return StructuredResult(ok=True, raw_text=json.dumps(document), parsed=copy.deepcopy(document))
+
+    result = asyncio.run(run_frontend(_DRAIN_PROMPT, mode="research", llm_caller=caller))
+    assert (result.early_verdict or "") == expected
+    if not expected:
+        assert result.reason_code.value == "NL_FRONTEND_UNRESOLVED"

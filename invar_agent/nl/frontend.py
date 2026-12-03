@@ -144,6 +144,16 @@ def _classify_unresolved_reason(diagnostics: tuple[DiagnosticItem, ...]) -> Inco
     return InconclusiveReasonCode.NL_FRONTEND_UNRESOLVED
 
 
+def _asks_for_user_data(blueprint: IntentBlueprint, questions: list[str]) -> bool:
+    """True when a question names a quantity the user referred to but never gave a number for."""
+    missing = {
+        s.name for s in blueprint.symbols
+        if s.provenance == "user_explicit" and not s.value_expr.strip()
+        and not (s.domain_low.strip() and s.domain_high.strip()) and not s.discrete_values
+    }
+    return any(missing & set(re.findall(r"[A-Za-z][A-Za-z0-9_]*", q)) for q in questions)
+
+
 async def project_blueprint_once(
     prompt: str,
     *,
@@ -377,7 +387,9 @@ async def run_frontend(
             {"codes": [d.error_code for d in cres.diagnostics], "attempt": compile_repair_count},
         )
         active_bp = cres.blueprint or bp
-        if any(d.error_code.startswith("E_UNSUPPORTED_") for d in cres.diagnostics):
+        unsupported = [d for d in cres.diagnostics if d.error_code.startswith("E_UNSUPPORTED_")]
+        # Unsupported forms get exactly one repair, and only when the compiler can name an alternative.
+        if unsupported and (compile_repair_count or not all(d.valid_options for d in unsupported)):
             reason = _classify_unresolved_reason(cres.diagnostics)
             _emit(progress_cb, "nl_unresolved", {"reason": reason.value, "repairs": compile_repair_count})
             return FrontendResult(
@@ -404,14 +416,16 @@ async def run_frontend(
         else:
             stop, _stop_reason = breaker.should_stop(slc.diagnostic_fingerprint)
         if stop or not slc.allowed_patch_targets:
-            if active_bp.clarification_needed:
+            # Only the model's own explicit request becomes a question to the user; surviving
+            # compiler diagnostics are reported as unresolved.
+            if bp.feasibility_verdict == "NEEDS_CLARIFICATION" and bp.clarification_needed:
                 return FrontendResult(
                     ok=True,
                     mode=mode,
                     compile_result=cres,
                     compile_repair_count=compile_repair_count,
                     early_verdict="NEEDS_CLARIFICATION",
-                    clarification_questions=tuple(active_bp.clarification_needed[:3]),
+                    clarification_questions=tuple(bp.clarification_needed[:3]),
                     diagnostics=cres.diagnostics,
                     advisories=cres.advisories,
                     claim_drift_log=tuple(drift_log),
@@ -474,7 +488,7 @@ async def run_frontend(
             _emit(progress_cb, "nl_repair_rejected", {"attempt": compile_repair_count, "error": last_patch_error})
             continue
 
-        if not patch.operations and patch.residual_clarification:
+        if not patch.operations and _asks_for_user_data(active_bp, patch.residual_clarification):
             return FrontendResult(
                 ok=True,
                 mode=mode,
@@ -505,6 +519,7 @@ async def run_frontend(
             claim_lock_before=lock_before,
             drift_allowed_claim_ids=drift_claims,
             locked_equation_ids=locked_equation_ids,
+            user_prompt=prompt_nfc,
         )
         if applied.ok:
             bp = applied.blueprint

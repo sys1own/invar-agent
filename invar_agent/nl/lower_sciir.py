@@ -973,18 +973,28 @@ def lower_to_sciir(
 
     outcome = scope_check_and_lower(table, body, user_prompt=user_prompt, check_dimensions=True)
     if not outcome.ok or outcome.sci_ir is None:
-        rust_diags = [
-            DiagnosticItem(
+        rust_diags = []
+        for d in outcome.diagnostics:
+            # SciIR component paths (`dynamics_or_residuals.x`) are mapped back to patchable blueprint ids.
+            field_path = str(d.get("field", "root"))
+            part, _, name = field_path.partition(".")
+            name = name.split(".")[0].split("[")[0]
+            group = analysis.groups.get(name)
+            if part != "symbols" and group is not None:
+                where = ("equations", group.equations[0].id)
+            elif any(s.name == name for s in blueprint.symbols):
+                where = ("symbols", name)
+            else:
+                where = ("equations", field_path)
+            rust_diags.append(DiagnosticItem(
                 error_code="E_DIMENSIONAL_MISMATCH"
                 if "DIMENSION" in str(d.get("code", "")).upper()
                 else "E_CONTRACT_VIOLATION",
-                offending_collection="equations",
-                offending_id=str(d.get("field", "root")),
-                math_explanation=f"{d.get('code', 'SCOPE_CHECK')}: {d.get('message', '')}",
+                offending_collection=where[0],  # type: ignore[arg-type]
+                offending_id=where[1],
+                math_explanation=f"{d.get('code', 'SCOPE_CHECK')} at {field_path}: {d.get('message', '')}",
                 valid_options=[],
-            )
-            for d in outcome.diagnostics
-        ]
+            ))
         return ResearchLoweringResult(
             ok=False,
             diagnostics=tuple(rust_diags),

@@ -96,6 +96,8 @@ def build_diagnostic_slice(
             allowed.add(f"symbols:{oid}.domain_low")
             allowed.add(f"symbols:{oid}.domain_high")
             sym_obj = sym_by_name.get(oid)
+            if d.error_code == "E_UNDERDETERMINED_SYSTEM" and sym_obj is not None and _unbound(sym_obj):
+                allowed.add(f"assumptions_ledger:{oid}")  # a missing number may be filled as a ledgered default
             if (
                 d.error_code == "E_UNDERDETERMINED_SYSTEM"
                 and sym_obj is not None
@@ -180,10 +182,20 @@ def build_diagnostic_slice(
         elif col == "root":
             allowed.add(f"root:{oid}")
 
+    for name in list(ctx_syms):
+        ctx_eqs.update(e.id for e in blueprint.equations if e.solve_for == name or e.lhs.strip() == name)
+    for eid in ctx_eqs:
+        if eid in eq_by_id:
+            e = eq_by_id[eid]
+            ctx_syms.update(t for t in _IDENT_RE.findall(f"{e.lhs} {e.rhs} {e.regime_condition}") if t in sym_by_name)
+    named = ctx_syms | ctx_eqs | ctx_claims
+
     context_obj: dict[str, Any] = {
         "symbols": [sym_by_name[n].model_dump(mode="json") for n in sorted(ctx_syms) if n in sym_by_name],
         "equations": [eq_by_id[i].model_dump(mode="json") for i in sorted(ctx_eqs) if i in eq_by_id],
         "intent_items": [claim_by_id[i].model_dump(mode="json") for i in sorted(ctx_claims) if i in claim_by_id],
+        "assumptions_ledger": [a.model_dump(mode="json") for a in blueprint.assumptions_ledger
+                               if a.symbol_or_eq_ref in named],
     }
     ctx_json = json.dumps(context_obj, separators=(",", ":"), ensure_ascii=True)
     if len(ctx_json) > _MAX_CONTEXT_CHARS:
@@ -199,6 +211,28 @@ def build_diagnostic_slice(
         def_use_context_json=ctx_json,
         allowed_patch_targets=sorted(allowed),
     )
+
+
+def _unbound(symbol: Any) -> bool:
+    return not (symbol.value_expr.strip() or symbol.discrete_values
+                or (symbol.domain_low.strip() and symbol.domain_high.strip()))
+
+
+def _record_filled_defaults(data: dict[str, Any], before: IntentBlueprint) -> None:
+    """A number supplied by repair for a symbol that had none is an assumption, and is recorded as one."""
+    was_unbound = {s.name for s in before.symbols if _unbound(s)}
+    refs = {a["symbol_or_eq_ref"] for a in data["assumptions_ledger"]}
+    for symbol in data["symbols"]:
+        name = symbol.get("name")
+        filled = symbol.get("value_expr") or (symbol.get("domain_low") and symbol.get("domain_high"))
+        if name in was_unbound and filled:
+            symbol["provenance"] = "assumed_default"
+            if name not in refs:
+                data["assumptions_ledger"].append({
+                    "id": f"asm_filled_{name}", "symbol_or_eq_ref": name,
+                    "assumption_text": f"value or range of {name} chosen during repair",
+                    "justification": "the prompt gives no number for it",
+                })
 
 
 @dataclass(frozen=True)
@@ -233,6 +267,7 @@ def apply_blueprint_patch(
     claim_lock_before: str | None = None,
     drift_allowed_claim_ids: frozenset[str] = frozenset(),
     locked_equation_ids: frozenset[str] = frozenset(),
+    user_prompt: str | None = None,
 ) -> PatchApplyResult:
     """Apply a `BlueprintPatch` enforcing allow list, claim lock, and vault/upload equation lock."""
     allow_set = set(allowed_targets)
@@ -243,8 +278,11 @@ def apply_blueprint_patch(
         if c.role == "HYPOTHESIS_CLAIM"
     }
     drift_log: list[dict[str, str]] = []
+    # A `user_explicit` label is the user's trust boundary only when the user really wrote that text.
+    written = None if user_prompt is None else re.sub(r"\s+", "", user_prompt)
     user_explicit_equation_ids = {
-        e.id for e in blueprint.equations if e.provenance == "user_explicit"
+        e.id for e in blueprint.equations
+        if e.provenance == "user_explicit" and (written is None or re.sub(r"\s+", "", e.rhs) in written)
     }
     immutable_equation_ids = set(locked_equation_ids) | user_explicit_equation_ids
 
@@ -401,6 +439,7 @@ def apply_blueprint_patch(
                 idx = container.index(item)
                 container[idx] = _coerce_str_fields(parsed_val)
 
+    _record_filled_defaults(data, blueprint)
     try:
         from invar_agent.nl.contracts import blueprint_from_wire
 

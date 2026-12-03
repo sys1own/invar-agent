@@ -126,6 +126,13 @@ async def plan_with_nl_frontend(
         except Exception:
             pass
 
+    # SHBT routing precedes projection so registry equations are available before any refusal or failure.
+    shbt_res = resolve_shbt_solvability(question)
+    if shbt_res.should_activate:
+        extra_context = "
+
+".join(p for p in (extra_context.strip(), shbt_res.evidence_markdown) if p)
+
     fe: FrontendResult = await run_frontend(
         question, mode="research", llm_caller=nl_caller, evidence_bundle=extra_context,
         literature=literature, assume_feasible=assume_feasible, progress_cb=_sync_progress,
@@ -201,8 +208,6 @@ async def plan_with_nl_frontend(
 
     feas = _make_feasibility(bp.feasibility_verdict, bp.problem_summary, smt_status=smt_status_final, advisories=blocked_advisories)
 
-    # Unchanged SHBT gate evaluated strictly AFTER compilation (Section 3.4, G8)
-    shbt_res = resolve_shbt_solvability(question)
     try:
         sciir_bp_dict = await asyncio.to_thread(
             sciir_to_research_blueprint, sealed, user_prompt=question, title=bp.problem_summary[:120],
