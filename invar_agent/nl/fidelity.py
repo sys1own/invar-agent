@@ -333,6 +333,12 @@ def check_fidelity(
             )
 
     # Check 3 (explicit prompts only): interval phrases match regime breakpoints
+    guard_nums = {
+        _to_fraction(m.group(0))
+        for e in blueprint.equations
+        if e.regime_condition
+        for m in _NUMBER.finditer(e.regime_condition)
+    } - {None}
     if is_explicit and blueprint.equations:
         per_eq_guard_nums = [
             {_to_fraction(m.group(0)) for m in _NUMBER.finditer(e.regime_condition)}
@@ -368,8 +374,19 @@ def check_fidelity(
 
     # Check 5: Anti-gaming — uncovered testable clauses in Research mode
     if mode == "research":
+        ls_outs = {a.output for a in blueprint.analyses if a.kind in ("min_satisfying", "max_satisfying")}
+        ls_thresholds = {
+            _to_fraction(nm.group(0))
+            for it in blueprint.intent_items
+            if it.quantifier == "boundary_threshold" and it.role in ("HYPOTHESIS_CLAIM", "REQUESTED_QUANTITY")
+            and any(re.search(rf"\b{re.escape(out)}\b", it.predicate_expr) for out in ls_outs)
+            for nm in _NUMBER.finditer(it.predicate_expr)
+        } - {None}
         for cl in testable_clauses:
-            if not _span_overlaps_any(cl.start, cl.end, bound_hypothesis_spans):
+            cl_nums = {_to_fraction(nm.group(0)) for nm in _NUMBER.finditer(cl.quote)} - {None}
+            covered_ls = bool(ls_thresholds and (cl_nums & ls_thresholds))
+            covered_regime = bool(cl_nums and guard_nums and cl_nums <= guard_nums)
+            if not (_span_overlaps_any(cl.start, cl.end, bound_hypothesis_spans) or covered_ls or covered_regime):
                 diags.append(
                     DiagnosticItem(
                         error_code="E_GAMED_CLAIM_DEMOTION",

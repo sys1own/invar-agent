@@ -7,6 +7,7 @@ import math
 from typing import Any, Literal, Mapping
 
 from invar_agent.ir.expr_ast import BoolN, Cmp, Expr, Pred
+from invar_agent.ir.query import ProbeOutOfDomainError, parse_functional_target
 from invar_agent.ir.state_family import MAX_VERIFIER_VARIABLES
 from invar_agent.nl.contracts import DiagnosticItem, IntentBlueprint, IntentEquation
 from invar_agent.nl.expressions import (
@@ -386,6 +387,7 @@ def analyze_structure(
         | eq_ids
         | func_ids
         | frozenset(i.id for i in blueprint.intent_items)
+        | frozenset(a.id for a in blueprint.analyses)
         | frozenset(f.id for f in blueprint.families)
         | frozenset(p.id for p in blueprint.conservation_pools)
         | frozenset(lf.id for lf in blueprint.builder_overlay.leaf_extensions)
@@ -440,43 +442,61 @@ def analyze_structure(
                         valid_options=[],
                     )
                 )
-    family_node_prefixes = tuple(f"{fam.state_name}__" for fam in blueprint.families)
+    const_vals = {s.name: s.value_expr.strip() for s in blueprint.symbols if s.value_expr.strip()}
+    fam_meta: dict[str, dict[str, Any]] = {}
+    expanded_fam_syms: set[str] = set()
+    for fam in blueprint.families:
+        lengths: list[Fraction] = []
+        shape = [ax.grid_points for ax in fam.axes]
+        for ax in fam.axes:
+            l_tok = const_vals.get(ax.length_symbol, ax.length_symbol)
+            try:
+                lengths.append(Fraction(l_tok))
+            except Exception:
+                val, _ = eval_constant_expr(l_tok)
+                lengths.append(Fraction(str(val if val is not None else 1.0)))
+        fam_meta[fam.state_name] = {"shape": shape, "lengths": lengths}
+        if len(shape) == 1:
+            expanded_fam_syms.update(f"{fam.state_name}__{i}" for i in range(shape[0]))
+    has_mc_syntax = any("rand_" in (e.rhs or "") for e in blueprint.equations) or any(e.form == "monte_carlo_estimand" for e in blueprint.equations)
+    allowed_fn_syms = sorted((declared_names - {f.state_name for f in blueprint.families}) | expanded_fam_syms | func_ids)
     for fn in blueprint.functionals:
-        fn_target_declared = fn.target in declared_names or (
-            family_node_prefixes and fn.target.startswith(family_node_prefixes)
-        )
-        if not fn_target_declared:
-            diags.append(
-                DiagnosticItem(
-                    error_code="E_DANGLING_REFERENCE",
-                    offending_collection="functionals",
-                    offending_id=fn.id,
-                    math_explanation=f"Functional {fn.id!r} targets undeclared symbol {fn.target!r}.",
-                    valid_options=[],
-                )
+        try:
+            parse_functional_target(
+                fn.target, output=fn.id, op=fn.op, window_low=fn.window_low, window_high=fn.window_high,
+                horizon_low=blueprint.horizon_low, horizon_high=blueprint.horizon_high,
+                declared_symbols=allowed_fn_syms, families=fam_meta, constants=const_vals, is_monte_carlo=has_mc_syntax,
             )
+        except ProbeOutOfDomainError as exc:
+            diags.append(DiagnosticItem(error_code="E_PROBE_OUT_OF_DOMAIN", offending_collection="functionals", offending_id=fn.id, math_explanation=str(exc), valid_options=exc.valid_options))
+        except ValueError as exc:
+            code = "E_DANGLING_REFERENCE" if "unknown family" in str(exc) or "Undeclared identifier" in str(exc) else "E_CONTRACT_VIOLATION"
+            diags.append(DiagnosticItem(error_code=code, offending_collection="functionals", offending_id=fn.id, math_explanation=str(exc), valid_options=[]))
     for an in blueprint.analyses:
         for st in an.states:
             if st not in declared_names:
-                diags.append(
-                    DiagnosticItem(
-                        error_code="E_DANGLING_REFERENCE",
-                        offending_collection="analyses",
-                        offending_id=an.id,
-                        math_explanation=f"Analysis {an.id!r} references undeclared state {st!r}.",
-                        valid_options=[],
-                    )
-                )
+                diags.append(DiagnosticItem(error_code="E_DANGLING_REFERENCE", offending_collection="analyses", offending_id=an.id, math_explanation=f"Analysis {an.id!r} references undeclared state {st!r}.", valid_options=[]))
         if an.parameter and an.parameter not in declared_names:
-            diags.append(
-                DiagnosticItem(
-                    error_code="E_DANGLING_REFERENCE",
-                    offending_collection="analyses",
-                    offending_id=an.id,
-                    math_explanation=f"Analysis {an.id!r} references undeclared parameter {an.parameter!r}.",
-                    valid_options=[],
-                )
-            )
+            diags.append(DiagnosticItem(error_code="E_DANGLING_REFERENCE", offending_collection="analyses", offending_id=an.id, math_explanation=f"Analysis {an.id!r} references undeclared parameter {an.parameter!r}.", valid_options=[]))
+        if an.kind in ("min_satisfying", "max_satisfying"):
+            psym = sym_by_name.get(an.parameter)
+            p_ok = psym is not None and bool(psym.domain_low.strip()) and bool(psym.domain_high.strip())
+            if p_ok and psym is not None:
+                lo_v, _ = eval_constant_expr(psym.domain_low)
+                hi_v, _ = eval_constant_expr(psym.domain_high)
+                p_ok = lo_v is not None and hi_v is not None and lo_v < hi_v
+            if not p_ok:
+                diags.append(DiagnosticItem(error_code="E_UNDERDETERMINED_SYSTEM", offending_collection="analyses", offending_id=an.id, math_explanation=f"Analysis {an.id!r} ({an.kind}) requires parameter {an.parameter!r} with domain_low < domain_high.", valid_options=[]))
+            if an.output not in (func_ids | declared_names):
+                diags.append(DiagnosticItem(error_code="E_UNDERDETERMINED_SYSTEM", offending_collection="analyses", offending_id=an.id, math_explanation=f"Analysis {an.id!r} output {an.output!r} must reference a declared functional or symbol.", valid_options=[]))
+            matches = 0
+            for item in blueprint.intent_items:
+                if item.role in ("HYPOTHESIS_CLAIM", "REQUESTED_QUANTITY") and item.quantifier == "boundary_threshold":
+                    p_ast, p_syms, _ = parse_predicate(item.predicate_expr, declared_symbols=frozenset(allowed_fn_syms), collection="intent_items", item_id=item.id)
+                    if isinstance(p_ast, Cmp) and p_ast.op in ("lt", "le", "gt", "ge") and an.output in p_syms:
+                        matches += 1
+            if matches != 1:
+                diags.append(DiagnosticItem(error_code="E_UNDERDETERMINED_SYSTEM", offending_collection="analyses", offending_id=an.id, math_explanation=f"Analysis {an.id!r} ({an.kind}) requires exactly one boundary_threshold comparison on {an.output!r}, found {matches}.", valid_options=[]))
 
     # Builder overlay dangling references & contract checks
     ov = blueprint.builder_overlay

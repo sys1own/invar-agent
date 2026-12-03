@@ -150,10 +150,10 @@ def test_every_error_code_reachable_through_compile_blueprint() -> None:
     trigger(gc_bp, prompt=TRACE2_PROMPT)
     # E_UNSUPPORTED_ARCHETYPE
     trigger(TRACE3B, mode="research", prompt=TRACE3B_PROMPT)
-    # E_UNSUPPORTED_FUNCTIONAL
-    uf_bp = copy.deepcopy(TRACE2)
-    uf_bp["functionals"].append(dict(id="A_per", op="period", target="A", window_low="", window_high=""))
-    trigger(uf_bp, prompt=TRACE2_PROMPT)
+    # E_PROBE_OUT_OF_DOMAIN (out-of-horizon functional window; period/partial windows are now supported in Pillar 1)
+    pod_bp = copy.deepcopy(TRACE2)
+    pod_bp["functionals"].append(dict(id="A_win", op="max", target="A", window_low="-5", window_high="10"))
+    trigger(pod_bp, prompt=TRACE2_PROMPT)
     # E_STATE_FAMILY_BUDGET
     fb_bp = doc("COMPUTE", "PHYSICS_THERMO", "s", [sym("t", "independent", "s", "0"), sym("L", "constant", "m", "1"), sym("u", "state", "1", "0")], [], indep="t", lo="0", hi="1")
     fb_bp["families"] = [dict(id="f1", state_name="u", rhs_expr="lap(u)", axes=[dict(length_symbol="L", coordinate_symbol="x", grid_points=40, bc_low_kind="dirichlet", bc_low_value="0", bc_high_kind="dirichlet", bc_high_value="0")])]
@@ -164,7 +164,7 @@ def test_every_error_code_reachable_through_compile_blueprint() -> None:
     # Missing literature provenance rows are synthesized deterministically in Line 1
     # hygiene; direct E_CONTRACT_VIOLATION structural coverage lives in test_structure.
 
-    all_codes = set(get_args(ErrorCode)) - {"E_TEMPORAL_SCOPE_UNBOUND", "E_DOMAIN_UNBOUND", "E_CONTRACT_VIOLATION", "E_DANGLING_REFERENCE"}
+    all_codes = set(get_args(ErrorCode)) - {"E_TEMPORAL_SCOPE_UNBOUND", "E_UNSUPPORTED_FUNCTIONAL", "E_DOMAIN_UNBOUND", "E_CONTRACT_VIOLATION", "E_DANGLING_REFERENCE"}
     missing = all_codes - seen
     assert not missing, f"ErrorCodes not triggered by test suite: {sorted(missing)}"
 

@@ -1,14 +1,17 @@
 """Pass 6–7 (Research): Lower `IntentBlueprint` to `FrozenSymbolTable` + `ModelBodyDraft` and seal via Rust."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+import ast
+from dataclasses import dataclass, field
 from fractions import Fraction
 import json
 import math
 import re
 from typing import Any
 
-from invar_agent.ir.expr_ast import BoolN, Cmp, Cond, Expr
+from invar_agent.ir.expr_ast import BoolN, Cmp, Cond, Expr, parse_expr
+from invar_agent.ir.query import LevelSetSpec, ProbeOutOfDomainError, TrajectoryQuery, parse_functional_target
+from invar_agent.ir.units import DIM_ZERO, _dim_add, _dim_scale, _dim_sub
 from invar_agent.ir.ihcg_bridge import (
     SealedSciIR,
     domain_commit_raw,
@@ -42,10 +45,10 @@ from invar_agent.ir.typechecker import scope_check_and_lower
 from invar_agent.ir.unit_algebra import (
     NodeUnit,
     UnitAlgebraError,
+    _infer_expr,
     parse_unit_checked,
     rewrite_expression_units,
 )
-from invar_agent.ir.units import _dim_sub
 from invar_agent.nl.contracts import DiagnosticItem, IntentBlueprint, IntentSymbol
 from invar_agent.nl.expressions import (
     eval_constant_expr,
@@ -86,6 +89,7 @@ class ResearchLoweringResult:
     min_steps: int | None = None
     analyses: tuple[dict[str, Any], ...] = ()
     unit_conversions: tuple[dict[str, str], ...] = ()
+    state_families: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _sanitize_for_jcs(obj: Any) -> Any:
@@ -269,18 +273,8 @@ def lower_to_sciir(
             }
         )
 
-    # 3. Validate functionals (refuse peak_abs, period, partial windows -> E_UNSUPPORTED_FUNCTIONAL)
-    for fn in blueprint.functionals:
-        if fn.op in ("peak_abs", "period") or fn.window_low.strip() or fn.window_high.strip():
-            diags.append(
-                DiagnosticItem(
-                    error_code="E_UNSUPPORTED_FUNCTIONAL",
-                    offending_collection="functionals",
-                    offending_id=fn.id,
-                    math_explanation=f"Functional {fn.id!r} (op={fn.op}, window=[{fn.window_low},{fn.window_high}]) is not supported yet.",
-                    valid_options=["empty full-horizon window", "window_low == window_high == horizon_high for final", "min/max/final without partial windows"],
-                )
-            )
+    # 3. Validate 3-axis functional queries (Pillar 1)
+    # Parsed cleanly after symbol/family expansion below so all expanded nodes & units exist.
 
     if diags:
         return ResearchLoweringResult(ok=False, diagnostics=tuple(diags), blueprint_jcs=bp_jcs, blueprint_digest=bp_digest)
@@ -344,8 +338,6 @@ def lower_to_sciir(
                 sym_units[name] = NodeUnit(dim=up.dim, scale=up.scale, offset=up.offset, kind=up.kind)
         blueprint = blueprint.model_copy(update={"symbols": mc_symbols})
 
-    symbol_decls: list[SymbolDecl] = []
-    family_state_names = {f.state_name for f in blueprint.families}
     symbol_decls: list[SymbolDecl] = []
     family_state_names = {f.state_name for f in blueprint.families}
     sym_numeric_values: dict[str, float] = {}
@@ -431,108 +423,102 @@ def lower_to_sciir(
             )
         )
 
-    # Add functional symbols as DERIVED_OBSERVABLE
-    family_node_base = {
-        f"{fam.state_name}__": fam.state_name for fam in blueprint.families
-    }
-
-    def _target_base_name(name: str) -> str:
-        for prefix, base in family_node_base.items():
-            if name.startswith(prefix):
-                return base
-        return name
-
-    for fn in blueprint.functionals:
-        target_base = _target_base_name(fn.target)
-        target_up = parsed_unit_objs[target_base]
-        target_unit_lbl = next(s.unit for s in blueprint.symbols if s.name == target_base)
-        symbol_decls.append(
-            SymbolDecl(
-                name=fn.id,
-                role=SlotRole.DERIVED_OBSERVABLE,
-                dimension=SiDimension(
-                    exponents=[(f.numerator, f.denominator) for f in target_up.dim],
-                    unit_label=target_unit_lbl or "1",
-                ),
-                description=f"Trajectory {fn.op} of {fn.target}",
-            )
-        )
-        sym_units[fn.id] = sym_units[target_base]
-
     # Expand PDE families via hardened `expand_state_family`
     family_dynamics: list[RawEquationDraft] = []
+    fam_meta: dict[str, dict[str, Any]] = {}
+    state_families: dict[str, dict[str, Any]] = {}
+    const_vals = {s.name: s.value_expr.strip() for s in blueprint.symbols if s.value_expr.strip()}
     for fam in blueprint.families:
         base_sym = next(s for s in blueprint.symbols if s.name == fam.state_name)
         base_up = parsed_unit_objs[fam.state_name]
-        bcs: list[BoundarySpec] = []
-        for ax_idx, ax in enumerate(fam.axes):
-            bcs.append(
-                BoundarySpec(
-                    axis=ax_idx,
-                    side="LOW",
-                    kind=ax.bc_low_kind.upper(),  # type: ignore[arg-type]
-                    value_text=ax.bc_low_value or "0.0",
-                )
-            )
-            bcs.append(
-                BoundarySpec(
-                    axis=ax_idx,
-                    side="HIGH",
-                    kind=ax.bc_high_kind.upper(),  # type: ignore[arg-type]
-                    value_text=ax.bc_high_value or "0.0",
-                )
-            )
+        bcs = [
+            BoundarySpec(axis=ai, side=side, kind=kind.upper(), value_text=val or "0.0")  # type: ignore[arg-type]
+            for ai, ax in enumerate(fam.axes)
+            for side, kind, val in (("LOW", ax.bc_low_kind, ax.bc_low_value), ("HIGH", ax.bc_high_kind, ax.bc_high_value))
+        ]
         sf = StateFamily(
-            name=fam.state_name,
-            shape=[ax.grid_points for ax in fam.axes],
-            length_symbols=[ax.length_symbol for ax in fam.axes],
-            coordinate_symbols=[ax.coordinate_symbol for ax in fam.axes],
-            initial_text=base_sym.value_expr or "0.0",
-            rhs_text=fam.rhs_expr,
-            boundaries=bcs,
+            name=fam.state_name, shape=[ax.grid_points for ax in fam.axes],
+            length_symbols=[ax.length_symbol for ax in fam.axes], coordinate_symbols=[ax.coordinate_symbol for ax in fam.axes],
+            initial_text=base_sym.value_expr or "0.0", rhs_text=fam.rhs_expr, boundaries=bcs,
         )
         length_vals = {ax.length_symbol: sym_numeric_values.get(ax.length_symbol, 1.0) for ax in fam.axes}
+        fam_meta[fam.state_name] = {"shape": sf.shape, "lengths": [Fraction(str(length_vals[ax.length_symbol])) for ax in fam.axes]}
         try:
-            exp_res = expand_state_family(
-                sf,
-                length_values=length_vals,
-                existing_symbol_count=len(symbol_decls),
-                initial_env=sym_numeric_values,
-            )
+            exp_res = expand_state_family(sf, length_values=length_vals, existing_symbol_count=len(symbol_decls), initial_env=sym_numeric_values)
         except ValueError as exc:
             code = "E_STATE_FAMILY_BUDGET" if "BUDGET" in str(exc) else "E_CONTRACT_VIOLATION"
-            diags.append(
-                DiagnosticItem(
-                    error_code=code,  # type: ignore[arg-type]
-                    offending_collection="families",
-                    offending_id=fam.id,
-                    math_explanation=str(exc),
-                    valid_options=[],
-                )
-            )
+            diags.append(DiagnosticItem(error_code=code, offending_collection="families", offending_id=fam.id, math_explanation=str(exc), valid_options=[]))  # type: ignore[arg-type]
             continue
+        per_flags = [any(b.axis == ai and b.kind == "PERIODIC" for b in bcs) for ai in range(len(sf.shape))]
+        state_families[fam.state_name] = {
+            "shape": list(sf.shape), "lengths": [float(length_vals[ax.length_symbol]) for ax in fam.axes],
+            "periodic": per_flags, "nodes": [sl["name"] for sl in exp_res["slots"]],
+            "sf_spec": {"family": sf.model_dump(mode="json"), "length_values": dict(length_vals), "initial_env": dict(sym_numeric_values)},
+        }
         for sl in exp_res["slots"]:
-            symbol_decls.append(
-                SymbolDecl(
-                    name=sl["name"],
-                    role=SlotRole.STATE if sl["role"] == "STATE" else SlotRole.CONSTANT,
-                    dimension=SiDimension(
-                        exponents=[(f.numerator, f.denominator) for f in base_up.dim],
-                        unit_label=base_sym.unit or "1",
-                    ),
-                    initial_or_default=sl["initial_or_default"],
-                )
+            symbol_decls.append(SymbolDecl(
+                name=sl["name"], role=SlotRole.STATE if sl["role"] == "STATE" else SlotRole.CONSTANT,
+                dimension=SiDimension(exponents=[(f.numerator, f.denominator) for f in base_up.dim], unit_label=base_sym.unit or "1"),
+                initial_or_default=sl["initial_or_default"],
+            ))
+            sym_units[sl["name"]] = sym_units[fam.state_name]
+        family_dynamics.extend(RawEquationDraft(target=d["target"], semantics="DERIVATIVE", expr_text=d["expr_text"]) for d in exp_res["equations"])
+
+    # Parse functionals into legacy bare-state reductions vs 3-axis TrajectoryQuery specs
+    indep_unit = sym_units.get(blueprint.independent_var) if blueprint.independent_var else None
+    decl_names_for_q = [sd.name for sd in symbol_decls] + [f.id for f in blueprint.functionals]
+    state_decl_names = {sd.name for sd in symbol_decls if sd.role == SlotRole.STATE}
+    is_mc = analysis.research_archetype == "MONTE_CARLO"
+    queries: list[TrajectoryQuery] = []
+    legacy_functionals: list[tuple[Any, str]] = []
+
+    def _query_node_unit(tq: TrajectoryQuery) -> NodeUnit:
+        if tq.aggregator == "PROB": return NodeUnit(dim=DIM_ZERO, scale=Fraction(1))
+        if tq.op == "first_time": return indep_unit or NodeUnit(dim=DIM_ZERO, scale=Fraction(1))
+        q_units = dict(sym_units) | {f"__probe_{i}": sym_units[pr.family] for i, pr in enumerate(tq.probes) if pr.family in sym_units}
+        try: _, b_nu = _infer_expr(parse_expr(tq.body, "formal"), q_units, [])
+        except Exception: b_nu = NodeUnit(dim=DIM_ZERO, scale=Fraction(1), wildcard=True)
+        sc = b_nu.scale if isinstance(b_nu.scale, Fraction) else Fraction(str(b_nu.scale))
+        if tq.op == "integral" and indep_unit is not None:
+            i_sc = indep_unit.scale if isinstance(indep_unit.scale, Fraction) else Fraction(str(indep_unit.scale))
+            return NodeUnit(dim=_dim_add(b_nu.dim, indep_unit.dim), scale=sc * i_sc)
+        if tq.op == "period" and indep_unit is not None:
+            return NodeUnit(dim=indep_unit.dim, scale=indep_unit.scale if isinstance(indep_unit.scale, Fraction) else Fraction(str(indep_unit.scale)))
+        if tq.aggregator == "VARIANCE":
+            return NodeUnit(dim=_dim_scale(b_nu.dim, Fraction(2)), scale=sc * sc)
+        return NodeUnit(dim=b_nu.dim, scale=sc, offset=b_nu.offset, kind=b_nu.kind)
+
+    for fn in blueprint.functionals:
+        try:
+            tq = parse_functional_target(
+                fn.target, output=fn.id, op=fn.op, window_low=fn.window_low, window_high=fn.window_high,
+                horizon_low=blueprint.horizon_low, horizon_high=blueprint.horizon_high,
+                declared_symbols=decl_names_for_q, families=fam_meta, constants=const_vals, is_monte_carlo=is_mc,
             )
-        for eq_d in exp_res["equations"]:
-            family_dynamics.append(
-                RawEquationDraft(target=eq_d["target"], semantics="DERIVATIVE", expr_text=eq_d["expr_text"])
-            )
+        except ProbeOutOfDomainError as exc:
+            diags.append(DiagnosticItem(error_code="E_PROBE_OUT_OF_DOMAIN", offending_collection="functionals", offending_id=fn.id, math_explanation=str(exc), valid_options=exc.valid_options))
+            continue
+        except ValueError as exc:
+            diags.append(DiagnosticItem(error_code="E_CONTRACT_VIOLATION", offending_collection="functionals", offending_id=fn.id, math_explanation=str(exc), valid_options=[]))
+            continue
+        q_nu = _query_node_unit(tq); sym_units[fn.id] = q_nu
+        unit_lbl = "1"
+        if not tq.probes and tq.body in sym_units and q_nu.dim == sym_units[tq.body].dim and q_nu.scale == sym_units[tq.body].scale:
+            unit_lbl = next((sd.dimension.unit_label for sd in symbol_decls if sd.name == tq.body), "1") or "1"
+        elif tq.probes and tq.body == "__probe_0" and q_nu.dim == sym_units[tq.probes[0].family].dim:
+            unit_lbl = next((s.unit for s in blueprint.symbols if s.name == tq.probes[0].family), "1") or "1"
+        elif tq.op in ("first_time", "period") and blueprint.independent_var:
+            unit_lbl = next((s.unit for s in blueprint.symbols if s.name == blueprint.independent_var), "1") or "1"
+        symbol_decls.append(SymbolDecl(name=fn.id, role=SlotRole.DERIVED_OBSERVABLE, dimension=SiDimension(exponents=[(f.numerator, f.denominator) for f in q_nu.dim], unit_label=unit_lbl), description=f"Trajectory {fn.op} of {fn.target}"))
+        if fn.op in ("max", "min", "final") and not tq.t_start and not tq.t_end and tq.aggregator == "NONE" and not tq.probes and tq.body in state_decl_names:
+            legacy_functionals.append((fn, tq.body))
+        else:
+            queries.append(tq)
 
     if diags:
         return ResearchLoweringResult(ok=False, diagnostics=tuple(diags), blueprint_jcs=bp_jcs, blueprint_digest=bp_digest)
 
     # 5. Pass 2 unit-scale rewriting for lets, dynamics, and observables
-    indep_unit = sym_units.get(blueprint.independent_var) if blueprint.independent_var else None
     unit_conversions: list[dict[str, str]] = []
     let_drafts: list[RawLetDraft] = []
     dyn_drafts: list[RawEquationDraft] = list(family_dynamics)
@@ -678,13 +664,13 @@ def lower_to_sciir(
         if rew.changed:
             unit_conversions.append({"target": t, "factors": ", ".join(c.factor for c in rew.conversions)})
 
-    # Add functional observables
-    for fn in blueprint.functionals:
+    # Add plain bare-state legacy functional observables (TrajectoryQuery items live in ir.queries)
+    for fn, resolved_state in legacy_functionals:
         obs_drafts.append(
             RawEquationDraft(
                 target=fn.id,
                 semantics="ASSIGN",
-                expr_text=fn.target,
+                expr_text=resolved_state,
                 reduction=_REDUCTION_MAP[fn.op],
             )
         )
@@ -853,6 +839,35 @@ def lower_to_sciir(
                 )
             )
 
+    # Pillar 2: lower min_satisfying / max_satisfying analyses into LevelSetSpec (+ BOUNDARY obligation)
+    level_set_spec: LevelSetSpec | None = None
+    ls_analyses = [a for a in blueprint.analyses if a.kind in ("min_satisfying", "max_satisfying")]
+    if len(ls_analyses) == 1:
+        an = ls_analyses[0]
+        want = "min" if an.kind == "min_satisfying" else "max"
+        flip_cmp = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}
+        all_sym_names = frozenset(decl_names_for_q)
+        for item in blueprint.intent_items:
+            if item.role not in ("HYPOTHESIS_CLAIM", "REQUESTED_QUANTITY") or item.quantifier != "boundary_threshold":
+                continue
+            p_ast, p_syms, _ = parse_predicate(item.predicate_expr, declared_symbols=all_sym_names, collection="intent_items", item_id=item.id)
+            if isinstance(p_ast, Cmp) and p_ast.op in ("lt", "le", "gt", "ge") and an.output in p_syms:
+                l_txt, r_txt, cmp_str = render_for_sciir(p_ast.lhs), render_for_sciir(p_ast.rhs), _CMP_OP_STR[p_ast.op]
+                tau_txt, op_final = (r_txt, cmp_str) if l_txt == an.output else (l_txt, flip_cmp[cmp_str])
+                tau_f, _ = _eval_numeric_field(tau_txt, frozenset(), item.id)
+                if tau_f is None:
+                    try: tau_f = float(eval_constant_float(tau_txt))
+                    except Exception: tau_f = None
+                if tau_f is not None:
+                    level_set_spec = LevelSetSpec(parameter=an.parameter, query_output=an.output, comparator=op_final, threshold=float(tau_f), want=want)  # type: ignore[arg-type]
+                    if item.role == "REQUESTED_QUANTITY" and not any(ob.id == item.id for ob in obligations):
+                        obligations.append(RawObligationDraft(
+                            id=item.id, quantifier="BOUNDARY", lhs_text=an.output, comparator=op_final, rhs_text=tau_txt,
+                            tolerance=1e-9, epistemic_origin="USER_PROMPT", source_text=item.predicate_expr,
+                            provenance={"origin": "USER_PROMPT", "quote": item.source_quote, "thresholds": _NUMBER.findall(item.predicate_expr)},
+                        ))
+                    break
+
     if diags:
         return ResearchLoweringResult(ok=False, diagnostics=tuple(diags), blueprint_jcs=bp_jcs, blueprint_digest=bp_digest)
 
@@ -976,16 +991,13 @@ def lower_to_sciir(
             blueprint_digest=bp_digest,
         )
 
-    sealed = seal_sciir_ihcg(outcome.sci_ir)
+    ir_to_seal = outcome.sci_ir
+    if queries or level_set_spec is not None:
+        ir_to_seal = ir_to_seal.model_copy(update={"queries": queries, "level_set": level_set_spec})
+    sealed = seal_sciir_ihcg(ir_to_seal)
     analyses_out = tuple(a.model_dump(mode="json") for a in blueprint.analyses)
     return ResearchLoweringResult(
-        ok=True,
-        diagnostics=(),
-        sealed=sealed,
-        blueprint_jcs=bp_jcs,
-        blueprint_digest=bp_digest,
-        horizon_override=horizon_override,
-        min_steps=min_steps,
-        analyses=analyses_out,
-        unit_conversions=tuple(unit_conversions),
+        ok=True, diagnostics=(), sealed=sealed, blueprint_jcs=bp_jcs, blueprint_digest=bp_digest,
+        horizon_override=horizon_override, min_steps=min_steps, analyses=analyses_out,
+        unit_conversions=tuple(unit_conversions), state_families=state_families,
     )

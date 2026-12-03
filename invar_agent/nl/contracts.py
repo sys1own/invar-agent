@@ -126,8 +126,8 @@ class IntentPool(_Wire):
 
 class IntentFunctional(_Wire):
     id: str = Field(..., description="New output symbol name, e.g. A_min")
-    op: Literal["max", "min", "final", "peak_abs", "period"]
-    target: str = Field(..., description="State symbol the functional reduces over time")
+    op: Literal["max", "min", "final", "peak_abs", "period", "point", "integral", "first_time"]
+    target: str = Field(..., description="Observable: expr, u[last], u@x0; MC: mean(f) variance(f) std(f) prob(f>c); first_time: predicate")
     window_low: str
     window_high: str
 
@@ -153,7 +153,7 @@ class IntentClaim(_Wire):
 
 class IntentAnalysis(_Wire):
     id: str
-    kind: Literal["equilibrium", "jacobian", "eigenvalues", "stability", "sensitivity"]
+    kind: Literal["equilibrium", "jacobian", "eigenvalues", "stability", "sensitivity", "min_satisfying", "max_satisfying"]
     states: list[str]
     parameter: str
     output: str
@@ -285,7 +285,7 @@ ErrorCode = Literal[
     "E_OVERDETERMINED_SYSTEM", "E_ALGEBRAIC_LOOP", "E_CONSERVATION_MISMATCH", "E_REGIME_GAP",
     "E_REGIME_OVERLAP", "E_DROPPED_REGIME_BRANCH", "E_NUMERIC_LITERAL_LOST", "E_PREDICATE_DRIFT",
     "E_UNGROUNDED_CLAIM", "E_GAMED_CLAIM_DEMOTION", "E_TEMPORAL_SCOPE_UNBOUND", "E_UNSUPPORTED_ARCHETYPE",
-    "E_UNSUPPORTED_FUNCTIONAL", "E_STATE_FAMILY_BUDGET", "E_DOMAIN_UNBOUND", "E_CONTRACT_VIOLATION",
+    "E_UNSUPPORTED_FUNCTIONAL", "E_PROBE_OUT_OF_DOMAIN", "E_STATE_FAMILY_BUDGET", "E_DOMAIN_UNBOUND", "E_CONTRACT_VIOLATION",
 ]
 
 Collection = Literal["symbols", "equations", "families", "conservation_pools", "functionals", "intent_items",

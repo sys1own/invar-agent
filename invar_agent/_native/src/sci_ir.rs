@@ -366,6 +366,44 @@ fn default_target_languages() -> Vec<String> {
     vec!["python".to_string()]
 }
 
+fn default_query_agg() -> String {
+    "NONE".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpatialProbe {
+    pub family: String,
+    #[serde(default)]
+    pub coords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrajectoryQuery {
+    pub output: String,
+    pub op: String,
+    pub body: String,
+    #[serde(default)]
+    pub probes: Vec<SpatialProbe>,
+    #[serde(default = "default_query_agg")]
+    pub aggregator: String,
+    #[serde(default)]
+    pub t_start: String,
+    #[serde(default)]
+    pub t_end: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LevelSetSpec {
+    pub parameter: String,
+    pub query_output: String,
+    pub comparator: String,
+    pub threshold: f64,
+    pub want: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SciIR {
@@ -388,6 +426,10 @@ pub struct SciIR {
     pub config: ArchetypeConfig,
     #[serde(default)]
     pub builder_studio: BuilderStudioSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries: Vec<TrajectoryQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_set: Option<LevelSetSpec>,
     #[serde(default)]
     pub ihcg_commitment_blake3: Option<String>,
 }
@@ -429,6 +471,11 @@ impl SciIR {
         if let ArchetypeConfig::MonteCarlo { base_seed, .. } = &self.config {
             if *base_seed > 9_007_199_254_740_991 {
                 return Err("MonteCarlo base_seed exceeds IEEE-754 safe integer 2^53 - 1".into());
+            }
+        }
+        if let Some(ref ls) = self.level_set {
+            if !ls.threshold.is_finite() {
+                return Err("Non-finite level_set threshold".into());
             }
         }
         Ok(())

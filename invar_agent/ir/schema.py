@@ -14,6 +14,8 @@ from typing import Annotated, Any, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
+from .query import LevelSetSpec, SpatialProbe, TrajectoryQuery  # noqa: F401
+
 
 class Archetype(str, Enum):
     ODE_PDE = "ODE_PDE"
@@ -555,7 +557,18 @@ class SciIR(BaseModel):
     obligations: list[ObligationSpec] = Field(default_factory=list)
     config: ArchetypeConfig = Field(default_factory=OdePdeConfig)
     builder_studio: BuilderStudioSpec = Field(default_factory=BuilderStudioSpec)
+    queries: list[TrajectoryQuery] = Field(default_factory=list)
+    level_set: Optional[LevelSetSpec] = None
     ihcg_commitment_blake3: Optional[str] = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_sciir(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if not self.queries:
+            data.pop("queries", None)
+        if self.level_set is None:
+            data.pop("level_set", None)
+        return data
 
     def to_macro_domain(self) -> str:
         return to_macro_domain(self.domain)
