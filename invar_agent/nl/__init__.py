@@ -110,9 +110,10 @@ def compile_blueprint(
                 )
         # A model whose user-supplied inputs have no value (the data the user pointed at was never
         # provided) is genuinely incomplete: the clarification stands instead of being promoted.
+        defined = {e.lhs.strip() for e in bp.equations}
         unbound_user_inputs = [
             s.name for s in bp.symbols
-            if s.role in ("parameter", "constant") and s.provenance == "user_explicit"
+            if s.role in ("parameter", "constant", "input_signal") and s.provenance == "user_explicit" and s.name not in defined
             and not s.value_expr.strip() and not (s.domain_low.strip() and s.domain_high.strip())
             and not s.discrete_values
         ]

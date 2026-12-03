@@ -161,3 +161,62 @@ def test_an_unstated_range_may_not_put_a_divisor_on_its_pole(low, prov, flagged)
     )
     result = compile_blueprint(document, mode="research", user_prompt="Report the gap of a typical channel.")
     assert any("contains 0" in d.math_explanation for d in result.diagnostics) is flagged, result.diagnostics
+
+
+@pytest.mark.parametrize("label", ["time", "1/time", "area/time", "individuals/area", "length^2/time"])
+def test_generic_units_of_concept_models_parse(label) -> None:
+    parse_unit(label)
+
+
+def test_search_runs_on_the_only_condition_of_the_request() -> None:
+    prompt = _PREAMBLE + "Find the largest r in the range for which, at the end, z still exceeds 1."
+    document = _document(
+        [claim("c1", "HYPOTHESIS_CLAIM", "z_end >= 1", "at the end, z still exceeds 1", "forall_domain"),
+         claim("q1", "REQUESTED_QUANTITY", "r_most", "Find the largest r in the range")],
+        [_functional("z_end", "final", "z")],
+        [{"id": "an_1", "kind": "max_satisfying", "states": [], "parameter": "r", "output": "r_most"}],
+        kind="MIXED",
+    )
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert compiled.ok, compiled.diagnostics
+    assert compiled.sealed_sciir.ir.level_set.query_output == "z_end"
+
+
+def test_a_referenced_data_series_that_was_never_supplied_keeps_the_clarification() -> None:
+    document = doc(
+        "COMPUTE", "ENGINEERING_CTRL", "Water use forecast.",
+        [sym("use_log", "input_signal", "m^3", ""), sym("rise", "output_metric", "m^3", "")],
+        [eq("eq_r", "algebraic_explicit", "rise", "use_next - use_log")],
+        items=[claim("q1", "REQUESTED_QUANTITY", "rise", "Predict the rise")],
+        functionals=[], ledger=[], indep="", lo="", hi="",
+    )
+    document["feasibility_verdict"] = "NEEDS_CLARIFICATION"
+    document["clarification_needed"] = ["What are the logged readings (use_log)?"]
+    result = compile_blueprint(document, mode="research", user_prompt="Predict the rise from the 2 logs we hold.")
+    assert result.early_verdict == "NEEDS_CLARIFICATION", result.diagnostics
+
+
+@pytest.mark.serial
+def test_a_long_relaxation_oscillation_gets_enough_pilot_resolution(tmp_path: Path) -> None:
+    prompt = "Solve da/dt = b, db/dt = 2.2*(1 - a^2)*b - a from a(0) = 1.4, b(0) = 0 for 45 time units. Report the period of a."
+    document = doc(
+        "COMPUTE", "ENGINEERING_CTRL", "Relaxation oscillator.",
+        [sym("t", "independent", "1", "", "0", "45"), sym("a", "state", "1", "1.4"), sym("b", "state", "1", "0")],
+        [eq("eq_a", "ode", "d(a)/dt", "b"), eq("eq_b", "ode", "d(b)/dt", "2.2*(1 - a^2)*b - a")],
+        items=[claim("q1", "REQUESTED_QUANTITY", "cycle", "Report the period of a")],
+        functionals=[_functional("cycle", "period", "a")], ledger=[], indep="t", lo="0", hi="45",
+    )
+    state = _run(prompt, document, tmp_path)
+    assert state.status == "COMPUTED_NO_CLAIM", (state.reason_code, state.last_error)
+    (cycle,) = state.meaningfulness_certificate.quantities
+    assert cycle.lo <= 7.8619821 <= cycle.hi, cycle  # scipy reference at 1e-12 tolerance
+
+
+@pytest.mark.parametrize("opening, covered", [("Over 9 seconds", True), ("Over 2 seconds", False)])
+def test_an_opening_that_restates_the_horizon_is_not_a_claim(opening, covered) -> None:
+    prompt = _PREAMBLE + f"Here z(0) = 6. {opening} report the integral of z."  # the clause window sees the "="
+    document = _document([claim("q1", "REQUESTED_QUANTITY", "area", "report the integral of z")],
+                         [_functional("area", "integral", "z")])
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    gamed = any(d.error_code == "E_GAMED_CLAIM_DEMOTION" for d in compiled.diagnostics)
+    assert compiled.ok is covered and gamed is not covered, compiled.diagnostics

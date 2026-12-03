@@ -278,7 +278,14 @@ def eval_series_reducer(
         amp_drift = (max(cyc_amps) - min(cyc_amps)) / max(cyc_amps)
         if jitter > 0.01 or amp_drift > 0.05:
             raise QueryEvaluationError("PERIOD_NOT_ESTABLISHED", f"jitter={jitter:.4f}, amp_drift={amp_drift:.4f}")
-        return mean_T, 0.5 * (max(periods) - min(periods)) / len(periods) + (h * h) / max(mean_T, 1e-15)
+        # The period is that of the settled cycles: start-up cycles are not averaged in, and the bound
+        # covers the spread of the later half plus the drift still to come if that half is contracting.
+        tail = periods[-max(2, (len(periods) + 1) // 2):]
+        value, spread = sum(tail) / len(tail), max(tail) - min(tail)
+        last = abs(periods[-1] - periods[-2])
+        prior = abs(periods[-2] - periods[-3]) if len(periods) > 2 else 0.0  # unknown rate: assume one more such step
+        remainder = last * last / (prior - last) if prior > last else last
+        return value, spread + remainder + (h * h) / max(value, 1e-15)
     if op == "first_time":
         if w_vals[0] >= 0.0:
             return float(w_times[0]), 0.0

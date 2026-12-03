@@ -870,15 +870,17 @@ def normalize_blueprint(
             ledger_notes.append(f"rerouted_eigenvalue_analysis:{s.name}")
 
     # A smallest/largest-value search whose output names the sought value itself runs on the condition
-    # quoted inside that request, stated over a functional or symbol.
+    # quoted inside that request, else on the only condition of the whole request.
     for index, an in enumerate(analyses_out):
         declared = {s.name for s in symbols} | {f.id for f in functionals}
         if an.kind not in ("min_satisfying", "max_satisfying") or an.output in declared:
             continue
         asks = [i for i in new_items if i.role == "REQUESTED_QUANTITY" and i.predicate_expr.strip() == an.output]
-        levels = [(i, m.group(1)) for i in new_items if i.source_quote and any(i.source_quote in a.source_quote for a in asks)
+        levels = [(i, m.group(1)) for i in new_items if i.role in ("HYPOTHESIS_CLAIM", "REQUESTED_QUANTITY") and i.source_quote
                   and (m := re.match(r"\s*([A-Za-z]\w*)\s*(?:<=|>=|<|>)", i.predicate_expr)) and m.group(1) in declared]
-        if len(levels) != 1:
+        quoted = [pair for pair in levels if any(pair[0].source_quote in a.source_quote for a in asks)]
+        levels = quoted or levels
+        if not asks or len(levels) != 1:
             continue
         level, target = levels[0]
         analyses_out[index] = an.model_copy(update={"output": target})

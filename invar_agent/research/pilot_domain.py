@@ -410,7 +410,7 @@ def propose_domains(
                 mid_vec[slot_map[p]] = float(v)
         converged = False
         for _halve in range(4):
-            if steps_out * 2 > 8192 and _halve > 0:
+            if steps_out > 8192:  # the finer reference run may exceed the output step cap
                 break
             r1 = run(mid_vec, dt_out, steps_out, timeout_seconds=3.0)
             r2 = run(mid_vec, dt_out / 2.0, steps_out * 2, timeout_seconds=3.0)

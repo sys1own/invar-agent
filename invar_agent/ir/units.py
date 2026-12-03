@@ -237,6 +237,9 @@ _UNITS: dict[str, _UnitDef] = {
     **{n: _u(DIM_ZERO, Fraction(1), False) for n in (
         "count", "counts", "individual", "individuals", "person", "persons", "people", "cell", "cells",
         "organism", "organisms", "animal", "animals")},
+    # Generic units of nondimensionalised concept models; coherent with SI, so conversions stay exact.
+    "time": _u(_d(T=1), Fraction(1), False), "length": _u(_d(L=1), Fraction(1), False),
+    "area": _u(_d(L=2), Fraction(1), False), "volume": _u(_d(L=3), Fraction(1), False),
     "Morgan": _u(DIM_ZERO, Fraction(1), True),
     "M_centi": _u(DIM_ZERO, Fraction(1, 100), False),
     "cM": _u(DIM_ZERO, Fraction(1, 100), False),

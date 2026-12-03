@@ -100,6 +100,8 @@ PLANNED ──_admit()──► ADMITTED ──_execute()──► EXECUTED ─�
 | Ensemble statistics (`mean`, `std`, `variance`, `prob`) as queries | `INCONCLUSIVE_UNVERIFIED` / `QUERY_ENSEMBLE_NOT_EXECUTABLE` | Not yet wired to execution |
 | A claim about a query result | Refused at planning with `QUERY_CLAIM_NOT_CERTIFIABLE` | Not yet certifiable |
 
+An order to construct something that the stated ranges make unreachable ("choose ...", "design ...") is refused by deterministic SMT with a minimal core; the same condition asked as an existence question is judged as a hypothesis and can be falsified. A model range the user did not state may not place a divisor parameter on zero.
+
 `python scripts/canonical_digest.py <vault>/sci_ir.json` prints a digest of the compiled model without prose fields, for comparing repeated runs of one prompt.
 
 ## Native Rust Core & Solvers (`invar_agent/_native/`)

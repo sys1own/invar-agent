@@ -136,3 +136,22 @@ def test_unreached_event_is_never_reported_as_the_horizon() -> None:
     with pytest.raises(QueryEvaluationError) as error:
         eval_temporal_query({"op": "first_time", "body": "x < 0"}, *_trace(lambda t: 1.0 + t, 3.0, 30))
     assert error.value.code == "EVENT_NOT_REACHED_IN_HORIZON"
+
+
+@settings(max_examples=40, deadline=None, derandomize=True)
+@given(settled=st.floats(2.0, 9.0), offset=st.floats(-0.009, 0.009), ratio=st.floats(0.05, 0.8), cycles=st.integers(5, 12))
+def test_period_bound_contains_the_settled_period_despite_a_start_up_transient(settled, offset, ratio, cycles) -> None:
+    """Cycle k lasts settled*(1 + offset*ratio**k); the reported bound must reach the settled value."""
+    edges = [0.0]
+    for k in range(cycles):
+        edges.append(edges[-1] + settled * (1.0 + offset * ratio ** k))
+    times, values = [], []
+    for k in range(cycles):
+        for j in range(400):
+            frac = j / 400.0
+            times.append(edges[k] + frac * (edges[k + 1] - edges[k]))
+            values.append(-math.cos(2.0 * math.pi * frac))
+    value, bound = eval_temporal_query(
+        {"output": "p", "op": "period", "body": "y"}, times, [{"y": v} for v in values])
+    assert abs(value - settled) <= bound
+    assert bound <= settled * abs(offset) + 1e-3 * settled

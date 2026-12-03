@@ -44,6 +44,8 @@ _ONE_SIDED_INTERVAL_RE = re.compile(
     r"\bfor\s+([A-Za-z][A-Za-z0-9_]*)\s*(<=|<|>=|>)\s*([+\-]?(?:\d+(?:\.\d+)?))"
 )
 
+_DURATION_RE = re.compile(r"(?:^|(?<=[.;:] ))over\s+(?:the\s+(?:first\s+)?)?(\d+(?:\.\d+)?)\s*"
+                          r"(?:time\s+units?|seconds?|minutes?|hours?|days?|weeks?|months?|years?|min|s|h)\b", re.I)
 _IDENT_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*)\b")
 _CMP_IN_PRED_RE = re.compile(r"(<=|>=|==|!=|<|>)")
 
@@ -153,6 +155,11 @@ def _covered_spans(prompt: str, bp: IntentBlueprint) -> list[tuple[int, int]]:
             spans.append((m.start(), m.end()))
     for m in re.finditer(r"\bover\s+[A-Za-z]\s+in\s*\[[^\]]+\]", prompt):
         spans.append((m.start(), m.end()))
+    # A sentence opening that restates the declared horizon is a duration, not a testable bound.
+    horizon = _to_fraction(bp.horizon_high.strip()) if bp.horizon_high.strip() else None
+    for m in _DURATION_RE.finditer(prompt):
+        if horizon is not None and _to_fraction(m.group(1)) == horizon:
+            spans.append(m.span())
     # Spans of definitional equation assignments like `u(t) = 0.5 mM/s`, `T_C = 37`, `A(0) = 8.0`
     for m in re.finditer(r"[A-Za-z][A-Za-z0-9_]*(?:\([^)]*\))?\s*=\s*[^,.;\n]+", prompt):
         spans.append((m.start(), m.end()))
