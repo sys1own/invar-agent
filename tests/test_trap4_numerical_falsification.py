@@ -5,6 +5,7 @@ the user claim. Q2 and entailment feasibility remain mandatory.
 """
 import pytest
 
+from invar_agent.research import falsification as f
 from trap_control_cases import blueprint,run_case,sir_model
 
 
@@ -25,8 +26,12 @@ async def test_nonlinear_existential_exhaustive_enclosure(tmp_path):
         dict(x=[.5,2.5],y=[.5,2.5],g=[-10,10]),[1.5,1.5,0],"g >= 0",
         controls=("x","y"),mechanism=("x",))
     state,certificate,_ = await run_case(tmp_path,bp,"VERIFIED_FALSIFICATION")
-    proof = certificate.falsification_certificate
-    assert proof.mode == "MODE2B_EXHAUSTIVE_ENCLOSURE"
+    # A purely algebraic existence claim is refuted deductively; the exhaustive enclosure must agree.
+    deductive = certificate.falsification_certificate
+    assert deductive.mode == "MODE1_DEDUCTIVE_MUS" and deductive.core_minimal
+    assert {"h_user", "model:g"} <= set(deductive.minimal_unsat_core)
+    proof = f.run_mode2b_exhaustive_refutation(state.ihcg, f.MarginSpec(), certificate.fidelity_audit)
+    assert proof.passed and proof.mode == "MODE2B_EXHAUSTIVE_ENCLOSURE"
     assert proof.certified_sup_upper_bound < 0
     assert 0 < proof.certified_subbox_count <= 256
     assert not proof.budget_exhausted
