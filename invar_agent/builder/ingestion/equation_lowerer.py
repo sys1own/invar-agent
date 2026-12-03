@@ -52,18 +52,6 @@ def unit_dimension(unit: str) -> SIDimensionVectorModel:
     return SIDimensionVectorModel(exponents=tuple(int_powers))  # type: ignore[arg-type]
 
 
-_RESERVED_KW_MANGLE = {
-    "lambda": "lambda_var",
-    "from": "from_var",
-    "class": "class_var",
-    "global": "global_var",
-}
-
-
-def mangle_reserved_symbol(name: str) -> str:
-    return _RESERVED_KW_MANGLE.get(name, name)
-
-
 def normalize_constant(raw: RawConstant, constant_id: str) -> ExtractedConstant:
     unit = re.sub(r"\\(?:mathrm|text)\{([^{}]*)\}", r"\1", raw.unit.strip())
     unit = unit.replace("{", "").replace("}", "").replace("\\,", "").rstrip(".,;") or "1"

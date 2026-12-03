@@ -649,13 +649,6 @@ def check_reference_nontriviality(candidate_cds: CdsTriplet, ihcg: m.IhcgGraph, 
         unresolved_references=unresolved,shbt_open_boundary_closure=closure)
 
 
-def combine_uniqueness_audits(cds: CdsTriplet, vault: VaultUniquenessAudit, reference: NonTrivialityAudit) -> m.UniquenessAudit:
-    if vault.vault_class is None: raise ValueError(vault.failure_reason or "unresolved Vault classification")
-    return m.UniquenessAudit(passed=vault.passed and reference.passed, cds_model_hash=cds.model_hash, cds_claim_hash=cds.claim_hash,
-        cds_full_hash=cds.full_hash, vault_class=vault.vault_class, related_run_id=vault.related_run_id,
-        reference_nontrivial=reference.passed, shbt_open_boundary_closure=reference.shbt_open_boundary_closure)
-
-
 def load_verified_vault_entries(vault) -> tuple[VaultEntry, ...]:
     entries = []
     gamma = {m.EpistemicVerdict.VERIFIED_DISCOVERY, m.EpistemicVerdict.VERIFIED_BOUNDARY_DISCOVERY,

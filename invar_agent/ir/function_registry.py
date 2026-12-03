@@ -624,9 +624,6 @@ for _st_name, _py_fn, _c_fn in (
     ))
 
 
-BUILTIN_CONSTANTS: Tuple[str, ...] = ("pi", "e_euler")
-
-
 def core_formal_functions() -> Dict[str, FunctionSpec]:
     """Return the non-alias, non-stochastic 6-member core formal functions (matches Rust `functions.rs`)."""
     return {

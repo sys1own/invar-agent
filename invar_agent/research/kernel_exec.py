@@ -16,7 +16,7 @@ import logging
 import math
 import re
 import time
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from ..algorithms.prng import (
     invar_rand_binomial,
@@ -26,10 +26,6 @@ from ..algorithms.prng import (
     invar_splitmix64_stateless,
 )
 from ..runtime.cabi_bridge import (
-    ARCHETYPE_DYNAMICAL_STEPPER,
-    ARCHETYPE_EQUILIBRIUM_FIXED_POINT,
-    ARCHETYPE_MONTE_CARLO_ENSEMBLE,
-    ARCHETYPE_PARAMETER_BIFURCATION_SWEEP,
     DynamicCABIBridge,
     KernelExecutionError,
 )
@@ -394,13 +390,6 @@ def _counterexample_context(run: Dict[str, Any]) -> str:
     if not run.get("finite", True) and run.get("first_nonfinite_step", -1) >= 0:
         bits.append(f"first_nonfinite_step={run['first_nonfinite_step']}")
     return ", ".join(bits)
-
-
-def _json_safe(tel: Dict[str, float]) -> Dict[str, float]:
-    return {
-        k: (float(v) if isinstance(v, (int, float)) and math.isfinite(float(v)) else 0.0)
-        for k, v in (tel or {}).items()
-    }
 
 
 def _pareto_front(variants: Dict[str, Dict[str, float]]) -> List[str]:

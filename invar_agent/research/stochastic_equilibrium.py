@@ -22,10 +22,6 @@ from .evolution import _SymbolicKernel
 from .falsification import WitnessEvaluation, _claim_margin
 
 
-def _native_json(function, *args):
-    return json.loads(function(*args))
-
-
 def _sample_expression(graph,equation):
     symbols = {s.symbol:sp.Symbol(s.symbol) for s in graph.slots}
     visiting = set()

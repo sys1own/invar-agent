@@ -199,31 +199,6 @@ ARCHETYPES: Dict[str, SoftwareArchetypeSpec] = {
     ),
 }
 
-# Ordered by specificity: ties resolve to the earlier (more specific) archetype.
-_ARCHETYPE_PATTERNS: List[tuple] = [
-    ("STANDALONE_NATIVE_CRATE", [
-        r"\bnative\s+(?:c\+\+|rust)", r"\bc\+\+\s*20\b", r"\bc\+\+", r"\brust\s+crate\b",
-        r"\bcrate\b", r"\bcmake", r"\bcargo\b", r"\bzero[- ]python\b",
-        r"\bstandalone\s+native\b", r"\bheader[- ]only\b"]),
-    ("INVERSE_DESIGN_OPTIMIZER", [
-        r"\boptimi[sz]", r"\binverse[- ]design\b", r"\bcalibrat", r"\bminimi[sz]",
-        r"\bmaximi[sz]", r"\bparameter\s+fit", r"\bdesign\s+search\b"]),
-    ("MULTI_SOLVER_BENCHMARK", [
-        r"\bbenchmark", r"\bcompare\s+solvers?\b", r"\bsolver\s+comparison\b",
-        r"\bpareto\b", r"\bconvergence\s+stud", r"\bmulti[- ]solver\b"]),
-    ("TELEMETRY_DIGITAL_TWIN", [
-        r"\bdigital[- ]twin\b", r"\btelemetry\b", r"\bstreaming\b", r"\bkalman\b",
-        r"\banomal", r"\bstate\s+estimat", r"\bfilter\b"]),
-    ("INTERACTIVE_WEB_SIMULATOR", [
-        r"\bweb\b", r"\bdashboard\b", r"\binteractive\b", r"\bfastapi\b",
-        r"\bbrowser\b", r"\bhtml", r"\bweb\s*app\b"]),
-    ("CLI_SIMULATOR_SWEEP", [
-        r"\bcli\b", r"\bcommand[- ]line\b", r"\bargparse\b", r"\bparameter\s+sweep\b",
-        r"\bsweep", r"\bterminal\s+tool\b"]),
-    ("SCIENTIFIC_SDK_LIBRARY", [
-        r"\blibrary\b", r"\bpackage\b", r"\bsdk\b", r"\bmodule\b", r"\bapi\b"]),
-]
-
 
 def classify_software_archetype(prompt: str,
                                 research_runs: Optional[List[Dict[str, Any]]] = None,

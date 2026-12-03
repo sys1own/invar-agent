@@ -735,20 +735,6 @@ class ResearchVaultManager:
         shutil.rmtree(directory, ignore_errors=True)
         return True
 
-    def set_metadata_fields(self, run_id: str, **fields: Any) -> bool:
-        """Merge scalar fields into an existing run's metadata.json."""
-        path = self._metadata_path(run_id)
-        meta = self._read_metadata(self.run_dir(run_id))
-        if meta is None:
-            return False
-        meta.update({k: v for k, v in fields.items() if isinstance(v, (str, int, float, bool))
-                     or v is None})
-        try:
-            path.write_text(json.dumps(meta, indent=2, default=str), encoding="utf-8")
-            return True
-        except OSError:
-            return False
-
     # -- user uploads ---------------------------------------------------------
 
     def restore_research_bundle(self, files: List[Dict[str, str]]) -> Optional[Dict[str, Any]]:

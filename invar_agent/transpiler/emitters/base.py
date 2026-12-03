@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Optional
+from typing import Any
 
 
 class EmitterError(ValueError):
@@ -32,9 +32,3 @@ def render_literal(value: Any, lang: str) -> str:
         escaped = value.replace("\\", "\\\\").replace('"', '\\"')
         return f'"{escaped}"' if lang == "cpp" else repr(value)
     raise EmitterError(f"cannot render literal {value!r}")
-
-
-def node_name(node: Optional[Dict[str, Any]]) -> Optional[str]:
-    if isinstance(node, dict) and node.get("type") == "reference":
-        return node.get("name")
-    return None

@@ -376,11 +376,14 @@ def propose_domains(
                 adj = _native.PyAdjointHin(state_syms, json.dumps(eq_csel))
                 for sample in trace_samples_for_jac[:64]:
                     res_j = json.loads(adj.analyze(json.dumps(sample)))
-                    rho = float(res_j.get("spectral_radius", 0.0) or 0.0)
-                    if math.isfinite(rho) and rho > max_rho:
-                        max_rho = rho
-            except Exception:
-                max_rho = 0.0
+                    rho = res_j["spectral_radius"]
+                    if rho is None:
+                        raise PilotDomainError("RESOLUTION_UNRESOLVED", "Singular Jacobian on the pilot trajectory")
+                    max_rho = max(max_rho, float(rho))
+            except ValueError as exc:
+                if isinstance(exc, PilotDomainError):
+                    raise
+                max_rho = 0.0  # adjoint unsupported for this expression; the halving check still applies
 
     dt_out = base_dt
     steps_out = base_steps

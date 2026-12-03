@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ast
 import re
-from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 
 ROLE_STATE = "STATE"
@@ -29,8 +29,6 @@ _CONTROL_PARAM_NAME_RE = re.compile(
     r"^(?:g_|k_|c_m$|r_gas$|f_far$|t_k$|param_|ctrl_|control_|dt_|step_size)",
     re.I,
 )
-_BAND_NAME_RE = re.compile(r"(?:^|_)(?:band|window|corridor|range)(?:_|$)", re.I)
-_UPPER_CEIL_NAME_RE = re.compile(r"(?:^|_)(?:bound|max|limit|ceiling|cap)(?:_|$)", re.I)
 _EXTREMA_PREFIX_RE = re.compile(r"^(peak|max|min)_(.+)$", re.I)
 
 
@@ -632,68 +630,6 @@ def validate_contract_slots(contracts, variable_map: Optional[Dict[str, int]] = 
                         return {t for t in label.lower().split('_') if t and t not in _MODIFIERS}
                     if not (_core_tokens(owner) & _core_tokens(semantic)):
                         raise ValueError(f'SLOT_SCHEMA_ERROR: distinct variables {owner}, {semantic} share state[{slot}]')
-
-
-_NONZERO_T0_RE = re.compile(
-    r"(?:\bt_?0\s*=\s*|\binitial\s+time\s*(?:=|of|is|at)\s*|\bstarting\s+at\s+t\s*=\s*)([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)",
-    re.I,
-)
-_STRICT_POS_SWEEP_RE = re.compile(
-    r"\b([A-Za-z][A-Za-z0-9_]{1,32})\s+(?:across|in|over|from)\s*\[\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)",
-    re.I,
-)
-
-
-def _bound_directions_in_assertion(assertion: str) -> Tuple[bool, bool]:
-    """Return ``(has_lower, has_upper)`` finite numeric bounds for an assertion."""
-    try:
-        tree = ast.parse(assertion, mode="eval").body
-    except SyntaxError:
-        return False, False
-    has_lower = False
-    has_upper = False
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Compare):
-            continue
-        lhs = node.left
-        for op, rhs in zip(node.ops, node.comparators):
-            # abs(x - c) <= w or abs(x - c) < w encodes a two-sided band
-            if (isinstance(op, (ast.Lt, ast.LtE))
-                    and isinstance(lhs, ast.Call) and isinstance(lhs.func, ast.Name) and lhs.func.id == "abs"
-                    and _state_slots(lhs)):
-                has_lower = True
-                has_upper = True
-            elif (isinstance(op, (ast.Gt, ast.GtE))
-                    and isinstance(rhs, ast.Call) and isinstance(rhs.func, ast.Name) and rhs.func.id == "abs"
-                    and _state_slots(rhs)):
-                has_lower = True
-                has_upper = True
-            else:
-                l_slots = _state_slots(lhs)
-                r_slots = _state_slots(rhs)
-                if l_slots and not r_slots:
-                    if isinstance(op, (ast.Gt, ast.GtE)):
-                        has_lower = True
-                    elif isinstance(op, (ast.Lt, ast.LtE)):
-                        has_upper = True
-                    elif isinstance(op, ast.Eq):
-                        has_lower = True
-                        has_upper = True
-                elif r_slots and not l_slots:
-                    if isinstance(op, (ast.Lt, ast.LtE)):
-                        has_lower = True
-                    elif isinstance(op, (ast.Gt, ast.GtE)):
-                        has_upper = True
-                    elif isinstance(op, ast.Eq):
-                        has_lower = True
-                        has_upper = True
-                elif l_slots and r_slots:
-                    if isinstance(op, (ast.Lt, ast.LtE)):
-                        has_upper = True
-                    elif isinstance(op, (ast.Gt, ast.GtE)):
-                        has_lower = True
-            lhs = rhs
-    return has_lower, has_upper
 
 
 def canonical_variable_map(contracts, variable_map):

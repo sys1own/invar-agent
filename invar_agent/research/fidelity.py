@@ -43,13 +43,6 @@ class FidelityFinding(_Strict):
     witness: Optional[Dict[str, float]] = None
 
 
-class AnalysisRequest(_Strict):
-    kind: Literal["EQUILIBRIUM", "JACOBIAN", "EIGENVALUES", "STABILITY", "SENSITIVITY"]
-    states: List[str] = Field(default_factory=list)
-    parameter: Optional[str] = None
-    output: Optional[str] = None
-
-
 _DELIM_MATH_RE = re.compile(
     r"(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$[^$\n]+\$|```math[\s\S]+?```)"
 )

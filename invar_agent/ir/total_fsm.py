@@ -35,18 +35,6 @@ class LyapunovBudget:
         self.b_pass -= 1
         return True
 
-    def consume_repair(self) -> bool:
-        if self.b_repair <= 0:
-            return False
-        self.b_repair -= 1
-        return True
-
-    def consume_exec(self) -> bool:
-        if self.b_exec <= 0:
-            return False
-        self.b_exec -= 1
-        return True
-
     def measure(self) -> tuple[int, int, int]:
         return (self.b_pass, self.b_repair, self.b_exec)
 

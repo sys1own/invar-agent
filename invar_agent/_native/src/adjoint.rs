@@ -972,6 +972,60 @@ pub struct JacobianAnalysisResult {
     pub recommended_solver: String,
 }
 
+/// IEEE evaluation of a derivative expression: no operand is clamped, so a singularity stays
+/// non-finite. A missing symbol or an unselected `where` branch never contributes a value.
+fn eval_unclamped(expr: &CselExpr, env: &HashMap<String, f64>) -> f64 {
+    let ev = |e: &CselExpr| eval_unclamped(e, env);
+    match expr {
+        CselExpr::Literal { value } => *value,
+        CselExpr::Symbol { name } => env.get(name).copied().unwrap_or(f64::NAN),
+        CselExpr::Unary { op, arg } => match op.as_str() {
+            "-" | "neg" => -ev(arg),
+            "+" => ev(arg),
+            _ => f64::NAN,
+        },
+        CselExpr::Binary { op, left, right } => {
+            let (l, r) = (ev(left), ev(right));
+            match op.as_str() {
+                "+" => l + r,
+                "-" => l - r,
+                "*" => l * r,
+                "/" => l / r,
+                "^" | "**" => l.powf(r),
+                _ => f64::NAN,
+            }
+        }
+        CselExpr::Call { func, args } => {
+            if func == "where" && args.len() == 3 {
+                let c = ev(&args[0]);
+                return if c.is_nan() { c } else if c > 0.0 { ev(&args[1]) } else { ev(&args[2]) };
+            }
+            let v: Vec<f64> = args.iter().map(ev).collect();
+            if v.iter().any(|x| !x.is_finite()) {
+                return f64::NAN;
+            }
+            match (func.as_str(), v.as_slice()) {
+                ("safe_div", [a, b]) => a / b,
+                ("safe_pow" | "pow", [a, b]) => a.powf(*b),
+                ("safe_exp" | "exp", [a]) => a.exp(),
+                ("safe_log" | "log", [a]) => a.ln(),
+                ("safe_sqrt" | "sqrt", [a]) => a.sqrt(),
+                ("safe_sin" | "sin", [a]) => a.sin(),
+                ("safe_cos" | "cos", [a]) => a.cos(),
+                ("safe_tan" | "tan", [a]) => a.tan(),
+                ("safe_tanh" | "tanh", [a]) => a.tanh(),
+                ("sinh", [a]) => a.sinh(),
+                ("cosh", [a]) => a.cosh(),
+                _ => CselExpr::Call {
+                    func: func.clone(),
+                    args: v.into_iter().map(lit).collect(),
+                }
+                .eval(env),
+            }
+        }
+    }
+}
+
 fn is_all_zero(jacobian: &[Vec<f64>]) -> bool {
     jacobian.iter().all(|row| row.iter().all(|&v| v == 0.0))
 }
@@ -1007,12 +1061,7 @@ fn compute_bounded_eigenvalues(jacobian: &[Vec<f64>]) -> Option<Vec<[f64; 2]>> {
         return Some(vec![[0.0, 0.0]; n]);
     }
     if is_upper_triangular(jacobian) || is_lower_triangular(jacobian) {
-        let diag = (0..n)
-            .map(|i| {
-                let v = jacobian[i][i];
-                [if v.is_finite() { v } else { 0.0 }, 0.0]
-            })
-            .collect();
+        let diag = (0..n).map(|i| [jacobian[i][i], 0.0]).collect();
         return Some(diag);
     }
     let mut flat = Vec::with_capacity(n * n);
@@ -1022,13 +1071,10 @@ fn compute_bounded_eigenvalues(jacobian: &[Vec<f64>]) -> Option<Vec<[f64; 2]>> {
     let mat = DMatrix::from_row_slice(n, n, &flat);
     let schur = nalgebra::Schur::try_new(mat, 1e-12, 500)?;
     let eigs = schur.complex_eigenvalues();
-    let mut out = Vec::with_capacity(n);
-    for c in eigs.iter() {
-        let re = if c.re.is_finite() { c.re } else { 0.0 };
-        let im = if c.im.is_finite() { c.im } else { 0.0 };
-        out.push([re, im]);
+    if eigs.iter().any(|c| !c.re.is_finite() || !c.im.is_finite()) {
+        return None;
     }
-    Some(out)
+    Some(eigs.iter().map(|c| [c.re, c.im]).collect())
 }
 
 pub fn analyze_jacobian_spectrum(
@@ -1058,40 +1104,26 @@ pub fn analyze_jacobian_spectrum_opts(
         for (col, var) in state_vars.iter().enumerate() {
             if let Some(g) = grads.get(var) {
                 symbolic_jacobian[row][col] = csel_to_string(g);
-                let val = g.eval(env);
-                jacobian[row][col] = if val.is_finite() { val } else { 0.0 };
+                jacobian[row][col] = eval_unclamped(g, env);
             }
         }
     }
 
-    if n == 0 || !compute_spectrum {
+    // A non-finite entry, a skipped spectrum or a failed Schur iteration leaves the spectrum
+    // unresolved: radius and ratio are NaN (JSON `null`), never zero.
+    let finite = jacobian.iter().flatten().all(|v| v.is_finite());
+    let spectrum = if compute_spectrum && finite { compute_bounded_eigenvalues(&jacobian) } else { None };
+    let Some(eigenvalues) = spectrum.clone() else {
         return Ok(JacobianAnalysisResult {
             state_vars: state_vars.to_vec(),
             jacobian,
             symbolic_jacobian,
             eigenvalues: vec![],
             spectrum: None,
-            spectral_radius: 0.0,
-            stiffness_ratio: 1.0,
-            recommended_solver: "rk4".into(),
+            spectral_radius: f64::NAN,
+            stiffness_ratio: f64::NAN,
+            recommended_solver: "unresolved".into(),
         });
-    }
-
-    let spectrum = compute_bounded_eigenvalues(&jacobian);
-    let eigenvalues = match &spectrum {
-        Some(eigs) => eigs.clone(),
-        None => {
-            return Ok(JacobianAnalysisResult {
-                state_vars: state_vars.to_vec(),
-                jacobian,
-                symbolic_jacobian,
-                eigenvalues: vec![],
-                spectrum: None,
-                spectral_radius: 0.0,
-                stiffness_ratio: 1.0,
-                recommended_solver: "rk4".into(),
-            });
-        }
     };
 
     let mut spectral_radius = 0.0_f64;
@@ -1229,6 +1261,21 @@ mod tests {
         assert!(res.spectral_radius >= 1e6 - 1.0);
         assert!(res.stiffness_ratio >= 1e5);
         assert_eq!(res.recommended_solver, "ros3pr");
+    }
+
+    #[test]
+    fn test_singular_jacobian_is_unresolved_not_zero() {
+        let x = || CselExpr::Symbol { name: "x".into() };
+        for func in ["sqrt", "log"] {
+            let eq = CselExpr::Call { func: func.into(), args: vec![x()] };
+            let env = HashMap::from([("x".into(), 0.0)]);
+            let res = analyze_jacobian_spectrum(&["x".into()], &[("x".into(), eq)], &env).unwrap();
+            assert!(!res.jacobian[0][0].is_finite());
+            assert!(res.spectral_radius.is_nan() && res.spectrum.is_none());
+        }
+        let missing = analyze_jacobian_spectrum(
+            &["x".into()], &[("x".into(), mul(x(), x()))], &HashMap::new()).unwrap();
+        assert!(missing.spectral_radius.is_nan());
     }
 
     #[test]

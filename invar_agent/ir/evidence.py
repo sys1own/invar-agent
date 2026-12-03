@@ -11,7 +11,6 @@ from typing import Any, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 from invar_agent.ir.ihcg_bridge import (
-    DOMAIN_EVIDENCE_RECORD,
     DOMAIN_VERDICT_RECEIPT,
     domain_commit_json,
 )
@@ -72,9 +71,6 @@ class EvidenceRecord(BaseModel):
     shbt_rescue_summary: Optional[dict[str, Any]] = None
     heal_count: int = 0
     metrics: dict[str, Any] = Field(default_factory=dict)
-
-    def commitment_blake3(self) -> str:
-        return domain_commit_json(DOMAIN_EVIDENCE_RECORD, self.model_dump_json())
 
 
 class VerdictReceipt(BaseModel):

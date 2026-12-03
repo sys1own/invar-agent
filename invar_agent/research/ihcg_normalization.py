@@ -9,8 +9,6 @@ ARCHETYPE_ALIASES = {"ODE": "ODE_PDE", "PDE": "ODE_PDE", "ODE/PDE": "ODE_PDE", "
 EQUATION_KIND_ALIASES = {"ODE": "ODE_RHS", "ALGEBRAIC_EXPRESSION": "ALGEBRAIC"}
 _PRESENTATION = {"latex", "display_latex"}
 _ASSIGNMENT = re.compile(r"^\s*(d([^\W\d]\w*)/dt|[^\W\d]\w*)\s*=(?!=)\s*(.+)$", re.S)
-_MATH_PREFIX = re.compile(r"\bmath\.(log|exp|sqrt|sin|cos|fabs)\s*\(")
-_LN_CALL = re.compile(r"\bln\s*\(")
 
 
 from .expr_frontend import normalize_expression as _fe_normalize

@@ -1482,11 +1482,6 @@ def classify_macro_scientific_domains(text: str) -> List[str]:
     return [d for _, _, d in scores]
 
 
-def classify_primary_macro_domain(text: str) -> str:
-    """Return the highest-scoring macro-scientific domain for ``text``."""
-    return classify_macro_scientific_domains(text)[0]
-
-
 def classify_registry_domains(text: str) -> List[str]:
     """Registry domains whose EXPLICIT anchors occur in ``text``.
 
@@ -1898,16 +1893,6 @@ def _constant_to_parameter(key: str, raw: Any, source: str) -> Optional[Extracte
     return ExtractedParameter(name=name, symbol="", raw_value=value, raw_unit=unit,
                               si_value=si_value, si_unit=si_unit, source=source,
                               confidence=0.8)
-
-
-def evidence_si_constants(evidence: Optional[StructuredResearchEvidence]) -> Dict[str, float]:
-    """``{name: si_value}`` for ``ResearchBlueprint.extracted_constants``."""
-    if evidence is None:
-        return {}
-    return {name: float(p.si_value) for name, p in evidence.parameters.items()}
-
-
-normalize_unit = normalize_to_si
 
 
 def lookup_reference_registry(text: str) -> List[ExtractedParameter]:

@@ -837,19 +837,6 @@ class LiteratureSearchClient:
                 errs[source] = f"{type(exc).__name__}: {str(exc)[:140]}"
             raise
 
-    def search_literature(self, queries: List[str],
-                          max_results: Optional[int] = None) -> List[LiteratureResult]:
-        """Batch helper: sanitize each query, search, and dedupe by (source, title)."""
-        seen = set()
-        out: List[LiteratureResult] = []
-        for q in queries or []:
-            for r in self.search(q, max_results=max_results):
-                key = (r.source, r.title)
-                if key not in seen:
-                    seen.add(key)
-                    out.append(r)
-        return out
-
     # -- source implementations -------------------------------------------
     def _search_source(self, source: str, query: str, limit: int,
                        arxiv_categories: Sequence[str] = ()) -> List[LiteratureResult]:
@@ -1395,19 +1382,6 @@ class LiteratureSearchClient:
         return out
 
     # -- deterministic disk cache -----------------------------------------
-    def clear_cache(self) -> int:
-        """Delete every cached literature response; returns files removed."""
-        removed = 0
-        if self.cache_dir is None or not self.cache_dir.exists():
-            return 0
-        for path in self.cache_dir.glob("*.json"):
-            try:
-                path.unlink()
-                removed += 1
-            except Exception:  # noqa: BLE001 - best-effort cleanup
-                continue
-        return removed
-
     def _cache_path(self, source: str, query: str) -> Optional[Path]:
         if self.cache_dir is None:
             return None

@@ -27,11 +27,6 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, TypeVar
 _T = TypeVar("_T")
 
 
-class SolverBusyError(RuntimeError):
-    """Raised when the Z3 actor queue is saturated."""
-    code = "SOLVER_BUSY"
-
-
 class SolverTimeoutError(TimeoutError):
     """Raised when a Z3 actor task exceeds its deadline."""
     code = "SOLVER_TIMEOUT"

@@ -54,18 +54,6 @@ class ConfigRequest(BaseModel):
     tier_overrides: dict[str, str] = Field(default_factory=dict)
 
 
-class ResearchUploadFile(BaseModel):
-    filename: str
-    content: str = ""
-    encoding: str = "utf-8"  # "utf-8" | "base64"
-
-
-class ResearchUploadRequest(BaseModel):
-    files: list[ResearchUploadFile] = Field(default_factory=list)
-    title: Optional[str] = None
-    notes: str = ""
-
-
 class ZipImportRequest(BaseModel):
     content_base64: str = ""
     filename: str = "workspace.zip"

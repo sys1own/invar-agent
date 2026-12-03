@@ -15,7 +15,6 @@ IO_MODULES = {
     "ftplib", "http", "sys",
 }
 IO_NAMES = {"open", "print", "input", "exec", "eval", "compile", "exit", "quit", "__import__"}
-SAFE_STD_MODULES = {"io", "sys", "time", "math"}
 SAFE_BUILTINS = {"print", "len", "range", "abs", "min", "max", "sum", "enumerate"}
 MATH_CONSTANTS = {"pi": 3.141592653589793, "e": 2.718281828459045,
                   "tau": 6.283185307179586, "inf": float("inf")}

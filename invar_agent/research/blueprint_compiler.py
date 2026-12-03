@@ -33,13 +33,6 @@ from .ihcg_normalization import normalize_ihcg_evidence
 
 from invar_agent.ir.constants import STANDARD_SI_CONSTANTS
 
-BUILTIN_MATH_AND_RUNTIME: Set[str] = {
-    "math", "exp", "log", "log10", "sqrt", "abs", "min", "max",
-    "sin", "cos", "tan", "tanh", "pow", "pi", "e", "inf", "isfinite",
-    "t", "dt", "state", "initial", "telemetry", "variants",
-    *m._ARITIES.keys(),
-}
-
 _UNIT_SUFFIX_RE = re.compile(
     r"_(?:mol_m3|mM|uM|nM|M|v|V|mV|s|ms|K|J|W|kW|MW|nW|Pa|m|km|cm|nm|kg|g|S_m2|F_m2|uF_cm2|rad|deg|ratio|norm|n)$",
     re.IGNORECASE,
@@ -138,9 +131,6 @@ class BlueprintPreflightResult:
     compiled_ihcg_pack: Dict[str, Any] = field(default_factory=dict)
     assumptions_ledger: List[Dict[str, Any]] = field(default_factory=list)
     compiled_graph: Optional[m.IhcgGraph] = None
-
-    def diagnostic_list_json(self) -> str:
-        return json.dumps([d.to_dict() for d in self.diagnostics], indent=2)
 
     def error_summary(self) -> str:
         return "; ".join(d.format_one() for d in self.diagnostics)

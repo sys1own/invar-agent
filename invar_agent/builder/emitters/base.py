@@ -21,11 +21,6 @@ def relativize_provenance_path(raw: str) -> str:
     return text
 
 
-def sanitize_ir_for_export(ir_dict: dict, workspace_root=None) -> dict:
-    """Return a copy of a serialized IR/metadata dict with all absolute host paths recursively stripped."""
-    from invar_agent.redact import sanitize_tree
-    return sanitize_tree(ir_dict, workspace_root=workspace_root)
-
 import sympy as sp
 try:
     from invar_agent._native import PyAdjointHin

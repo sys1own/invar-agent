@@ -309,11 +309,6 @@ def archetype_scaffold_text(archetype: SoftwareArchetype) -> str:
     return "\n".join(lines)
 
 
-def has_explicit_archetype_tag(text: str) -> bool:
-    """True when ``[TARGET_ARCHETYPE: <NAME>]`` / ``[ARCHETYPE: <NAME>]`` is present."""
-    return _EXPLICIT_TAG_RE.search(text or "") is not None
-
-
 def ensure_archetype_tag(prompt: str, archetype: SoftwareArchetype) -> str:
     """Prepend ``[TARGET_ARCHETYPE: <NAME>]`` unless already tagged."""
     tag = f"[TARGET_ARCHETYPE: {archetype.value}]"

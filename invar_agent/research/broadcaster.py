@@ -16,7 +16,6 @@ from ..schemas.research import ResearchBlueprint
 from .state_machine import ResearchRunState, ResearchStateMachine
 from .vault import ResearchVaultManager
 
-CHANNELS = ("search_log", "goi_stream", "accelerator_log")
 TERMINAL_EVENTS = frozenset({"terminal_verdict", "research_completed", "research_failed"})
 MAX_TRACKED_RUNS = 64
 MAX_EVENTS_PER_RUN = 500

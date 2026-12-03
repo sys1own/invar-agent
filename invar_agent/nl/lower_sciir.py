@@ -1,7 +1,6 @@
 """Pass 6–7 (Research): Lower `IntentBlueprint` to `FrozenSymbolTable` + `ModelBodyDraft` and seal via Rust."""
 from __future__ import annotations
 
-import ast
 from dataclasses import dataclass, field
 from fractions import Fraction
 import json

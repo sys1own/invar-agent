@@ -5,13 +5,9 @@ from __future__ import annotations
 import ast
 import copy
 import math
-import re
-from typing import Any, Collection, Iterable, List, Optional, Sequence, Set
+from typing import Collection, Iterable, List, Optional, Set
 
-DIAG_STAB_HITS = 4
 DIAG_MAX_PROJ_DRIFT = 5
-DIAG_STEP_PROJ_DRIFT = 6
-DIAG_STEP_STAB_HITS = 7
 DIAG_SIZE = 8
 
 SAFE_DIV_SRC = (
