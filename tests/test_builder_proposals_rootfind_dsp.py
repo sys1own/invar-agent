@@ -6,6 +6,7 @@ import pytest
 
 from invar_agent.builder.ingestion.schemas import EquationProposal, ProposedSymbol
 from invar_agent.builder.solvers_ext import (
+    locate_root_bracket,
     analyze_discrete_iir,
     emit_discrete_iir_python,
     emit_discrete_iir_rust,
@@ -91,3 +92,17 @@ def test_upg015_butterworth_discrete_time_system_and_emitters():
     out = ns["butter2"]([1.0] * 64)
     assert abs(out[14] - res["step_response"][14]) < 1e-12
     assert "pub fn butter2" in rs_fn
+
+
+@pytest.mark.parametrize("magnitude", [1e-40, 3e-3, 7.5, 4e11, 2e90])
+def test_root_bracket_is_found_across_magnitudes_without_a_user_domain(magnitude: float) -> None:
+    f = lambda u: u - magnitude
+    lo, hi = locate_root_bracket(f, lambda u: 1.0, -1e6, 1e6, user_domain=False)
+    assert lo <= magnitude <= hi
+
+
+@pytest.mark.parametrize(("f", "domain"), [(lambda u: u * u + 1.0, (-5.0, 5.0)), (lambda u: 1.0 / (u - 0.3), (0.0, 1.0)),
+                                          (lambda u: u - 9.0, (0.0, 1.0))], ids=["rootless", "pole", "outside"])
+def test_missing_root_is_a_domain_error_never_an_endpoint(f, domain) -> None:
+    with pytest.raises(ValueError, match="DOMAIN_ERROR"):
+        locate_root_bracket(f, lambda u: 1.0, *domain, user_domain=True)

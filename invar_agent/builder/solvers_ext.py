@@ -166,6 +166,40 @@ def solve_safeguarded_newton(
     raise ValueError(f"ROOT_NOT_CONVERGED: exceeded {max_iter} iterations on [{a}, {b}]")
 
 
+def locate_root_bracket(
+    f: Callable[[float], float], df: Callable[[float], float], lo: float, hi: float, *, user_domain: bool,
+) -> tuple[float, float]:
+    """A bracket holding a root of `f`: the given interval if it has one, else the first sign change on a grid.
+
+    A user domain is scanned at 257 points and never left; otherwise magnitudes from 1e-300 to 1e300 are
+    scanned. A sign change across a pole is rejected. No root is a `DOMAIN_ERROR`, never an endpoint.
+    """
+    if user_domain:
+        grid = [lo + (hi - lo) * i / 256 for i in range(257)]
+    else:
+        powers = [10.0 ** (k / 10) for k in range(-120, 121)] + [10.0 ** k for k in (*range(-300, -12), *range(13, 301))]
+        grid = sorted([0.0, *powers, *(-v for v in powers)])
+
+    def value(u: float) -> float:
+        try:
+            return float(f(u))
+        except (ValueError, OverflowError, ZeroDivisionError, TypeError):
+            return math.nan
+
+    samples = [(u, value(u)) for u in grid]
+    for a, b in [(lo, hi), *((x[0], y[0]) for x, y in zip(samples, samples[1:]))]:
+        fa, fb = value(a), value(b)
+        if not (math.isfinite(fa) and math.isfinite(fb) and (fa == 0.0 or fb == 0.0 or (fa < 0) != (fb < 0))):
+            continue
+        try:
+            found = solve_safeguarded_newton(f, df, a, b, max_iter=2200)
+        except (ValueError, OverflowError, ZeroDivisionError):
+            continue
+        if abs(found.residual) <= 1e-6 * max(1.0, min(abs(fa), abs(fb))):
+            return a, b
+    raise ValueError(f"DOMAIN_ERROR: residual has no root bracket in [{grid[0]}, {grid[-1]}]")
+
+
 def emit_root_find_python(fn_name: str, residual_expr: str, deriv_expr: str, sym: str, params: Sequence[str]) -> str:
     fn_name = _validate_ident(fn_name, "fn_name")
     sym = _validate_ident(sym, "sym")

@@ -442,48 +442,56 @@ def _sources_root_find(context, pkg: str, prefix: str):
         emit_root_find_cpp,
         emit_root_find_python,
         emit_root_find_rust,
+        locate_root_bracket,
         solve_safeguarded_newton,
     )
 
     ir = context.ir
     imp_eq = next(eq for eq in ir.equations if eq.role == EquationRole.IMPLICIT_CLOSURE)
     solve_sym = imp_eq.lhs_symbol or (ir.state_variables[0].symbol if ir.state_variables else "x")
-    params = [c.symbol for c in ir.constants if c.symbol != solve_sym]
     res_str = (imp_eq.sympy_expr or imp_eq.canonical_latex or "").strip()
     if "=" in res_str and "==" not in res_str:
         lhs_s, rhs_s = res_str.split("=", 1)
         res_str = f"({lhs_s}) - ({rhs_s})"
-    sym_objs = {name: sp.Symbol(name) for name in [solve_sym, *params]}
+    # Algebraic closures are substituted into the residual; every other free symbol is a parameter.
+    names = {c.symbol for c in ir.constants} | {solve_sym} | {
+        e.lhs_symbol for e in ir.equations if e.role == EquationRole.ALGEBRAIC_CLOSURE and e.lhs_symbol}
+    names |= set(re.findall(r"[A-Za-z_]\w*(?!\w|\s*\()", " ".join(
+        [res_str, *(e.sympy_expr or "" for e in ir.equations if e.role == EquationRole.ALGEBRAIC_CLOSURE)])))
+    sym_objs = {name: sp.Symbol(name) for name in names - {"pi", "e"}}
+    closures = {sym_objs[e.lhs_symbol]: sp.sympify(e.sympy_expr, locals=sym_objs) for e in ir.equations
+                if e.role == EquationRole.ALGEBRAIC_CLOSURE and e.lhs_symbol and e.lhs_symbol != solve_sym and e.sympy_expr}
     res_sp = sp.sympify(res_str, locals=sym_objs)
+    for _ in range(len(closures)):
+        res_sp = res_sp.subs(closures, simultaneous=True)
+    free = {str(s) for s in res_sp.free_symbols} - {solve_sym}
+    params = [c.symbol for c in ir.constants if c.symbol != solve_sym]
+    params += sorted(free - set(params))
     deriv_sp = sp.diff(res_sp, sym_objs[solve_sym])
     res_formal = str(res_sp)
     deriv_formal = str(deriv_sp)
 
-    # Resolve bracket from ir.root_brackets or symbol domain
+    # Resolve the bracket from ir.root_brackets or the symbol domain, then confirm it holds a root
     rb = next((b for b in ir.root_brackets if b.symbol == solve_sym), None)
+    bounds = next((s.bounds for s in ir.state_variables if s.symbol == solve_sym), None)
     if rb is not None:
-        lo_val, hi_val = float(rb.lo), float(rb.hi)
+        domain = (float(rb.lo), float(rb.hi))
+    elif bounds is not None and bounds.lower is not None and bounds.upper is not None:
+        domain = (float(bounds.lower), float(bounds.upper))
     else:
-        st_match = next((s for s in ir.state_variables if s.symbol == solve_sym), None)
-        lo_val = float(st_match.bounds.lower) if (st_match and st_match.bounds and st_match.bounds.lower is not None) else 1e-6
-        hi_val = float(st_match.bounds.upper) if (st_match and st_match.bounds and st_match.bounds.upper is not None) else 1.0
-
-    # Verify solver at default parameters (compile-time sanity + wires solve_safeguarded_newton)
-    default_env = {c.symbol: float(c.si_value) for c in ir.constants}
-    f_num = sp.lambdify([sym_objs[solve_sym]], res_sp.subs({sym_objs[k]: v for k, v in default_env.items() if k in sym_objs}), "math")
-    df_num = sp.lambdify([sym_objs[solve_sym]], deriv_sp.subs({sym_objs[k]: v for k, v in default_env.items() if k in sym_objs}), "math")
-    try:
-        root_cert = solve_safeguarded_newton(
-            lambda u: float(f_num(u)),
-            lambda u: float(df_num(u)),
-            lo_val,
-            hi_val,
-            symbol=solve_sym,
-            equation_id=imp_eq.equation_id,
-        )
-        init_root = float(root_cert.root)
-    except Exception:
-        init_root = 0.5 * (lo_val + hi_val)
+        domain = None
+    default_env = {sym_objs[c.symbol]: float(c.si_value) for c in ir.constants if c.symbol != solve_sym}
+    unbound = free - {c.symbol for c in ir.constants}
+    lo_val, hi_val = domain or (-1e6, 1e6)
+    init_root = 0.5 * (lo_val + hi_val)  # a start state only; replaced by the certified root below
+    if not unbound:  # with unvalued parameters the root can only be bracketed at run time
+        f_num = sp.lambdify([sym_objs[solve_sym]], res_sp.subs(default_env), "math")
+        df_num = sp.lambdify([sym_objs[solve_sym]], deriv_sp.subs(default_env), "math")
+        lo_val, hi_val = locate_root_bracket(
+            lambda u: float(f_num(u)), lambda u: float(df_num(u)), lo_val, hi_val, user_domain=domain is not None)
+        init_root = float(solve_safeguarded_newton(
+            lambda u: float(f_num(u)), lambda u: float(df_num(u)), lo_val, hi_val,
+            symbol=solve_sym, equation_id=imp_eq.equation_id, max_iter=2200).root)
 
     py_rf = emit_root_find_python("solve_root", res_formal, deriv_formal, solve_sym, params)
     cpp_rf = emit_root_find_cpp("solve_root_native", res_formal, deriv_formal, solve_sym, params)

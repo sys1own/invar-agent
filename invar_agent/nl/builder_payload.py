@@ -274,10 +274,9 @@ def lower_to_builder_payload(
         )
         if eq.form in ("implicit_residual", "fixed_point_map") and lhs_sym in sym_payload_map:
             sp_s = sym_payload_map[lhs_sym]
-            lo = sp_s.domain_low_si if sp_s.domain_low_si is not None else -1e6
-            hi = sp_s.domain_high_si if sp_s.domain_high_si is not None else 1e6
-            origin = "USER" if sp_s.provenance == "user_explicit" else "DEFAULT_LEDGERED"
-            root_brackets.append(BuilderRootBracket(symbol=lhs_sym, low=lo, high=hi, origin=origin))
+            if sp_s.domain_low_si is not None and sp_s.domain_high_si is not None:
+                origin = "USER" if sp_s.provenance == "user_explicit" else "DEFAULT_LEDGERED"
+                root_brackets.append(BuilderRootBracket(symbol=lhs_sym, low=sp_s.domain_low_si, high=sp_s.domain_high_si, origin=origin))
 
     # Horizon / steps
     h_si: float | None = None
