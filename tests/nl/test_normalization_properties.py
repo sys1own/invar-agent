@@ -11,6 +11,7 @@ from invar_agent.ir.units import parse_unit
 from invar_agent.nl import compile_blueprint, contracts
 from invar_agent.nl.identifiers import EXPRESSION_FIELDS, NAME_FIELDS, remap_identifiers
 from invar_agent.nl.normalize import pre_normalize_raw_blueprint
+from invar_agent.research.equilibrium import analyze_equilibria
 from tests.fixtures.nl.golden_blueprints import TRACE2, TRACE3A, TRACE3A_PROMPT, TRACE3B, asm, claim, doc, eq, sym
 
 _MODELS = {
@@ -247,3 +248,38 @@ def test_builder_drops_only_unreferenced_unsupported_checks() -> None:
     wanted["symbols"].append(sym("worst_gap", "output_metric", "1", prov="derived"))
     wanted["builder_overlay"]["output_ports"].append("worst_gap")
     assert not _compile_builder(wanted).ok
+
+
+_STEADY_PROMPT = ("For d(p)/dt = u - (w + 1) * p + p^2 * q and d(q)/dt = w * p - p^2 * q with u = 1.5 and w = 2.4, "
+                  "report the fixed point.")
+
+
+def _restated_system(sign: str, horizon: str = ""):
+    symbols = [sym("t", "independent", "1", "0", prov="derived"), sym("u", "constant", "1", "1.5"),
+               sym("w", "constant", "1", "2.4"), sym("p", "state", "1"), sym("q", "state", "1"),
+               sym("p_s", "output_metric", "1", prov="derived"), sym("q_s", "output_metric", "1", prov="derived")]
+    equations = [eq("eq_p", "ode", "d(p)/dt", "u - (w + 1) * p + p^2 * q"),
+                 eq("eq_q", "ode", "d(q)/dt", "w * p - p^2 * q"),
+                 eq("eq_rq", "implicit_residual", "0", f"{sign}(w * p_s - p_s^2 * q_s)", "derived", solve="q_s"),
+                 eq("eq_rp", "implicit_residual", "0", "u - (w + 1) * p_s + p_s^2 * q_s", "derived", solve="p_s")]
+    return doc("COMPUTE", "MATHEMATICS", "Fixed point of a two variable system.", symbols, equations,
+               items=[claim("rq", "REQUESTED_QUANTITY", "p_s", "report the fixed point", prov="derived_from_user")],
+               indep="t", hi=horizon)
+
+
+@pytest.mark.parametrize("sign", ["", "-"])
+def test_residuals_restating_the_rate_laws_are_solved_once(sign: str) -> None:
+    result = _compile(_restated_system(sign), _STEADY_PROMPT)
+    assert result.ok, result.diagnostics
+    assert {s.name for s in result.blueprint.symbols}.isdisjoint({"p_s", "q_s"})
+    found = analyze_equilibria(result.sealed_sciir.ir, result.analyses)["equilibria"]
+    assert len(found) == 1
+    assert found[0]["values"]["p"]["value"] == pytest.approx(1.5, rel=1e-9)
+    assert found[0]["values"]["q"]["value"] == pytest.approx(2.4 / 1.5, rel=1e-9)
+    # rate-law sign, not the restated one: trace of the Jacobian is w - 1 - u^2
+    assert sum(e["re"] for e in found[0]["eigenvalues"]) == pytest.approx(2.4 - 1 - 1.5**2, rel=1e-9)
+
+
+def test_residuals_are_not_folded_when_the_question_depends_on_time() -> None:
+    result = _compile(_restated_system("", horizon="5"), _STEADY_PROMPT)
+    assert not any("restate the rate laws" in a for a in result.advisories)

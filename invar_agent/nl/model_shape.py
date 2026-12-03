@@ -5,16 +5,26 @@
 - a bare kinematic partner state (`d(a)/dt = b`) without a user-given unit gets `unit(a)/unit(t)`;
 - an independent variable that was named but never declared is declared;
 - in Builder mode an undeclared target of a resolvable equation becomes a derived output, and an
-  unreferenced equation written in an unsupported construct is dropped.
+  unreferenced equation written in an unsupported construct is dropped;
+- a steady-state question that restates the rate laws as residuals under renamed unknowns is
+  posed once, as the residuals of the rate laws in the states themselves.
 """
 from __future__ import annotations
 
 from fractions import Fraction
+import itertools
 import re
 
 from invar_agent.ir.unit_algebra import UnitAlgebraError, _infer_expr, build_symbol_unit_map
 from invar_agent.ir.units import UnitParse
-from invar_agent.nl.contracts import IntentAssumption, IntentBlueprint, IntentEquation, IntentPool, IntentSymbol
+from invar_agent.nl.contracts import (
+    IntentAnalysis,
+    IntentAssumption,
+    IntentBlueprint,
+    IntentEquation,
+    IntentPool,
+    IntentSymbol,
+)
 from invar_agent.nl.expressions import ast_to_sympy, parse_and_validate_expr
 
 _IDENT = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
@@ -266,3 +276,66 @@ def complete_builder_targets(bp: IntentBlueprint) -> tuple[IntentBlueprint, list
             changed = True
             break
     return bp, notes
+
+
+_EQUILIBRIUM_KINDS = ("equilibrium", "jacobian", "eigenvalues", "stability", "sensitivity")
+
+
+def _renaming(bp: IntentBlueprint, rates: dict[str, IntentEquation], residuals: list[IntentEquation]) -> dict[str, str]:
+    """unknown -> state under which every residual is exactly (plus or minus) that state's rate law."""
+    unknowns = [e.solve_for.strip() for e in residuals]
+    if len(rates) != len(residuals) or not 0 < len(rates) <= 6 or len(set(unknowns)) != len(unknowns):
+        return {}
+    laws = {state: _sympy(e.rhs, bp) for state, e in rates.items()}
+    restated = [_sympy(e.rhs, bp) for e in residuals]
+    if any(v is None for v in [*laws.values(), *restated]) or set(unknowns) & set(rates):
+        return {}
+    if any({str(x) for x in r.free_symbols} & set(rates) for r in restated):
+        return {}
+    import sympy as sp
+
+    for order in itertools.permutations(rates):
+        names = {sp.Symbol(u): sp.Symbol(state) for u, state in zip(unknowns, order)}
+        pairs = [(r.subs(names, simultaneous=True), laws[state]) for r, state in zip(restated, order)]
+        if all(sp.expand(r - law) == 0 or sp.expand(r + law) == 0 for r, law in pairs):
+            return dict(zip(unknowns, order))
+    return {}
+
+
+def fold_steady_state(bp: IntentBlueprint) -> tuple[IntentBlueprint, list[str]]:
+    """Only without a horizon, trajectory functional or hypothesis claim: nothing then depends on time."""
+    if bp.horizon_high.strip() or bp.functionals or any(i.role == "HYPOTHESIS_CLAIM" for i in bp.intent_items):
+        return bp, []
+    rates = {m.group(1): e for e in bp.equations if e.form == "ode" and (m := _ODE.fullmatch(e.lhs))}
+    residuals = [e for e in bp.equations if e.form == "implicit_residual" and not e.regime_condition.strip()]
+    if any(e.regime_condition.strip() for e in rates.values()):
+        return bp, []
+    names = _renaming(bp, rates, residuals)
+    if not names:
+        return bp, []
+
+    def rename(text: str) -> str:
+        return _IDENT.sub(lambda m: names.get(m.group(0), m.group(0)), text)
+
+    dropped = {e.id for e in residuals}
+    equations = []
+    for e in bp.equations:
+        if e.id in dropped:
+            continue
+        if e.form == "ode" and (m := _ODE.fullmatch(e.lhs)):
+            e = e.model_copy(update={"form": "implicit_residual", "lhs": "0", "solve_for": m.group(1)})
+        equations.append(e.model_copy(update={"rhs": rename(e.rhs), "regime_condition": rename(e.regime_condition)}))
+    analyses = [a.model_copy(update={"states": [rename(n) for n in a.states]}) for a in bp.analyses]
+    if not any(a.kind in _EQUILIBRIUM_KINDS for a in analyses):
+        analyses.append(IntentAnalysis(id="an_equilibrium", kind="equilibrium", states=list(rates), parameter="", output=""))
+    update = {
+        "equations": equations, "analyses": analyses,
+        "symbols": [x.model_copy(update={"role": "output_metric"}) if x.name in rates else x
+                    for x in bp.symbols if x.name not in names],
+        "intent_items": [i.model_copy(update={"predicate_expr": rename(i.predicate_expr)}) for i in bp.intent_items],
+        "assumptions_ledger": [a.model_copy(update={"symbol_or_eq_ref": "root"})
+                               if set(_IDENT.findall(a.symbol_or_eq_ref)) & (dropped | set(names)) else a
+                               for a in bp.assumptions_ledger],
+    }
+    restated = ", ".join(f"{u} is {state}" for u, state in names.items())
+    return bp.model_copy(update=update), [f"steady-state residuals restate the rate laws ({restated}): solved once"]

@@ -17,6 +17,7 @@ from invar_agent.ir.provenance import (
 )
 from invar_agent.nl.model_shape import (
     complete_builder_targets,
+    fold_steady_state,
     infer_kinematic_units,
     promote_swept_quantities,
     rewrite_expression_lhs,
@@ -169,7 +170,8 @@ def normalize_blueprint(
     blueprint, unit_notes = infer_kinematic_units(blueprint)
     blueprint, sweep_notes = promote_swept_quantities(blueprint)
     blueprint, builder_notes = complete_builder_targets(blueprint)
-    ledger_notes: list[str] = shape_notes + unit_notes + sweep_notes + builder_notes
+    blueprint, steady_notes = fold_steady_state(blueprint)
+    ledger_notes: list[str] = shape_notes + unit_notes + sweep_notes + builder_notes + steady_notes
     advisories: list[str] = list(hygiene_advisories) + ledger_notes
     temporal_bindings: dict[str, tuple[str, str]] = {}
 
