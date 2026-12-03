@@ -113,3 +113,16 @@ def test_impossible_existence_claim_over_a_swept_box_is_refuted_exactly(tmp_path
 def test_attainable_existence_claim_is_never_refuted(tmp_path: Path) -> None:
     state = _run("Is there any setting with m * n > 12 for m from 1 to 4 and n from 1 to 5?", _existence_claim(12), tmp_path)
     assert state.status != "VERIFIED_FALSIFICATION", state.reason_code
+
+
+def test_builder_import_carries_every_residual_of_a_fixed_point_model() -> None:
+    from invar_agent.builder.ingestion.equation_lowerer import FormalGateError
+    from invar_agent.builder.ingestion.schemas import CanonicalResearchIR
+
+    compiled = compile_blueprint(_residual_model(), mode="research", user_prompt=_PROMPT)
+    assert compiled.ok, compiled.diagnostics
+    try:
+        imported = CanonicalResearchIR.from_sci_ir(compiled.sealed_sciir)
+    except FormalGateError:
+        return  # a typed refusal is acceptable; silently dropping a residual is not
+    assert {e.lhs_symbol for e in imported.equations} >= {"u", "v"}
