@@ -15,7 +15,12 @@ from invar_agent.ir.provenance import (
     _TEMPORAL_SCOPE,
     bind_obligation_provenance,
 )
-from invar_agent.nl.model_shape import infer_kinematic_units, promote_swept_quantities, rewrite_expression_lhs
+from invar_agent.nl.model_shape import (
+    complete_builder_targets,
+    infer_kinematic_units,
+    promote_swept_quantities,
+    rewrite_expression_lhs,
+)
 from invar_agent.nl.identifiers import is_builtin_redeclaration, remap_identifiers
 from invar_agent.nl.contracts import (
     IntentAnalysis,
@@ -163,8 +168,9 @@ def normalize_blueprint(
     blueprint, shape_notes = rewrite_expression_lhs(blueprint)
     blueprint, unit_notes = infer_kinematic_units(blueprint)
     blueprint, sweep_notes = promote_swept_quantities(blueprint)
-    advisories: list[str] = list(hygiene_advisories) + shape_notes + unit_notes + sweep_notes
-    ledger_notes: list[str] = shape_notes + unit_notes + sweep_notes
+    blueprint, builder_notes = complete_builder_targets(blueprint)
+    ledger_notes: list[str] = shape_notes + unit_notes + sweep_notes + builder_notes
+    advisories: list[str] = list(hygiene_advisories) + ledger_notes
     temporal_bindings: dict[str, tuple[str, str]] = {}
 
     # 1. NFC & strip stray `$` from units and non-claim expressions

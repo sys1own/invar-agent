@@ -7,10 +7,11 @@ from typing import get_args, get_origin
 
 import pytest
 
+from invar_agent.ir.units import parse_unit
 from invar_agent.nl import compile_blueprint, contracts
 from invar_agent.nl.identifiers import EXPRESSION_FIELDS, NAME_FIELDS, remap_identifiers
 from invar_agent.nl.normalize import pre_normalize_raw_blueprint
-from tests.fixtures.nl.golden_blueprints import TRACE2, TRACE3A, TRACE3B, asm, claim, doc, eq, sym
+from tests.fixtures.nl.golden_blueprints import TRACE2, TRACE3A, TRACE3A_PROMPT, TRACE3B, asm, claim, doc, eq, sym
 
 _MODELS = {
     "": contracts.IntentBlueprint, "symbols": contracts.IntentSymbol, "equations": contracts.IntentEquation,
@@ -212,3 +213,37 @@ def test_prompts_carry_grammar_only_never_test_vocabulary() -> None:
     for path in sorted((root / "invar_agent/nl/prompts").glob("*.txt")):
         text = path.read_text(encoding="utf-8").lower()
         assert [w for w in words if re.search(rf"\b{w}\b", text)] == [], path.name
+
+
+def _builder_with(*equations):
+    raw = copy.deepcopy(TRACE3A)
+    raw["equations"] += list(equations)
+    return raw
+
+
+def _compile_builder(raw):
+    return compile_blueprint(pre_normalize_raw_blueprint(raw), mode="builder", user_prompt=TRACE3A_PROMPT)
+
+
+def test_builder_declares_undeclared_targets_with_the_units_of_their_definition() -> None:
+    raw = _builder_with(eq("eq_second", "algebraic_explicit", "gradient_per_length", "pressure_per_bore * 2", "derived"),
+                        eq("eq_first", "algebraic_explicit", "pressure_per_bore", "delta_P / D", "derived"))
+    result = _compile_builder(raw)
+    assert result.ok, result.diagnostics
+    declared = {s.name: s for s in result.blueprint.symbols}
+    for name in ("pressure_per_bore", "gradient_per_length"):
+        assert (declared[name].role, declared[name].provenance) == ("output_metric", "derived")
+        assert parse_unit(declared[name].unit).dim == parse_unit("Pa/m").dim
+    assert {"pressure_per_bore", "gradient_per_length"} <= {e.lhs_symbol for e in result.builder_payload.equations}
+
+
+def test_builder_drops_only_unreferenced_unsupported_checks() -> None:
+    check = eq("eq_check", "monte_carlo_estimand", "worst_gap", "", "derived")
+    dropped = _compile_builder(_builder_with(check))
+    assert dropped.ok, dropped.diagnostics
+    assert "eq_check" not in {e.id for e in dropped.blueprint.equations}
+    assert any("eq_check" in a for a in dropped.advisories)
+    wanted = _builder_with(check)
+    wanted["symbols"].append(sym("worst_gap", "output_metric", "1", prov="derived"))
+    wanted["builder_overlay"]["output_ports"].append("worst_gap")
+    assert not _compile_builder(wanted).ok

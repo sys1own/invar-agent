@@ -3,13 +3,17 @@
 - a left-hand side that is an expression becomes a conservation pool, a verified constant relation or
   an implicit residual `0 = lhs - rhs`;
 - a bare kinematic partner state (`d(a)/dt = b`) without a user-given unit gets `unit(a)/unit(t)`;
-- an independent variable that was named but never declared is declared.
+- an independent variable that was named but never declared is declared;
+- in Builder mode an undeclared target of a resolvable equation becomes a derived output, and an
+  unreferenced equation written in an unsupported construct is dropped.
 """
 from __future__ import annotations
 
 from fractions import Fraction
 import re
 
+from invar_agent.ir.unit_algebra import UnitAlgebraError, _infer_expr, build_symbol_unit_map
+from invar_agent.ir.units import UnitParse
 from invar_agent.nl.contracts import IntentAssumption, IntentBlueprint, IntentEquation, IntentPool, IntentSymbol
 from invar_agent.nl.expressions import ast_to_sympy, parse_and_validate_expr
 
@@ -181,3 +185,84 @@ def promote_swept_quantities(bp: IntentBlueprint) -> tuple[IntentBlueprint, list
             notes.append(f"claim {item.id}: quantifier prefix restates {item.quantifier}")
         items.append(item)
     return bp.model_copy(update={"symbols": symbols, "intent_items": items}), notes
+
+
+_AGGREGATE_OVER = re.compile(r"\bover\s+[A-Za-z]")
+
+
+def _unsupported(eq: IntentEquation) -> bool:
+    return (eq.form == "monte_carlo_estimand" and not eq.rhs.strip()) or bool(_AGGREGATE_OVER.search(eq.rhs))
+
+
+def _references(bp: IntentBlueprint, skip: IntentEquation) -> set[str]:
+    """Every identifier that some other part of the blueprint relies on."""
+    ov = bp.builder_overlay
+    texts = [*ov.input_ports, *ov.output_ports, *ov.sweep_parameters, *ov.calibration_targets]
+    texts += [db.symbol for db in ov.dataset_bindings]
+    for leaf in ov.leaf_extensions:
+        texts += [*leaf.input_symbols, *leaf.output_names, *leaf.postconditions]
+    for e in bp.equations:
+        if e.id != skip.id:
+            texts += [e.lhs, e.rhs, e.regime_condition, e.solve_for]
+    texts += [i.predicate_expr for i in bp.intent_items]
+    texts += [f.target for f in bp.functionals]
+    for a in bp.analyses:
+        texts += [*a.states, a.parameter, a.output]
+    return set(_IDENT.findall(" ".join(texts)))
+
+
+def _drop_unsupported_checks(bp: IntentBlueprint) -> tuple[IntentBlueprint, list[str]]:
+    notes: list[str] = []
+    for eq in [e for e in bp.equations if _unsupported(e)]:
+        target = eq.lhs.strip()
+        used = _references(bp, eq)
+        if target in used or eq.id in used:
+            continue  # something depends on it: the compiler must report it
+        gone = {eq.id}
+        symbols = []
+        for s in bp.symbols:
+            if s.name == target and s.role in ("auxiliary", "output_metric") and not s.value_expr.strip():
+                gone.add(s.name)
+            else:
+                symbols.append(s)
+        notes.append(f"equation {eq.id}: unreferenced check {target} = {eq.rhs!r} uses an unsupported construct "
+                     "and was not built")
+        bp = bp.model_copy(update={
+            "symbols": symbols, "equations": [e for e in bp.equations if e.id != eq.id],
+            "assumptions_ledger": [a for a in bp.assumptions_ledger if a.symbol_or_eq_ref not in gone],
+        })
+    return bp, notes
+
+
+def complete_builder_targets(bp: IntentBlueprint) -> tuple[IntentBlueprint, list[str]]:
+    if not bp.builder_overlay.enabled:
+        return bp, []
+    bp, notes = _drop_unsupported_checks(bp)
+    changed = True
+    while changed:
+        changed = False
+        declared = {s.name: s for s in bp.symbols}
+        for eq in bp.equations:
+            target = eq.lhs.strip()
+            if eq.form != "algebraic_explicit" or target in declared or not _IDENT.fullmatch(target):
+                continue
+            value, diags = parse_and_validate_expr(
+                eq.rhs, declared_symbols=frozenset(declared), independent_var=bp.independent_var)
+            if value is None or diags:
+                continue
+            try:
+                units = build_symbol_unit_map({n: s.unit or "1" for n, s in declared.items()}, si_mode=True)
+                _, inferred = _infer_expr(value.ast, units, [])
+            except UnitAlgebraError:
+                continue  # the unit diagnostics name the real problem
+            unit = UnitParse(dim=inferred.dim, scale=Fraction(1)).canonical_si_unit()
+            symbol = IntentSymbol(
+                name=target, role="output_metric", unit=unit, value_expr="", domain_low="", domain_high="",
+                positivity="unspecified", discrete_values=[], provenance="derived",
+                description=f"defined by equation {eq.id}",
+            )
+            bp = bp.model_copy(update={"symbols": [*bp.symbols, symbol]})
+            notes.append(f"equation {eq.id}: undeclared target {target} declared as a derived output in {unit}")
+            changed = True
+            break
+    return bp, notes
