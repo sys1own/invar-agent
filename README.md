@@ -102,6 +102,8 @@ PLANNED ──_admit()──► ADMITTED ──_execute()──► EXECUTED ─�
 
 An order to construct something that the stated ranges make unreachable ("choose ...", "design ...") is refused by deterministic SMT with a minimal core; the same condition asked as an existence question is judged as a hypothesis and can be falsified. A model range the user did not state may not place a divisor parameter on zero.
 
+A time model asked for nothing specific reports its final states and derived outputs. A value defined only at the end of the horizon is read as the final value of its expression. A trajectory and a residual equation cannot be solved in one model: the compiler asks for a first-time functional or an equilibrium analysis instead. A number added to a quantity with a unit must be a declared constant, otherwise a run with a claim can end `FORMAL_EVIDENCE_UNVERIFIED`.
+
 `python scripts/canonical_digest.py <vault>/sci_ir.json` prints a digest of the compiled model without prose fields, for comparing repeated runs of one prompt.
 
 ## Native Rust Core & Solvers (`invar_agent/_native/`)

@@ -356,3 +356,43 @@ def test_a_bare_time_model_also_reports_its_derived_outputs(tmp_path: Path) -> N
     values = {q.name: q for q in state.meaningfulness_certificate.quantities}
     assert set(values) == {state_name, "T_settle"}
     assert values["T_settle"].lo <= 10.0 <= values["T_settle"].hi
+
+
+def test_a_signal_given_only_as_a_number_is_a_constant() -> None:
+    prompt = "A tank level h starts at 0.2 m and fills at the inflow rate r_in = 0.5 m/s. Report the level after 20 s."
+    document = doc(
+        "COMPUTE", "ENGINEERING_CTRL", "Tank filling.",
+        [sym("t", "independent", "s", ""), sym("h", "state", "m", "0.2"), sym("r_in", "input_signal", "m/s", "0.5")],
+        [eq("eq_h", "ode", "d(h)/dt", "r_in")],
+        items=[claim("q1", "REQUESTED_QUANTITY", "h_end", "Report the level after 20 s")],
+        functionals=[_functional("h_end", "final", "h")], ledger=[], indep="t", lo="0", hi="20",
+    )
+    compiled = compile_blueprint(pre_normalize_raw_blueprint(document), mode="research", user_prompt=prompt)
+    assert compiled.ok, compiled.diagnostics
+    assert [s.role for s in compiled.blueprint.symbols if s.name == "r_in"] == ["constant"]
+
+
+@pytest.mark.serial
+@pytest.mark.parametrize("asked", [True, False])
+def test_a_search_for_a_declared_placeholder_runs_and_horizon_end_definitions_are_final_values(asked: bool, tmp_path: Path) -> None:
+    prompt = "A pond level w obeys d(w)/dt = -r*w with w(0) = 3 m, over 8 s. Find the least r in [0.05, 1.0] 1/s for which w at 8 s is at most 1 m."
+    document = doc(
+        "COMPUTE", "ENGINEERING_CTRL", "Pond drain.",
+        [sym("t", "independent", "s", ""), sym("w", "state", "m", "3"), sym("r", "parameter", "1/s", "", "0.05", "1.0"),
+         sym("w_end", "output_metric", "m", ""), sym("r_least", "output_metric", "1/s", "")],
+        [eq("eq_w", "ode", "d(w)/dt", "-r * w"), eq("eq_end", "algebraic_explicit", "w_end", "w", regime="t == 8")],
+        items=[claim("c1", "HYPOTHESIS_CLAIM", "w_end <= 1", "w at 8 s is at most 1 m", "forall_domain", "none", "m"),
+               claim("d1", "OPERATING_DOMAIN", "0.05 <= r and r <= 1.0", "r in [0.05, 1.0] 1/s"),
+               claim("q1", "REQUESTED_QUANTITY", "r_least", "Find the least r")],
+        functionals=[], ledger=[], indep="t", lo="0", hi="8",
+    )
+    document["analyses"] = [{"id": "an_1", "kind": "min_satisfying", "states": [], "parameter": "r", "output": "r_least"}]
+    if not asked:  # the sought value has no symbol or request of its own: the condition itself is marked as the boundary
+        document["symbols"] = [s for s in document["symbols"] if s["name"] != "r_least"]
+        del document["intent_items"][2]
+        document["intent_items"][0].update(role="REQUESTED_QUANTITY", quantifier="boundary_threshold")
+    state = _run(prompt, document, tmp_path)
+    assert state.reason_code == "BOUNDARY_BRACKET_NOT_CERTIFIED", state.reason_code
+    reason = state.meaningfulness_certificate.failure_reason
+    low, high = (float(v) for v in reason.split("[", 1)[1].split("]", 1)[0].split(","))
+    assert low <= math.log(3.0) / 8.0 <= high

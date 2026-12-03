@@ -874,28 +874,51 @@ def normalize_blueprint(
     literals = {e.lhs.strip(): e.rhs.strip() for e in equations
                 if e.form == "algebraic_explicit" and _covers_horizon(e.regime_condition, blueprint) and defining.count(e.lhs.strip()) == 1
                 and re.fullmatch(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?", e.rhs.strip())}
+    mentioned = " ".join([*(f"{e.lhs} {e.solve_for}" for e in equations), *(f.state_name for f in blueprint.families)])
     for index, s in enumerate(symbols):
         value = literals.get(s.name, "")
+        if (not value and s.role in ("input_signal", "auxiliary") and not blueprint.builder_overlay.enabled  # else a port
+                and re.fullmatch(r"[-+]?\d+(?:\.\d+)?", s.value_expr.strip()) and not re.search(rf"\b{re.escape(s.name)}\b", mentioned)):
+            value = s.value_expr.strip()  # a signal given only as a number
         if s.role in ("input_signal", "auxiliary", "parameter", "constant") and value and s.value_expr.strip() in ("", value):
             symbols[index] = s.model_copy(update={"role": "constant", "value_expr": value})
             equations = [e for e in equations if e.lhs.strip() != s.name]
             ledger_notes.append(f"literal_definition_is_constant:{s.name}")
 
+    # `X_end = f  [t == horizon end]` defines nothing at other times: it is the final value of f.
+    for e in [e for e in equations if _is_horizon_end(e.regime_condition, blueprint)]:
+        name = e.lhs.strip()
+        used = " ".join(f"{o.rhs} {o.regime_condition}" for o in equations if o is not e)
+        if (e.form != "algebraic_explicit" or [o.lhs.strip() for o in equations].count(name) != 1
+                or not any(s.name == name and s.role in ("auxiliary", "output_metric") for s in symbols)
+                or re.search(rf"\b{re.escape(name)}\b", used)):
+            continue
+        equations = [o for o in equations if o is not e]
+        symbols = [s for s in symbols if s.name != name]
+        if name not in {f.id for f in functionals}:
+            functionals.append(IntentFunctional(id=name, op="final", target=e.rhs.strip(), window_low="", window_high=""))
+        ledger_notes.append(f"horizon_end_definition_is_final_value:{name}")
+
     # A smallest/largest-value search whose output names the sought value itself runs on the condition
     # quoted inside that request, else on the only condition of the whole request.
     for index, an in enumerate(analyses_out):
         declared = {s.name for s in symbols} | {f.id for f in functionals}
-        if an.kind not in ("min_satisfying", "max_satisfying") or an.output in declared:
+        placeholder = {s.name for s in symbols if s.name == an.output and s.role in ("auxiliary", "output_metric")
+                       and not s.value_expr.strip() and an.output not in {e.lhs.strip() for e in equations}}
+        if an.kind not in ("min_satisfying", "max_satisfying") or an.output in declared - placeholder:
             continue
+        declared -= placeholder
         asks = [i for i in new_items if i.role == "REQUESTED_QUANTITY" and i.predicate_expr.strip() == an.output]
         levels = [(i, m.group(1)) for i in new_items if i.role in ("HYPOTHESIS_CLAIM", "REQUESTED_QUANTITY") and i.source_quote
                   and (m := re.match(r"\s*([A-Za-z]\w*)\s*(?:<=|>=|<|>)", i.predicate_expr)) and m.group(1) in declared]
         quoted = [pair for pair in levels if any(pair[0].source_quote in a.source_quote for a in asks)]
-        levels = quoted or levels
-        if not asks or len(levels) != 1:
+        # With no separate ask for the output, only a condition already marked as the sought boundary qualifies.
+        levels = quoted or levels if asks else [p for p in levels if (p[0].role, p[0].quantifier) == ("REQUESTED_QUANTITY", "boundary_threshold")]
+        if len(levels) != 1:
             continue
         level, target = levels[0]
         analyses_out[index] = an.model_copy(update={"output": target})
+        symbols = [s for s in symbols if s.name not in placeholder]
         new_items = [i.model_copy(update={"role": "REQUESTED_QUANTITY", "quantifier": "boundary_threshold"}) if i is level else i
                      for i in new_items if i not in asks]
         ledger_notes.append(f"search_level_bound:{an.id}->{target}")
@@ -1214,6 +1237,14 @@ def _covers_horizon(guard: str, blueprint: IntentBlueprint) -> bool:
         if gap < 0 if lower else gap > 0:
             return False
     return True
+
+
+def _is_horizon_end(guard: str, blueprint: IntentBlueprint) -> bool:
+    m = re.fullmatch(r"(\w+)\s*==\s*(\d+(?:\.\d+)?)", guard.strip())
+    try:
+        return m is not None and m.group(1) == blueprint.independent_var.strip() and float(m.group(2)) == float(blueprint.horizon_high)
+    except ValueError:
+        return False
 
 
 def pre_normalize_raw_blueprint(raw: dict[str, Any]) -> dict[str, Any]:
