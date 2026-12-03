@@ -18,6 +18,7 @@ from . import meaningfulness as m
 from .accretion import code_hash
 from .default_verification import _SAFE_DIV_SRC, UnsupportedVerification, _equivalent, _expression, _point_value, _normalize_guarded_divisions
 from .epistemic import ExecutionEvidence
+from .equilibrium import encode_residual
 from .evolution import _SymbolicKernel
 from .falsification import WitnessEvaluation, _claim_margin
 
@@ -738,8 +739,7 @@ def _fixed(oracle):
                 raise UnsupportedVerification("NEWTON_CENTER_OUTSIDE_OMEGA")
         else: raise UnsupportedVerification("NEWTON_CENTER_NOT_CONVERGED")
         point = {**oracle.base,**controls,**dict(zip(states,map(float,z)))}
-        expressions = [_expression(e.subs({symbols[s]:v for s,v in controls.items()})) for e in residuals]
-        encoded = [m._json(m._csel(m._parse(e))) for e in expressions]
+        encoded = [encode_residual(e.subs({symbols[s]:v for s,v in controls.items()})) for e in residuals]
         radius = min(1e-3*max(1,max(abs(z))),*(min(x-graph.omega[s][0],graph.omega[s][1]-x)/2 for s,x in zip(states,z)))
         if radius <= 0: raise UnsupportedVerification("ROOT_NEIGHBORHOOD_UNBOUND")
         report = json.loads(_native.py_certify_krawczyk_fixed_point(encoded,list(z),radius))
@@ -785,6 +785,7 @@ def _fixed(oracle):
     oracle.formal["krawczyk"] = report
     if not fidelity.passed: return _evidence(oracle,point,purity,fidelity)
     parameters = graph.mechanism_parameters
+    if not parameters: raise UnsupportedVerification("FIXED_POINT_FOUNDATION_ORACLE_UNBOUND")
     alg_subs = {symbols[name]: sp.sympify(e.expression, locals=symbols) for name, e in algebraic_readouts.items()}
     for _ in range(len(alg_subs)):
         alg_subs = {k: v.subs(alg_subs, simultaneous=True) for k, v in alg_subs.items()}

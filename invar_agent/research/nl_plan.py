@@ -6,9 +6,8 @@ import inspect
 from typing import Any, Callable, Optional
 
 from invar_agent.ir.diagnostics import LoweringError
-from invar_agent.nl.contracts import IntentBlueprint
 from invar_agent.nl.frontend import FrontendResult, NLCaller, project_blueprint_once, run_frontend
-from invar_agent.research.fidelity import compute_equilibrium_analytics
+from invar_agent.research.equilibrium import analyze_equilibria
 from invar_agent.research.plan_errors import FormalizationError
 from invar_agent.research.sciir_blueprint import sciir_to_research_blueprint
 from invar_agent.research.sealed_plan import finalize_sealed_blueprint
@@ -52,45 +51,6 @@ def _smt_refusal_outcome(
         "nl_report": {**nl_report, "smt_status": "UNSAT", "smt_contradiction": core_labels,
                       "smt_unsat_core": core_labels, "smt_unsat_core_items": core_items},
     }
-
-
-def _compute_analyses_if_requested(blueprint: IntentBlueprint, analyses: tuple[dict[str, Any], ...]) -> dict[str, Any]:
-    if not analyses:
-        return {}
-    rhs_by_state: dict[str, str] = {}
-    for eq in blueprint.equations:
-        if eq.form == "ode" and eq.lhs.startswith("d(") and ")/" in eq.lhs:
-            st = eq.lhs[2 : eq.lhs.index(")")]
-            rhs_by_state[st] = eq.rhs
-    params: dict[str, float] = {}
-    init_guess: dict[str, float] = {}
-    for s in blueprint.symbols:
-        if s.value_expr.strip():
-            try:
-                v = float(s.value_expr)
-                if s.role == "state":
-                    init_guess[s.name] = v
-                elif s.role in ("parameter", "constant"):
-                    params[s.name] = v
-            except ValueError:
-                pass
-    results: dict[str, Any] = {}
-    for an in analyses:
-        states = list(an.get("states") or [])
-        if states and all(st in rhs_by_state for st in states):
-            try:
-                sens_p = [an["parameter"]] if an.get("parameter") else []
-                res = compute_equilibrium_analytics(
-                    states,
-                    rhs_by_state,
-                    params,
-                    {st: init_guess.get(st, 1.0) for st in states},
-                    sensitivity_params=sens_p,
-                )
-                results[str(an.get("id") or "analysis")] = res
-            except Exception as exc:
-                results[str(an.get("id") or "analysis")] = {"error": str(exc)}
-    return results
 
 
 async def plan_with_nl_frontend(
@@ -222,7 +182,7 @@ async def plan_with_nl_frontend(
         sciir_bp_dict["shbt_federation_enabled"] = True
         sciir_bp_dict["shbt_evidence_markdown"] = shbt_res.evidence_markdown
 
-    analyses_res = await asyncio.to_thread(_compute_analyses_if_requested, bp, cres.analyses)
+    analyses_res = await asyncio.to_thread(analyze_equilibria, sealed.ir, cres.analyses)
 
     finalized = await finalize_sealed_blueprint(
         sealed=sealed, sciir_bp_dict=sciir_bp_dict, question=question, feasibility=feas,

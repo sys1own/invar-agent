@@ -16,6 +16,7 @@ from invar_agent.ir.forcing import apply_forcing, forcing_grid, merge_segment_re
 
 from .claims import ComputationCertificate, ComputedQuantity, seal_computation_certificate
 from .epistemic import incomplete_certificate
+from .equilibrium import equilibrium_summary
 from .kernel_purity import instrument_purity
 from .level_set import search_level_set
 from .query_algebra import QueryEvaluationError, eval_temporal_query, run_coarse_spatial_companion
@@ -144,6 +145,20 @@ def _query_quantities(runner: _TraceRunner, sci: Mapping[str, Any]) -> list[Comp
     return out
 
 
+def _equilibrium_quantities(sci: Mapping[str, Any], result: Mapping[str, Any]) -> list[ComputedQuantity]:
+    units = {s["name"]: s["dimension"].get("unit_label") or "1" for s in sci.get("symbols", [])}
+    out = []
+    for index, record in enumerate(result["equilibria"]):
+        summary = equilibrium_summary(result, index)
+        for name, root in record["values"].items():
+            out.append(ComputedQuantity(
+                name=f"{name}[equilibrium {index + 1}]", expression=summary, unit=units.get(name, "1"),
+                value=root["value"], lo=root["lo"], hi=root["hi"], epsilon_total=(root["hi"] - root["lo"]) / 2,
+                method="FIXED_POINT_KRAWCZYK",
+            ))
+    return out
+
+
 def _unverified(state: Any, reason: str, detail: str, diagnostics: Mapping[str, Any] | None = None) -> None:
     state.status = state.epistemic_verdict = "INCONCLUSIVE_UNVERIFIED"
     state.reason_code = reason
@@ -166,7 +181,16 @@ def seal_claimless_run(state: Any, planner_result: Mapping[str, Any], bridge: An
             _unverified(state, "BOUNDARY_BRACKET_NOT_CERTIFIED",
                         f"{summary['status']} p* in [{summary['p_lo']}, {summary['p_hi']}] for {summary['parameter']}", found)
             return
-        quantities = _query_quantities(runner, sci) if runner is not None else _telemetry_quantities(state)
+        steady = planner_result.get("equilibrium_analytics") or {}
+        if steady and not steady.get("equilibria"):
+            _unverified(state, steady.get("error", "NO_CERTIFIED_EQUILIBRIUM"), steady.get("detail", ""),
+                        {"equilibrium": dict(steady)})
+            return
+        quantities = _equilibrium_quantities(sci, steady) if steady else []
+        if runner is not None:
+            quantities += _query_quantities(runner, sci)
+        elif sci.get("archetype") != "FIXED_POINT":  # a fixed-point kernel trace holds residuals, not values
+            quantities += _telemetry_quantities(state)
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
         _unverified(state, getattr(exc, "code", "QUERY_EXECUTION_UNVERIFIED"), str(exc)[:300])
         return

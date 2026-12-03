@@ -708,12 +708,24 @@ def emit_python_kernel_from_sciir(
     else:
         for lname, lrhs in let_exprs:
             lines.append(f"    {lname} = {lrhs}")
+        writes = []
         for eq in ir.dynamics_or_residuals:
             rhs = _render_expr_to_python(eq.expr, sym_names)
             tgt = next((s for s in symbols_sorted if s.name == eq.target), None)
             if tgt is not None and tgt.role != SlotRole.CONTROL_PARAM:
-                lines.append(f"    {tgt.name} = {rhs}")
-                lines.append(f"    buf.data[{slot_idx_map[tgt.name]}] = {tgt.name}")
+                # Residuals and map images are all evaluated at the same point before any slot changes.
+                simultaneous = eq.semantics is not None and eq.semantics.value in ("RESIDUAL", "MAP")
+                value = f"_next_{tgt.name}" if simultaneous else rhs
+                if simultaneous:
+                    lines.append(f"    {value} = {rhs}")
+                writes.append((tgt.name, value, simultaneous))
+                if not simultaneous:
+                    lines.append(f"    {tgt.name} = {rhs}")
+                    lines.append(f"    buf.data[{slot_idx_map[tgt.name]}] = {tgt.name}")
+        for name, value, simultaneous in writes:
+            if simultaneous:
+                lines.append(f"    {name} = {value}")
+                lines.append(f"    buf.data[{slot_idx_map[name]}] = {name}")
 
     # 3. Emit derived observables (with first-class TRAJECTORY_MAX / TRAJECTORY_MIN / TRAJECTORY_FINAL)
     for obs in ir.observables:

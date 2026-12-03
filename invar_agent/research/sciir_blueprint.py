@@ -379,6 +379,9 @@ def sciir_to_research_blueprint(
         steps = max(20, min(4000, int(getattr(ir.config, "sample_points", 200) or 200)))
         dt = span / steps
 
+    if ir.archetype.value == "FIXED_POINT":
+        steps = 1  # the kernel evaluates residuals once; iterating them as a map has no meaning
+
     if horizon_override is not None and ir.archetype.value == "ODE_PDE":
         span = max(1e-6, float(horizon_override[1]) - float(horizon_override[0]))
         steps = max(20, min(4096, int(min_steps or steps)))

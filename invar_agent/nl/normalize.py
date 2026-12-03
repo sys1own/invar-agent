@@ -173,7 +173,8 @@ def normalize_blueprint(
         pos = s.positivity
         # Derived output_metric symbols are computed by equations, never independent input domains;
         # LLM-guessed output ranges in domain_low/domain_high would falsely make claims tautological.
-        if s.role == "output_metric":
+        solved = any(e.solve_for == s.name for e in blueprint.equations)
+        if s.role == "output_metric" and not solved:  # the box of a solved unknown is part of the problem
             d_lo = ""
             d_hi = ""
         # Real LLMs frequently express non-negativity as domain_low="0", domain_high="".

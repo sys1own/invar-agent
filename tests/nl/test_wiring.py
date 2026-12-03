@@ -27,6 +27,8 @@ ALLOWLIST_UNREACHABLE: Set[str] = {
     "invar_agent.builder._sandbox",
     # Test-exercised verification oracles
     "invar_agent.research.differential_check",
+    # Model fidelity checker: a safety check deliberately kept although no production path calls it yet
+    "invar_agent.research.fidelity",
     "invar_agent.compiler",
     "invar_agent.compiler.hole_verifier",
     # Package root / CLI runner
