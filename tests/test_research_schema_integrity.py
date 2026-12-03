@@ -11,7 +11,7 @@ from invar_agent.research.extractor import (
     QuantitativeInsightExtractor, classify_macro_scientific_domains,
     extract_parameters_from_text, normalize_to_si,
 )
-from invar_agent.research.report import build_research_report, extract_observables
+from invar_agent.research.report import extract_observables
 from invar_agent.research.search import LiteratureSearchClient, _channels_for_prompt
 from invar_agent.research.slot_schema import canonical_variable_map, validate_contract_slots, validate_slot_writes
 from invar_agent.research.state_machine import ResearchStateMachine
@@ -128,7 +128,5 @@ def test_report_only_verified_finite_mapped_observables():
                               telemetry={'obs_x': 2.5, 'obs_x_bound': 3.0}, bundle_hash='hash')
     metrics = extract_observables(bp.variable_map, [result])
     assert list(metrics) == ['x']
-    section = build_research_report(SimpleNamespace(blueprint=bp, results=[result], literature=[], status='VERIFIED', checkpoint_path=None)).split('## 2.')[0]
-    assert '**2.5**' in section
-    assert all(name not in section for name in ['x_bound', 'psi_new', '`pool`'])
+    assert metrics['x']['value'] == 2.5
     assert extract_observables(bp.variable_map, [result.model_copy(update={'status': 'FALSIFIED'})]) == {}

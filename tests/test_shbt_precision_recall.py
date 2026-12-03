@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import pytest
 
-from invar_agent.research.feasibility import evaluate_research_feasibility
 from invar_agent.research.shbt_federation import resolve_shbt_solvability
 
 SHOULD_ACTIVATE_PROMPTS = [
@@ -142,22 +141,6 @@ def test_shbt_high_recall_on_10_frontier_prompts():
     assert hits["T-R13_enclave_lanr_swarm"] is True
     assert hits["R2-N8a_ccz4_tmsv_ford_roman"] is True
     assert sum(hits.values()) >= 9, f"SHBT recall too low ({sum(hits.values())}/10): {hits}"
-
-
-@pytest.mark.asyncio
-async def test_shbt_never_overrides_refused_impossible():
-    """ARCH-011 hard invariant: even when SHBT activates, REFUSED_IMPOSSIBLE is preserved."""
-    async def _refuse(_q: str) -> str:
-        return (
-            '{"verdict": "REFUSED_IMPOSSIBLE", '
-            '"rationale": "Direct physical contradiction: violates Second Law / closed-system Landauer bound.", '
-            '"violated_boundary": "Second Law / Landauer contradiction"}'
-        )
-
-    for idx in (0, 2, 3):
-        _name, prompt = SHOULD_ACTIVATE_PROMPTS[idx]
-        feas = await evaluate_research_feasibility(prompt, llm_complete=_refuse, use_llm=True)
-        assert feas.verdict.value == "REFUSED_IMPOSSIBLE"
 
 
 ROUND4_ORDER_INDEPENDENT_CASES = [

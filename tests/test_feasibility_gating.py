@@ -131,28 +131,7 @@ def test_run_refusal_response_has_started_false(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_heuristic_is_advisory_when_llm_configured():
     """When an LLM is configured, regex heuristics must NOT short-circuit quantitative prompts."""
-    from invar_agent.research.feasibility import evaluate_research_feasibility
     from invar_agent.research.plan import plan_research
-
-    seen_prompts = []
-
-    async def fake_llm(prompt: str) -> str:
-        seen_prompts.append(prompt)
-        return (
-            '{"verdict": "OPTIMAL_DIRECT", '
-            '"rationale": "Formalizable claim to be checked by Z3/SMT.", '
-            '"violated_boundary": null, "reformulation": null}'
-        )
-
-    assessment = await evaluate_research_feasibility(
-        "closed-loop mechanical flywheel with COP = 1.25",
-        llm_complete=fake_llm,
-        use_llm=True,
-    )
-    assert len(seen_prompts) == 1
-    assert "ADVISORY HEURISTIC PRE-CHECK" in seen_prompts[0]
-    assert assessment.assessed_by == "llm"
-    assert assessment.verdict is FeasibilityVerdict.OPTIMAL_DIRECT
 
     class _ReachedLLM(Exception):
         pass

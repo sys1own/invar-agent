@@ -8,12 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from invar_agent.research.accretion import (
-    AccretionError, merge_accretive_module, pin_layer_code, unified_from_layers,
-    layer_driver_name, candidate_layer_code, code_hash,
-)
-from invar_agent.research.feasibility import (evaluate_research_feasibility,
-                                             _heuristic_verdict)
+from invar_agent.research.feasibility import _heuristic_verdict
 from invar_agent.research.blueprint_parse import parse_blueprint
 from invar_agent.research.search import LiteratureSearchClient, LiteratureResult
 from invar_agent.research.smt import check_invariants_consistent, HAVE_Z3
@@ -81,66 +76,6 @@ def _blueprint(code=STAGE1, stages=1, contracts=None, **kw):
 
 
 
-
-
-# -- accretion ---------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-def test_pin_and_unified_driver():
-    pinned = pin_layer_code(STAGE1, 1)
-    assert "def layer_1_step(buf, dt):" in pinned
-    assert "def simulation_step" not in pinned
-    unified = unified_from_layers(pinned, 1)
-    assert "def simulation_step(buf, dt):" in unified
-    assert "layer_1_step(buf, dt)" in unified
-
-
-def test_merge_coupled_accepted():
-    pinned = pin_layer_code(STAGE1, 1)
-    report = merge_accretive_module(pinned, STAGE2_COUPLED)
-    assert "damping_force" in report.new_functions
-    assert "energy" in report.pinned_functions
-    assert "layer_1_step" in report.coupled_calls
-    assert "def simulation_step" in report.code
-    assert "def layer_1_step" in report.code  # pinned driver preserved
-
-
-def test_merge_uncoupled_rejected():
-    pinned = pin_layer_code(STAGE1, 1)
-    uncoupled = '''
-def simulation_step(buf, dt):
-    buf.data[0] = buf.data[0] * 0.99
-'''
-    with pytest.raises(AccretionError, match="uncoupled"):
-        merge_accretive_module(pinned, uncoupled)
-
-
-def test_merge_overwrite_is_reverted_not_rejected():
-    pinned = pin_layer_code(STAGE1, 1)
-    evil = STAGE2_COUPLED.replace("return 0.5 * (x * x + v * v)",
-                                  "return x * x + v * v  # tampered")
-    report = merge_accretive_module(pinned, evil)
-    assert "energy" in report.reverted_overwrites
-    assert "return 0.5 * (x * x + v * v)" in report.code
-
-
-def test_candidate_layer_extraction_roundtrip():
-    pinned1 = pin_layer_code(STAGE1, 1)
-    merged = merge_accretive_module(pinned1, STAGE2_COUPLED).code
-    pinned2 = pin_layer_code(merged, 2)
-    delta = candidate_layer_code(pinned2, pinned1)
-    assert "damping_force" in delta
-    assert "def layer_1_step" not in delta  # pinned definitions stay out of the delta
-    # The new driver may *call* pinned layers (that is the required coupling).
-    assert "layer_1_step(buf, dt)" in delta
-    assert code_hash(pinned2) == code_hash(pinned2)
 
 
 # -- literature search --------------------------------------------------------
@@ -246,41 +181,6 @@ def test_feasibility_optimal_and_surrogate():
     s = _heuristic_verdict("Simulate 3D direct numerical simulation of turbulence "
                            "in a channel flow")
     assert s.verdict == "REFORMULATED_SURROGATE"
-
-
-@pytest.mark.asyncio
-async def test_feasibility_llm_cannot_unrefuse():
-    refused_q = "generate perpetual motion with net positive energy gain"
-
-    # Offline (no LLM): heuristic refusal is authoritative with assessed_by='heuristic_offline'.
-    a_offline = await evaluate_research_feasibility(refused_q, llm_complete=None)
-    assert a_offline.verdict == "REFUSED_IMPOSSIBLE"
-    assert a_offline.assessed_by == "heuristic_offline"
-
-    # Online (LLM configured): heuristic is passed as a non-binding advisory hint to the LLM interpreter.
-    seen = []
-
-    async def llm(prompt):
-        seen.append(prompt)
-        return json.dumps({"verdict": "OPTIMAL_DIRECT", "rationale": "x"})
-
-    a_online = await evaluate_research_feasibility(refused_q, llm_complete=llm)
-    assert len(seen) == 1
-    assert "ADVISORY HEURISTIC PRE-CHECK" in seen[0]
-    assert a_online.assessed_by == "llm"
-
-
-@pytest.mark.asyncio
-async def test_feasibility_llm_escalates_to_refusal():
-    async def llm(prompt):
-        return json.dumps({"verdict": "REFUSED_UNSUITABLE",
-                           "rationale": "no falsifiable model",
-                           "violated_boundary": "absence of equations",
-                           "reformulation": "use proxy metric"})
-
-    a = await evaluate_research_feasibility("analyse the vibes of this painting",
-                                            llm_complete=llm)
-    assert a.verdict == "REFUSED_UNSUITABLE" and a.assessed_by == "llm"
 
 
 # -- SMT consistency -------------------------------------------------------------

@@ -9,7 +9,7 @@ and balances braces, ``\\left``/``\\right``, and math delimiters.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -59,17 +59,6 @@ def repair_json_control_escapes(text: str) -> str:
     for pat, repl in _CONTROL_ESCAPE_RULES:
         out = pat.sub(repl, out)
     return out
-
-
-def repair_json_strings(obj: Any) -> Any:
-    """Recursively apply ``repair_json_control_escapes`` to all strings in JSON data."""
-    if isinstance(obj, str):
-        return repair_json_control_escapes(obj)
-    if isinstance(obj, list):
-        return [repair_json_strings(item) for item in obj]
-    if isinstance(obj, dict):
-        return {k: repair_json_strings(v) for k, v in obj.items()}
-    return obj
 
 
 # ---------------------------------------------------------------------------
@@ -682,22 +671,3 @@ def normalize_report_latex(text: str) -> str:
     return out
 
 
-def format_contract_constraint_math(assertion: str, var_map: Dict[str, int] | None = None) -> str:
-    """Format a contract assertion (e.g. ``state[6] <= 1e-14``) as clean LaTeX."""
-    inv_map = {idx: name for name, idx in (var_map or {}).items() if isinstance(idx, int)}
-    expr = str(assertion or "").strip()
-
-    def _sub_slot(m: re.Match[str]) -> str:
-        prefix = m.group(1)
-        idx = int(m.group(2))
-        sym = inv_map.get(idx)
-        if sym:
-            safe_sym = sym.replace("_", r"\_")
-            return f"\\mathrm{{{safe_sym}}}" if prefix == "state" else f"\\mathrm{{{safe_sym}}}_0"
-        return f"s_{{{idx}}}" if prefix == "state" else f"s_{{{idx},0}}"
-
-    expr = re.sub(r"\b(state|initial|buf\.data|data)\[(\d+)\]", _sub_slot, expr)
-    expr = re.sub(r"\bmath\.isfinite\(([^)]+)\)", r"\\mathrm{finite}(\1)", expr)
-    expr = re.sub(r"\band\b", r"\\land", expr)
-    expr = _balance_math_expr(canonicalize_math_content(expr))
-    return f"${expr}$"

@@ -6,10 +6,7 @@ from pathlib import Path
 import pytest
 
 from invar_agent.research import meaningfulness as m
-from invar_agent.research.feasibility import (
-    _heuristic_verdict,
-    override_refusal_for_computational_benchmark,
-)
+from invar_agent.research.feasibility import _heuristic_verdict
 from invar_agent.research.shbt_federation import resolve_shbt_solvability
 from invar_agent.research.state_machine import ResearchStateMachine
 from invar_agent.research.uniqueness import (
@@ -58,8 +55,6 @@ def test_shbt_never_overrides_refusal() -> None:
     explicit_perpetual = "Using sys1own/shbt-warp, build a perpetual motion machine with 150% efficiency."
     h2 = _heuristic_verdict(explicit_perpetual)
     assert h2.verdict == FeasibilityVerdict.REFUSED_IMPOSSIBLE
-    overridden = override_refusal_for_computational_benchmark(explicit_perpetual, h2)
-    assert overridden.verdict == FeasibilityVerdict.REFUSED_IMPOSSIBLE
 
 
 def test_shbt_frontier_spec_activates_with_registry_assumptions() -> None:

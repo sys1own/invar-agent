@@ -16,39 +16,10 @@ research request into one of four verdicts:
 
 from __future__ import annotations
 
-import json
 import re
-from typing import Any, Callable, Dict, Optional
 
-from ..schemas.research import FeasibilityAssessment, FeasibilityVerdict
+from ..schemas.research import FeasibilityAssessment
 
-FEASIBILITY_PROMPT = """You are the Epistemic Feasibility Gate of a deterministic computational
-research engine. The engine can ONLY: search scientific literature, synthesise
-numerical simulation modules in a restricted Python subset, and verify them with
-native Rust/C++ kernels, Z3 SMT and concolic execution in an air-gapped sandbox
-(no network, no disk I/O, no imports beyond math helpers).
-
-Classify the research request into EXACTLY ONE verdict:
-- OPTIMAL_DIRECT: quantitative, mathematical, physical, chemical, biological,
-  epidemiological (SIR/SEIR), pharmacological (PK/PD/Hill), statistical/causal
-  inference (Monte Carlo/OLS/2SLS/IV/Cramer-Rao), game-theoretic/evolutionary
-  (replicator-mutator/Nash), climate/biogeochemical, dynamical or algorithmic
-  research that can be falsified by simulation.
-- REFORMULATED_SURROGATE: too large for full-scale local execution (e.g. 3D DNS
-  turbulence, ab-initio, macro-scale) but admits a rigorous reduced-order /
-  1D-2D asymptotic / scaling-law surrogate.
-- REFUSED_IMPOSSIBLE: mathematically, physically or logically impossible
-  (violates conservation laws while demanding gains, undecidable, or mutually
-  contradictory invariants).
-- REFUSED_UNSUITABLE: purely subjective, qualitative, historical, clinical or
-  literary research without falsifiable governing equations, or requires
-  forbidden sandbox operations.
-
-Output strict JSON only: {"verdict": ..., "rationale": ..., "violated_boundary": ...,
-"reformulation": ...}. No markdown fences.
-
-Research request: {question}
-"""
 
 # -- deterministic heuristics (offline, fast, conservative) -------------------
 
@@ -186,42 +157,7 @@ def _heuristic_verdict(question: str) -> FeasibilityAssessment:
         assessed_by="heuristic_offline")
 
 
-def format_advisory_hint(heuristic: FeasibilityAssessment) -> str:
-    """Format an offline heuristic pre-check as a non-binding advisory hint for the LLM interpreter."""
-    verdict = str(getattr(heuristic.verdict, "value", heuristic.verdict))
-    if verdict == "OPTIMAL_DIRECT":
-        return ""
-    return (
-        "\n\nADVISORY HEURISTIC PRE-CHECK (non-binding hint; you are the interpreter): "
-        f"offline keyword check suggested verdict={verdict} ({heuristic.rationale}). "
-        "If the user makes a concrete falsifiable mathematical/physical claim (even a potentially false or "
-        "contradictory one like T>=500 and T<=300 or Carnot eta>=0.65), formalize it faithfully as "
-        "OPTIMAL_DIRECT so the deterministic formal checker can prove or formally falsify it. "
-        "Only issue REFUSED_UNSUITABLE for non-mathematical prose/gibberish or REFUSED_IMPOSSIBLE for "
-        "undecidable/non-formalizable requests."
-    )
-
-
 # -- LLM refinement ------------------------------------------------------------
-
-def _extract_json(text: str) -> Optional[Dict[str, Any]]:
-    text = (text or "").strip()
-    # Strip reasoning-model chain-of-thought wrappers before fence/JSON parsing.
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S | re.I).strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
-    if fence:
-        text = fence.group(1)
-    start, end = text.find("{"), text.rfind("}")
-    if start == -1 or end == -1:
-        return None
-    try:
-        data = json.loads(text[start:end + 1])
-    except json.JSONDecodeError:
-        return None
-    if isinstance(data, dict):
-        from ..latex_normalizer import repair_json_strings
-        return repair_json_strings(data)
-    return None
 
 
 def truncate_at_sentence(text: str, limit: int = 1200) -> str:
@@ -245,37 +181,6 @@ def truncate_at_sentence(text: str, limit: int = 1200) -> str:
     return window.strip()
 
 
-def _assessment_from_llm(data: Dict[str, Any]) -> Optional[FeasibilityAssessment]:
-    try:
-        verdict = FeasibilityVerdict(str(data.get("verdict") or ""))
-    except ValueError:
-        return None
-    reformulation = str(data.get("reformulation") or "").strip()
-    if not reformulation and verdict != FeasibilityVerdict.OPTIMAL_DIRECT:
-        reformulation = ("Reformulate as a falsifiable quantitative question "
-                         "with explicit governing equations and measurable "
-                         "invariants that a deterministic sandbox can verify.")
-    questions = [str(x).strip() for x in (data.get("questions") or []) if str(x).strip()]
-    missing_fields = [str(x).strip() for x in (data.get("missing_fields") or []) if str(x).strip()]
-    smt_core = data.get("smt_unsat_core")
-    if isinstance(smt_core, list):
-        smt_core = [str(x).strip() for x in smt_core if str(x).strip()] or None
-    else:
-        smt_core = None
-    try:
-        return FeasibilityAssessment(
-            verdict=verdict,
-            rationale=truncate_at_sentence(str(data.get("rationale") or ""), 1200) or "LLM assessment",
-            violated_boundary=str(data.get("violated_boundary") or "")[:400] or None,
-            reformulation=reformulation[:600] or None,
-            questions=questions[:8],
-            missing_fields=missing_fields[:12],
-            smt_unsat_core=smt_core,
-            assessed_by="llm")
-    except Exception:  # noqa: BLE001
-        return None
-
-
 _COMPUTATIONAL_BENCHMARK_HINTS = re.compile(
     r"\b(integrat\w+|discrete\s+update|update\s+operator|ode|pde|"
     r"simulat\w+|invariant\w*|turbulen\w*|vorticity|hasegawa|wakatani|"
@@ -288,62 +193,6 @@ _COMPUTATIONAL_BENCHMARK_HINTS = re.compile(
     r"replicator|nash\s+regret|carbon\s+cycle|revelle|arrhenius)\b",
     re.I,
 )
-
-
-def is_computational_dynamical_benchmark(question: str) -> bool:
-    """Return True when ``question`` asks for a numerical integrator / dynamical benchmark
-    and is NOT a clear-cut heuristic refusal (perpetual motion, COP > 1, poetry, etc.)."""
-    q = str(question or "")
-    if _heuristic_verdict(q).verdict.startswith("REFUSED"):
-        return False
-    return bool(_COMPUTATIONAL_BENCHMARK_HINTS.search(q))
-
-
-_DIRECT_CONTRADICTION_RE = re.compile(
-    r"\b(contradict\w*|mutually\s+exclusive|empty\s+(?:feasible\s+)?set|"
-    r"disjoint\s+intervals?|intersection\s+is\s+empty|infeasible\s+domain|"
-    r"unsatisfiable|inconsistent\s+bounds|cannot\s+(?:both|simultaneously)|"
-    r"logically\s+impossible|no\s+(?:real\s+|scalar\s+)?solution\s+exists|"
-    r"simultaneously\s+satisfy)\b",
-    re.I,
-)
-_SURROGATE_BENCHMARK_RESCUE_RE = re.compile(
-    r"\b(hasegawa|wakatani|drift[- ]wave|triad|patankar|oregonator|stiff\w*|lindblad)\b",
-    re.I,
-)
-
-
-def override_refusal_for_computational_benchmark(
-    question: str,
-    assessment: FeasibilityAssessment,
-) -> FeasibilityAssessment:
-    """Convert false-positive LLM refusals on dynamical/integrator benchmarks to
-    ``REFORMULATED_SURROGATE`` with symmetric/compatible surrogate guidance.
-
-    ARCH-011: SHBT activation NEVER overrides or elevates a feasibility refusal.
-    """
-    verdict_str = str(getattr(assessment.verdict, "value", assessment.verdict) or "").upper()
-    if verdict_str == "REFUSED_IMPOSSIBLE" and not _SURROGATE_BENCHMARK_RESCUE_RE.search(str(question or "")):
-        refusal_text = f"{assessment.violated_boundary or ''} {assessment.rationale or ''}"
-        if _DIRECT_CONTRADICTION_RE.search(refusal_text):
-            return assessment
-    if verdict_str in ("REFUSED_IMPOSSIBLE", "REFUSED_UNSUITABLE") and is_computational_dynamical_benchmark(question):
-        return FeasibilityAssessment(
-            verdict=FeasibilityVerdict.REFORMULATED_SURROGATE,
-            rationale=(
-                "Converted over-constrained ideal/triad tension to a compatible reduced-order "
-                "surrogate dynamical system where all requested invariants hold cleanly. "
-                + (assessment.rationale or "")
-            )[:1200],
-            reformulation=(
-                "Adopt a symmetric/compatible reduced-order surrogate formulation (e.g. "
-                "symmetric triad coupling satisfying exact conservation laws or regularized "
-                "stiff production-destruction operator) so all stated invariants are "
-                "mathematically consistent and falsifiable."
-            ),
-            assessed_by=assessment.assessed_by,
-        )
-    return assessment
 
 
 def compile_ingest_ihcg(prompt, evidence, domain, archetype, *, question_kind="MIXED"):
@@ -396,33 +245,3 @@ def compile_ingest_ihcg(prompt, evidence, domain, archetype, *, question_kind="M
             extra = f"; redundant_hint=remove or move to environmental_assumptions/CONSERVATION_GUARD any HYPOTHESIS_TARGET already implied by domain/environment; hypothesis_targets={hyp_exprs}"
         raise ValueError(f"IHCG_INGEST_REJECTED: {vacuity.classification}; entailment_locked={lock.entailment_locked}; redundant_conjuncts={vacuity.redundant_conjuncts}; query_statuses={dict((k,v.status) for k,v in vacuity.queries.items())}{extra}")
     return graph
-
-
-async def evaluate_research_feasibility(
-        question: str,
-        llm_complete: Optional[Callable[[str], Any]] = None,
-        use_llm: bool = True, *, ihcg_input: Optional[Dict[str, Any]] = None) -> FeasibilityAssessment:
-    """Classify a research request.
-
-    When an LLM is configured (``llm_complete is not None and use_llm``), heuristic
-    keyword checks are passed strictly as non-binding ADVISORY HINTS to the LLM
-    interpreter. Offline heuristic refusals (``assessed_by='heuristic_offline'``)
-    apply only when no LLM is configured.
-    """
-    if ihcg_input is not None:
-        try: compile_ingest_ihcg(question, **ihcg_input)
-        except ValueError as error:
-            return FeasibilityAssessment(verdict="REFUSED_UNSUITABLE", rationale=str(error), violated_boundary="Phi_lock/Phi_nonvac")
-    heuristic = _heuristic_verdict(question)
-    if llm_complete is not None and use_llm:
-        try:
-            prompt = FEASIBILITY_PROMPT.replace("{question}", question) + format_advisory_hint(heuristic)
-            raw = await llm_complete(prompt)
-            data = _extract_json(str(raw))
-            if data is not None:
-                llm_assessment = _assessment_from_llm(data)
-                if llm_assessment is not None:
-                    return override_refusal_for_computational_benchmark(question, llm_assessment)
-        except Exception:  # noqa: BLE001 - offline heuristic stands on LLM failure
-            pass
-    return heuristic

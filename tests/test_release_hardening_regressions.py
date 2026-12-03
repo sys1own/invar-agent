@@ -6,27 +6,9 @@ import pytest
 
 from invar_agent.research import meaningfulness as m
 from invar_agent.research.epistemic import formal_contracts
-from invar_agent.research.feasibility import override_refusal_for_computational_benchmark
 from invar_agent.research.ihcg_normalization import normalize_ihcg_evidence
 from invar_agent.research.blueprint_parse import parse_blueprint
 from invar_agent.schemas.research import FeasibilityAssessment, FeasibilityVerdict
-
-
-def test_direct_contradiction_refusal_is_not_overridden_to_surrogate():
-    question = (
-        "Formulate a thermal equilibrium model with a single positive scalar temperature T "
-        "satisfying both T >= 500.0 K and T <= 300.0 K simultaneously under standard "
-        "thermodynamic conservation laws."
-    )
-    assessment = FeasibilityAssessment(
-        verdict=FeasibilityVerdict.REFUSED_IMPOSSIBLE,
-        rationale="A single scalar temperature cannot simultaneously satisfy T >= 500 K and T <= 300 K; the feasible set is the empty set.",
-        violated_boundary="mutually exclusive inequality bounds",
-    )
-    res = override_refusal_for_computational_benchmark(question, assessment)
-    assert res.verdict == FeasibilityVerdict.REFUSED_IMPOSSIBLE
-
-
 
 
 def test_normalize_ihcg_evidence_lossless_math_syntax():
@@ -867,13 +849,3 @@ async def test_fixed_point_null_ablation_symbolic_cancellation_certifies_rps_equ
     assert st.meaningfulness_certificate.significance_audit.method == "FIXED_POINT_KRAWCZYK_HURWITZ"
     assert st.meaningfulness_certificate.significance_audit.certified_lower_margin > 0.0
     assert st.meaningfulness_certificate.purity_audit.enforcement_ratio == 0.0
-
-
-
-
-
-
-
-
-
-

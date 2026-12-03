@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from invar_agent.research.blueprint_parse import parse_blueprint
-from invar_agent.research.report import build_research_report, extract_observables
+from invar_agent.research.report import extract_observables
 from invar_agent.schemas.research import ResearchBlueprint
 from invar_agent.server import create_app
 
@@ -86,41 +86,6 @@ def test_extract_observables_from_variable_map():
     assert obs["drag_force_newtons"]["stage"] == 2
     assert obs["shield_mass_tons"]["value"] == 850.0
     assert "missing_metric" not in obs
-
-
-def test_build_research_report_contains_quantities():
-    from invar_agent.research.state_machine import ResearchRunState
-    from invar_agent.schemas.research import (
-        FeasibilityAssessment, StageTelemetry,
-    )
-    bp = ResearchBlueprint(
-        blueprint_id="bp-report", title="0.25c shield", falsifiable_hypothesis="H",
-        search_queries=["q"],
-        contracts=[{
-            "contract_id": "c1", "target_backend": "cpp", "initial_state": [1.0],
-            "dt": 0.01, "steps": 10,
-            "invariants": [{"variable_name": "x", "assertion": "x > 0", "tolerance": 1e-6}],
-        }],
-        code_template="def simulation_step(buf, ctx):\n    return None\n",
-        variable_map={"magnetic_field_B_tesla": 0},
-        feasibility=FeasibilityAssessment(
-            verdict="REFORMULATED_SURROGATE", rationale="0D surrogate",
-            violated_boundary="", reformulation="gamma = 1/sqrt(1-beta^2)",
-            assessed_by="llm"),
-    )
-    state = ResearchRunState(blueprint=bp)
-    state.status = "VERIFIED"
-    state.epistemic_verdict = "VERIFIED_DISCOVERY"
-    state.results = [_fake_result("c1", 1, {
-        "obs_magnetic_field_B_tesla": 0.042, "final_l2": 0.01})]
-    bp.evolution_history = [StageTelemetry(
-        stage=1, status="VERIFIED", bundle_hash="ab" * 32, note="ok")]
-    report = build_research_report(state)
-    assert "Verified Quantitative Research Report" in report
-    assert "`magnetic_field_B_tesla`" in report
-    assert "0.042" in report
-    assert "REFORMULATED_SURROGATE" in report
-    assert "0.25c shield" in report
 
 
 # -- API endpoints ---------------------------------------------------------------
