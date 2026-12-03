@@ -22,7 +22,7 @@ class NLStageRoute:
 
 
 _DEFAULTS: dict[str, tuple[Tier, int, float, bool]] = {
-    "nl_stage1": (Tier.REASONING, 8192, 0.2, True),
+    "nl_stage1": (Tier.REASONING, 8192, 0.0, True),
     "nl_stage2": (Tier.REASONING, 8192, 0.0, True),
     "nl_stage2_reask": (Tier.REASONING, 8192, 0.0, True),
     "nl_repair_1": (Tier.REASONING, 1536, 0.0, True),
@@ -41,6 +41,7 @@ def resolve_nl_stage_route(
     tier, max_tokens, temperature, disable_thinking = base
 
     # Config overrides under `nl_routing.<stage>`
+    has_think_override = False
     if config_overrides and isinstance(config_overrides.get(stage), Mapping):
         ov = config_overrides[stage]
         if "tier" in ov:
@@ -51,6 +52,7 @@ def resolve_nl_stage_route(
             temperature = float(ov["temperature"])
         if "disable_thinking" in ov:
             disable_thinking = bool(ov["disable_thinking"])
+            has_think_override = True
 
     # Environment overrides: INVAR_NL_MAX_TOKENS_<STAGE> & INVAR_NL_STAGE1_THINKING
     env_tok = os.environ.get(f"INVAR_NL_MAX_TOKENS_{stage.upper()}")
@@ -63,7 +65,7 @@ def resolve_nl_stage_route(
             disable_thinking = False
         elif env_think in ("0", "false", "no", "off"):
             disable_thinking = True
-        elif provider.lower() == "deepseek":
+        elif not has_think_override and provider.lower() == "deepseek":
             disable_thinking = True
 
     return NLStageRoute(

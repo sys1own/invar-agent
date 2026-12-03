@@ -3,94 +3,54 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import re
 from typing import Any, Callable, Optional
 
-from invar_agent.research.sciir_blueprint import sciir_to_research_blueprint
 from invar_agent.nl.contracts import IntentBlueprint
-from invar_agent.nl.frontend import FrontendResult, NLCaller, run_frontend
-from invar_agent.research.claims import (
-    ClaimRecord,
-    ClaimRole,
-    ClaimSet,
-    Relation,
-    SpanRef,
-    detect_contradiction,
-)
+from invar_agent.nl.frontend import FrontendResult, NLCaller, project_blueprint_once, run_frontend
 from invar_agent.research.fidelity import compute_equilibrium_analytics
 from invar_agent.research.plan_errors import FormalizationError
+from invar_agent.research.sciir_blueprint import sciir_to_research_blueprint
 from invar_agent.research.sealed_plan import finalize_sealed_blueprint
 from invar_agent.research.shbt_federation import resolve_shbt_solvability
+from invar_agent.research.smt import BlueprintSMTResult, check_blueprint_feasibility_smt
 from invar_agent.schemas.research import FeasibilityAssessment, FeasibilityVerdict
 
-_SIMPLE_CLAIM_RE = re.compile(
-    r"^\s*([A-Za-z][A-Za-z0-9_]*)\s*(<=|>=|<|>|==)\s*([+\-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?)\s*$"
-)
-_REL_MAP = {
-    "<=": Relation.LE,
-    "<": Relation.LT,
-    ">=": Relation.GE,
-    ">": Relation.GT,
-    "==": Relation.EQ,
-}
-_ROLE_MAP = {
-    "HYPOTHESIS_CLAIM": ClaimRole.HYPOTHESIS,
-    "OPERATING_DOMAIN": ClaimRole.OPERATING_DOMAIN,
-    "SIMULATION_CONFIG": ClaimRole.SIMULATION_SETTING,
-    "DEFINITIONAL_IDENTITY": ClaimRole.OPERATING_DOMAIN,
-    "REQUESTED_QUANTITY": ClaimRole.REQUESTED_QUANTITY,
-    "BUILDER_SOFTWARE_REQUIREMENT": ClaimRole.REQUESTED_QUANTITY,
-}
 
-
-def _build_claim_set(blueprint: IntentBlueprint, prompt: str) -> ClaimSet:
-    records: list[ClaimRecord] = []
-    for idx, item in enumerate(blueprint.intent_items, start=1):
-        role = _ROLE_MAP.get(item.role, ClaimRole.REQUESTED_QUANTITY)
-        m = _SIMPLE_CLAIM_RE.match(item.predicate_expr)
-        sym = m.group(1) if m else ""
-        rel = _REL_MAP[m.group(2)] if m else Relation.NONE
-        val = m.group(3) if m else None
-        q = item.source_quote or item.predicate_expr
-        pos = prompt.find(q) if q else -1
-        start = max(0, pos)
-        end = start + max(1, len(q))
-        records.append(
-            ClaimRecord(
-                id=f"c{idx}",
-                role=role,
-                modality="REQUIREMENT" if item.role in ("OPERATING_DOMAIN", "ASSUMPTION") else "CLAIM",
-                subject=sym or item.id,
-                symbol=sym or None,
-                relation=rel,
-                value=val,
-                unit=item.unit or None,
-                span=SpanRef(start=start, end=end, quote=q[:200] or item.id),
-            )
-        )
-    qk_str = (
-        blueprint.question_kind
-        if blueprint.question_kind in ("POLAR", "EXISTENTIAL", "UNIVERSAL", "COMPUTE", "DESIGN", "MIXED")
-        else "MIXED"
-    )
-    return ClaimSet(
-        question_kind=qk_str,  # type: ignore[arg-type]
-        records=records,
-    )
-
-
-def _make_feasibility(verdict_str: str, summary: str, clarification: tuple[str, ...] = ()) -> FeasibilityAssessment:
+def _make_feasibility(
+    verdict_str: str, summary: str, clarification: tuple[str, ...] = (), *,
+    assessed_by: str = "llm", smt_unsat_core: list[str] | None = None,
+    smt_unsat_core_items: list[dict[str, Any]] | None = None,
+    smt_status: str | None = None, advisories: list[str] | None = None,
+) -> FeasibilityAssessment:
     try:
         v = FeasibilityVerdict(verdict_str)
     except ValueError:
         v = FeasibilityVerdict.OPTIMAL_DIRECT
     return FeasibilityAssessment(
-        verdict=v,
-        rationale=summary or verdict_str,
+        verdict=v, rationale=summary or verdict_str,
         violated_boundary=summary if verdict_str.startswith("REFUSED") else None,
-        questions=list(clarification),
-        assessed_by="llm",
+        questions=list(clarification), assessed_by=assessed_by,  # type: ignore[arg-type]
+        smt_unsat_core=smt_unsat_core, smt_unsat_core_items=list(smt_unsat_core_items or []),
+        smt_status=smt_status, advisories=list(advisories or []),
     )
+
+
+def _smt_refusal_outcome(
+    smt_res: BlueprintSMTResult, rationale: str, clarification: tuple[str, ...],
+    nl_report: dict[str, Any], *, advisories: list[str] | None = None,
+) -> dict[str, Any]:
+    core_labels = [it["source_quote"] for it in smt_res.core_items] or list(smt_res.core_ids)
+    core_items = [dict(it) for it in smt_res.core_items]
+    feas = _make_feasibility(
+        "REFUSED_IMPOSSIBLE", rationale, clarification, assessed_by="deterministic_smt",
+        smt_unsat_core=core_labels, smt_unsat_core_items=core_items,
+        smt_status="UNSAT", advisories=advisories,
+    )
+    return {
+        "feasibility": feas, "blueprint": None, "source": "llm_nl_v2",
+        "nl_report": {**nl_report, "smt_status": "UNSAT", "smt_contradiction": core_labels,
+                      "smt_unsat_core": core_labels, "smt_unsat_core_items": core_items},
+    }
 
 
 def _compute_analyses_if_requested(blueprint: IntentBlueprint, analyses: tuple[dict[str, Any], ...]) -> dict[str, Any]:
@@ -166,103 +126,106 @@ async def plan_with_nl_frontend(
             pass
 
     fe: FrontendResult = await run_frontend(
-        question,
-        mode="research",
-        llm_caller=nl_caller,
-        evidence_bundle=extra_context,
-        literature=literature,
-        progress_cb=_sync_progress,
+        question, mode="research", llm_caller=nl_caller, evidence_bundle=extra_context,
+        literature=literature, assume_feasible=assume_feasible, progress_cb=_sync_progress,
     )
     nl_report = fe.to_report_dict()
+    blocked_advisories: list[str] = []
+    smt_status_final: str | None = None
+
+    # Pillar 3 (§4.2–4.4): verify REFUSED_IMPOSSIBLE with deterministic SMT BEFORE early return
+    if fe.early_verdict == "REFUSED_IMPOSSIBLE" and not assume_feasible:
+        cand_bp = fe.compile_result.blueprint if (fe.compile_result and fe.compile_result.blueprint) else None
+        if cand_bp is None:
+            cand_bp = await project_blueprint_once(question, mode="research", llm_caller=nl_caller, derivation=fe.stage1_markdown)
+        orig_reason = fe.refusal_reason or (cand_bp.problem_summary if cand_bp else "") or "REFUSED_IMPOSSIBLE"
+        if cand_bp is None:
+            feas = _make_feasibility("REFUSED_IMPOSSIBLE", orig_reason, fe.clarification_questions, assessed_by="llm", smt_status="NOT_APPLICABLE")
+            return {"feasibility": feas, "blueprint": None, "source": "llm_nl_v2", "nl_report": {**nl_report, "smt_status": "NOT_APPLICABLE"}}
+        smt_res = await asyncio.to_thread(check_blueprint_feasibility_smt, cand_bp, question)
+        if smt_res.status == "UNSAT":
+            return _smt_refusal_outcome(smt_res, orig_reason, fe.clarification_questions, nl_report)
+        if smt_res.status == "SAT" and smt_res.exact:
+            blocked_advisories.append(f"LLM_IMPOSSIBILITY_NOT_REPRODUCED: {orig_reason}")
+            smt_status_final = "SAT_EXACT"
+            if cand_bp.equations or cand_bp.families:
+                fe = await run_frontend(
+                    question, mode="research", llm_caller=nl_caller, evidence_bundle=extra_context,
+                    literature=literature, assume_feasible=True, initial_blueprint=cand_bp,
+                    initial_derivation=fe.stage1_markdown, progress_cb=_sync_progress,
+                )
+            else:
+                note = "Deterministic SMT proved constraints satisfiable; formalize full governing equations."
+                fe = await run_frontend(
+                    question, mode="research", llm_caller=nl_caller,
+                    evidence_bundle=(f"{extra_context}\n\n{note}" if extra_context.strip() else note),
+                    literature=literature, skip_stage1=True, assume_feasible=True,
+                    initial_derivation=fe.stage1_markdown, progress_cb=_sync_progress,
+                )
+            nl_report = {**fe.to_report_dict(), "blocked_refusal": True, "smt_status": smt_status_final, "advisories": list(fe.advisories) + blocked_advisories}
+            if fe.early_verdict is not None or not fe.ok or fe.compile_result is None or fe.compile_result.sealed_sciir is None or fe.compile_result.blueprint is None:
+                raise FormalizationError([{
+                    "attempt": fe.compile_repair_count + 1, "ok": False, "error_type": "NLBlockedRefusalUncompilableError",
+                    "code": "LLM_IMPOSSIBILITY_NOT_REPRODUCED",
+                    "error": f"LLM_IMPOSSIBILITY_NOT_REPRODUCED: refusal blocked by exact SMT but no compilable blueprint was produced ({orig_reason})",
+                    "diagnostics": [d.model_dump(mode="json") for d in fe.diagnostics],
+                    "advisories": blocked_advisories, "nl_report": nl_report,
+                }])
+        else:
+            s_code = "NOT_APPLICABLE" if smt_res.status == "NOT_APPLICABLE" else "SMT_UNKNOWN"
+            feas = _make_feasibility("REFUSED_IMPOSSIBLE", orig_reason, fe.clarification_questions, assessed_by="llm", smt_status=s_code)
+            return {"feasibility": feas, "blueprint": None, "source": "llm_nl_v2", "nl_report": {**nl_report, "smt_status": s_code}}
 
     # Early refusal or clarification from Stage 1 / Stage 2 / Repair
     if fe.early_verdict is not None:
-        feas = _make_feasibility(
-            fe.early_verdict,
-            fe.refusal_reason or (fe.compile_result.blueprint.problem_summary if fe.compile_result and fe.compile_result.blueprint else fe.early_verdict),
-            fe.clarification_questions,
-        )
-        return {
-            "feasibility": feas,
-            "blueprint": None,
-            "source": "llm_nl_v2",
-            "nl_report": nl_report,
-        }
+        feas = _make_feasibility(fe.early_verdict, fe.refusal_reason or (fe.compile_result.blueprint.problem_summary if fe.compile_result and fe.compile_result.blueprint else fe.early_verdict), fe.clarification_questions)
+        return {"feasibility": feas, "blueprint": None, "source": "llm_nl_v2", "nl_report": nl_report}
 
     if not fe.ok or fe.compile_result is None or fe.compile_result.sealed_sciir is None or fe.compile_result.blueprint is None:
         raise FormalizationError([{
-            "attempt": fe.compile_repair_count + 1,
-            "ok": False,
-            "error_type": "NLFrontendUnresolvedError",
-            "code": fe.reason_code.value,
-            "error": f"{fe.reason_code.value}: NL compiler could not lower request cleanly",
-            "diagnostics": [d.model_dump(mode="json") for d in fe.diagnostics],
-            "nl_report": nl_report,
+            "attempt": fe.compile_repair_count + 1, "ok": False, "error_type": "NLFrontendUnresolvedError",
+            "code": fe.reason_code.value, "error": f"{fe.reason_code.value}: NL compiler could not lower request cleanly",
+            "diagnostics": [d.model_dump(mode="json") for d in fe.diagnostics], "nl_report": nl_report,
         }])
 
-    cres = fe.compile_result
-    bp = cres.blueprint
-    sealed = cres.sealed_sciir
+    cres, bp, sealed = fe.compile_result, fe.compile_result.blueprint, fe.compile_result.sealed_sciir
 
-    # SMT contradiction check on ClaimSet (Section 3.4: UNSAT overrides model verdict)
-    claim_set = _build_claim_set(bp, question)
-    contradiction, _adv = await asyncio.to_thread(detect_contradiction, claim_set)
-    if contradiction is not None and not assume_feasible:
-        feas = _make_feasibility(
-            "REFUSED_IMPOSSIBLE",
-            f"Contradictory constraints detected by SMT: {contradiction}",
-        )
-        return {
-            "feasibility": feas,
-            "blueprint": None,
-            "source": "llm_nl_v2",
-            "nl_report": {**nl_report, "smt_contradiction": contradiction},
-        }
+    # SMT contradiction check on compiled blueprint (Section 4: UNSAT overrides model verdict)
+    if not assume_feasible:
+        smt_res = await asyncio.to_thread(check_blueprint_feasibility_smt, bp, question)
+        smt_status_final = smt_status_final or smt_res.status
+        if smt_res.status == "UNSAT":
+            core_labels = [it["source_quote"] for it in smt_res.core_items] or list(smt_res.core_ids)
+            return _smt_refusal_outcome(smt_res, f"Contradictory constraints detected by SMT: {', '.join(core_labels)}", (), nl_report, advisories=blocked_advisories)
 
-    feas = _make_feasibility(bp.feasibility_verdict, bp.problem_summary)
+    feas = _make_feasibility(bp.feasibility_verdict, bp.problem_summary, smt_status=smt_status_final, advisories=blocked_advisories)
 
     # Unchanged SHBT gate evaluated strictly AFTER compilation (Section 3.4, G8)
     shbt_res = resolve_shbt_solvability(question)
     sciir_bp_dict = await asyncio.to_thread(
-        sciir_to_research_blueprint,
-        sealed,
-        user_prompt=question,
-        title=bp.problem_summary[:120],
-        question_kind=bp.question_kind,
-        horizon_override=cres.horizon_override,
-        min_steps=cres.min_steps,
+        sciir_to_research_blueprint, sealed, user_prompt=question, title=bp.problem_summary[:120],
+        question_kind=bp.question_kind, horizon_override=cres.horizon_override, min_steps=cres.min_steps,
     )
     if shbt_res.should_activate:
         sciir_bp_dict["shbt_federation_enabled"] = True
         sciir_bp_dict["shbt_evidence_markdown"] = shbt_res.evidence_markdown
 
-    # Optional equilibrium/Jacobian/sensitivity analytics
     analyses_res = await asyncio.to_thread(_compute_analyses_if_requested, bp, cres.analyses)
 
     finalized = await finalize_sealed_blueprint(
-        sealed=sealed,
-        sciir_bp_dict=sciir_bp_dict,
-        question=question,
-        feasibility=feas,
-        source="llm_nl_v2",
-        parse_blueprint_fn=parse_fn,
+        sealed=sealed, sciir_bp_dict=sciir_bp_dict, question=question, feasibility=feas,
+        source="llm_nl_v2", parse_blueprint_fn=parse_fn,
         extra_result={
-            "nl_report": nl_report,
-            "intent_blueprint_jcs": cres.blueprint_jcs,
-            "compile_repair_count": fe.compile_repair_count,
-            "equilibrium_analytics": analyses_res,
+            "nl_report": nl_report, "intent_blueprint_jcs": cres.blueprint_jcs,
+            "compile_repair_count": fe.compile_repair_count, "equilibrium_analytics": analyses_res,
             "sci_ir": sealed.ir.model_dump(mode="json"),
         },
     )
     if finalized is None:
         raise FormalizationError([{
-            "attempt": fe.compile_repair_count + 1,
-            "ok": False,
-            "error_type": "NLPreflightFailedError",
-            "code": "NL_FRONTEND_UNRESOLVED",
-            "error": "NL_FRONTEND_UNRESOLVED: compiled SciIR failed blueprint preflight",
-            "diagnostics": [d.model_dump(mode="json") for d in fe.diagnostics],
-            "nl_report": nl_report,
+            "attempt": fe.compile_repair_count + 1, "ok": False, "error_type": "NLPreflightFailedError",
+            "code": "NL_FRONTEND_UNRESOLVED", "error": "NL_FRONTEND_UNRESOLVED: compiled SciIR failed blueprint preflight",
+            "diagnostics": [d.model_dump(mode="json") for d in fe.diagnostics], "nl_report": nl_report,
         }])
 
     return finalized

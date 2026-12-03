@@ -51,6 +51,7 @@ def compile_blueprint(
     mode: Literal["research", "builder"],
     user_prompt: str,
     locked_symbols: frozenset[str] = frozenset(),
+    assume_feasible: bool = False,
 ) -> CompileResult:
     """Run Line 1 -> Passes 1/3/4/5 -> Line 2 + Claim Lock -> Pass 2/6/7 deterministically.
 
@@ -83,13 +84,16 @@ def compile_blueprint(
         # any clarification_needed notes as non-blocking advisories (falling back to
         # NEEDS_CLARIFICATION in frontend.py if compilation fails).
         if bp.feasibility_verdict in ("REFUSED_IMPOSSIBLE", "REFUSED_UNSUITABLE"):
-            return CompileResult(
-                ok=True,
-                mode=mode,
-                blueprint=bp,
-                early_verdict=bp.feasibility_verdict,
-                clarification_questions=tuple(bp.clarification_needed[:3]),
-            )
+            if assume_feasible and bp.feasibility_verdict == "REFUSED_IMPOSSIBLE":
+                bp = bp.model_copy(update={"feasibility_verdict": "OPTIMAL_DIRECT"})
+            else:
+                return CompileResult(
+                    ok=True,
+                    mode=mode,
+                    blueprint=bp,
+                    early_verdict=bp.feasibility_verdict,
+                    clarification_questions=tuple(bp.clarification_needed[:3]),
+                )
         # A model whose user-supplied inputs have no value (the data the user pointed at was never
         # provided) is genuinely incomplete: the clarification stands instead of being promoted.
         unbound_user_inputs = [

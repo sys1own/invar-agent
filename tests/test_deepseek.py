@@ -277,3 +277,125 @@ def test_api_config_validates_all_providers(client, monkeypatch):
     data = resp.json()
     assert data["key_validated"] is True
     assert data["tier_models"]["fast"] == "gemini-3.8-flash"
+
+
+# ---------------------------------------------------------------------------
+# Pillar 4 / §5.1: DeepSeek sampling forwarding + NL stage request body mocks
+# ---------------------------------------------------------------------------
+
+def test_deepseek_nl_stages_sampling_thinking_off_vs_on(monkeypatch):
+    from invar_agent.llm.nl_routing import resolve_nl_stage_route
+    from invar_agent.llm.structured import call_structured_llm
+
+    stages = ("nl_stage1", "nl_stage2", "nl_stage2_reask", "nl_repair_1", "nl_repair_2")
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False}
+
+    # 1. Thinking disabled (default for all 5 stages): temperature=0.0, top_p=1.0, extra_body thinking disabled, no seed
+    for stage in stages:
+        route = resolve_nl_stage_route(stage, provider="deepseek")
+        assert route.temperature == 0.0
+        assert route.disable_thinking is True
+
+        captured_calls = []
+
+        class _StageCompletions:
+            def create(self, **kwargs):
+                captured_calls.append(kwargs)
+                msg = "Derivation markdown" if stage == "nl_stage1" else '{"ok": true}'
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=msg), finish_reason="stop")],
+                    usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+                )
+
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_StageCompletions()))
+        ds = DeepSeekChatClient(tier=route.tier, api_key="sk-test", client=fake_client)
+        res = call_structured_llm(
+            stage=stage,
+            messages=[{"role": "system", "content": "json schema"}, {"role": "user", "content": "hi"}],
+            schema=None if stage == "nl_stage1" else schema,
+            provider="deepseek",
+            api_key="sk-test",
+            injected_client=ds,
+        )
+        assert res.ok
+        assert len(captured_calls) == 1
+        call = captured_calls[0]
+        assert call["temperature"] == 0.0
+        assert call["top_p"] == 1.0
+        assert call["extra_body"] == {"thinking": {"type": "disabled"}}
+        assert "seed" not in call
+
+    # 2. Thinking enabled: no temperature, no top_p, no seed
+    for stage in stages:
+        captured_calls = []
+
+        class _ThinkCompletions:
+            def create(self, **kwargs):
+                captured_calls.append(kwargs)
+                msg = "Derivation markdown" if stage == "nl_stage1" else '{"ok": true}'
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=msg), finish_reason="stop")],
+                    usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+                )
+
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_ThinkCompletions()))
+        ds = DeepSeekChatClient(tier=Tier.REASONING, api_key="sk-test", client=fake_client)
+        res = call_structured_llm(
+            stage=stage,
+            messages=[{"role": "system", "content": "json schema"}, {"role": "user", "content": "hi"}],
+            schema=None if stage == "nl_stage1" else schema,
+            provider="deepseek",
+            api_key="sk-test",
+            routing_overrides={stage: {"disable_thinking": False}},
+            injected_client=ds,
+        )
+        assert res.ok
+        call = captured_calls[0]
+        assert "temperature" not in call
+        assert "top_p" not in call
+        assert "seed" not in call
+        assert "extra_body" not in call
+
+
+def test_chat_client_conditional_capabilities_seed_and_strip_on_400():
+    from invar_agent.llm.clients import ChatLLMClient, _STRIPPED_OPTIONAL_PARAMS
+
+    _STRIPPED_OPTIONAL_PARAMS.clear()
+    seen_payloads = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append((request.url.host, body))
+        if len(seen_payloads) == 2 and "temperature" in body:
+            return httpx.Response(400, json={"error": {"message": "Unsupported parameter: temperature"}})
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+        })
+
+    transport = httpx.MockTransport(handler)
+    # DeepSeek with thinking enabled -> omits temperature/top_p/seed
+    ds_http = ChatLLMClient("deepseek", "deepseek-v4-pro", api_key="sk-ds", transport=transport)
+    ds_http.generate([{"role": "user", "content": "hi"}], temperature=0.0, extra_payload={"seed": 42})
+    assert "temperature" not in seen_payloads[0][1]
+    assert "top_p" not in seen_payloads[0][1]
+    assert "seed" not in seen_payloads[0][1]
+
+    # DeepSeek with thinking disabled -> sends temperature & top_p, never seed; strips on 400 fallback
+    ds_http.generate(
+        [{"role": "user", "content": "hi"}],
+        temperature=0.0,
+        extra_payload={"extra_body": {"thinking": {"type": "disabled"}}, "seed": 42},
+    )
+    assert seen_payloads[1][1]["temperature"] == 0.0
+    assert seen_payloads[1][1]["top_p"] == 1.0
+    assert "seed" not in seen_payloads[1][1]
+    assert "temperature" not in seen_payloads[2][1]
+    assert "top_p" not in seen_payloads[2][1]
+
+    # OpenAI accepts fixed seed
+    oa_http = ChatLLMClient("openai", "gpt-5.4-mini", api_key="sk-oa", transport=transport)
+    oa_http.generate([{"role": "user", "content": "hi"}], temperature=0.0, extra_payload={"seed": 7})
+    assert seen_payloads[3][1]["seed"] == 7
+    assert seen_payloads[3][1]["temperature"] == 0.0
+

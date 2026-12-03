@@ -10,6 +10,8 @@ from fastapi.testclient import TestClient
 
 from invar_agent.builder.uast_models import BuilderProfile
 
+pytestmark = pytest.mark.xdist_group("builder_api_sse")
+
 
 PAPER = r'''\begin{equation}\dot{x}=-k*x\end{equation}
 \begin{equation}x >= 0\end{equation}

@@ -58,14 +58,6 @@ def classify_obligation_evidence(prompt: str, evidence: dict, *, question_kind: 
         evidence["claimless"] = True
 
 
-def _quote_tokens(text):
-    if not isinstance(text, str):
-        return []
-    operators = {"≥": ">=", "≤": "<=", "≠": "!=", "−": "-"}
-    return [(operators.get(match[0], match[0]), match.start(), match.end()) for match in re.finditer(
-        r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?|[^\W\d]\w*|>=|<=|==|!=|\*\*|\S", text)]
-
-
 def attach_formal_evidence(blueprint, *, question_kind="MIXED"):
     """Bind existing evidence or extract new, literal claims from the research prompt.
 

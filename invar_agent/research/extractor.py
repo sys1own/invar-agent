@@ -1900,28 +1900,6 @@ def _constant_to_parameter(key: str, raw: Any, source: str) -> Optional[Extracte
                               confidence=0.8)
 
 
-def merge_evidence(base: Optional[StructuredResearchEvidence],
-                   extra: Optional[StructuredResearchEvidence]) -> Optional[StructuredResearchEvidence]:
-    """Union of two evidence objects (``base`` wins on parameter conflicts)."""
-    if base is None:
-        return extra
-    if extra is None:
-        return base
-    params = dict(extra.parameters)
-    params.update(base.parameters)
-    eq_keys = {(e.lhs, e.rhs_latex) for e in base.equations}
-    equations = list(base.equations) + [e for e in extra.equations
-                                        if (e.lhs, e.rhs_latex) not in eq_keys]
-    b_names = {b.name for b in base.benchmarks}
-    benchmarks = list(base.benchmarks) + [b for b in extra.benchmarks if b.name not in b_names]
-    merged = base.model_copy(update={
-        "domains": list(dict.fromkeys(list(base.domains) + list(extra.domains))),
-        "equations": equations, "parameters": params, "benchmarks": benchmarks,
-        "suggested_invariants": list(dict.fromkeys(
-            list(base.suggested_invariants) + list(extra.suggested_invariants)))})
-    return merged.model_copy(update={"summary_markdown_table": render_evidence_table(merged)})
-
-
 def evidence_si_constants(evidence: Optional[StructuredResearchEvidence]) -> Dict[str, float]:
     """``{name: si_value}`` for ``ResearchBlueprint.extracted_constants``."""
     if evidence is None:

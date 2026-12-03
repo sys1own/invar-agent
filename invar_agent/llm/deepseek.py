@@ -6,8 +6,9 @@ Completions API (``https://api.deepseek.com``) and routes every call through
 ``deepseek-flash`` and the REASONING tier on ``deepseek-v4-pro``.
 
 DeepSeek thinking mode rejects sampling parameters, so ``temperature`` /
-``top_p`` are intentionally never sent — only ``model``, ``messages`` and
-``max_tokens``.
+``top_p`` are omitted when thinking is active and forwarded when thinking is
+explicitly disabled (``thinking=False`` or builder transport). ``seed`` is never
+sent to DeepSeek.
 """
 from __future__ import annotations
 
@@ -130,26 +131,47 @@ class DeepSeekChatClient:
 
     def generate(self, messages: List[Dict[str, str]], temperature: float = 0.2,
                  max_tokens: int = 4096, thinking: Optional[bool] = None,
-                 json_object: bool = False, *, extra_payload: Optional[Dict[str, Any]] = None) -> str:
+                 json_object: bool = False, *, top_p: Optional[float] = None,
+                 extra_payload: Optional[Dict[str, Any]] = None) -> str:
         """Multi-turn chat completion; returns the assistant message content.
 
-        ``temperature`` is accepted for interface compatibility but deliberately
-        NOT forwarded: DeepSeek thinking mode rejects sampling parameters.
+        Forwards ``temperature`` and ``top_p`` when thinking is disabled and omits
+        them when thinking is enabled. ``seed`` is never sent to DeepSeek.
         429/5xx/timeout failures are retried with backoff; every failure is
         raised as :class:`LLMProviderError` with the upstream detail preserved.
         """
         start = time.perf_counter()
 
+        extra_eb = (extra_payload or {}).get("extra_body") if extra_payload else None
+        extra_thinking_disabled = (
+            isinstance(extra_eb, dict)
+            and isinstance(extra_eb.get("thinking"), dict)
+            and extra_eb["thinking"].get("type") == "disabled"
+        )
+        thinking_disabled = (
+            (thinking is False)
+            or (thinking is None and builder_transport_active())
+            or extra_thinking_disabled
+        )
+        if thinking is True and not extra_thinking_disabled:
+            thinking_disabled = False
+
         extra: Dict[str, Any] = {}
         if json_object:
             extra["response_format"] = {"type": "json_object"}
-        if thinking is False or (thinking is None and builder_transport_active()):
+        if thinking_disabled:
             # DeepSeek thinking mode burns the whole completion budget on
             # reasoning (observed: 1024/1024 tokens, empty content). Planning
-            # calls disable it explicitly; the API accepts this on flash.
+            # calls disable it explicitly; non-thinking mode accepts sampling params.
             extra["extra_body"] = {"thinking": {"type": "disabled"}}
+            extra["temperature"] = float(temperature)
+            extra["top_p"] = float(top_p) if top_p is not None else 1.0
         if extra_payload:
             extra.update(extra_payload)
+        if not thinking_disabled:
+            extra.pop("temperature", None)
+            extra.pop("top_p", None)
+        extra.pop("seed", None)
 
         idle_timeout = float(os.environ.get("INVAR_DEEPSEEK_IDLE_TIMEOUT",
             os.environ.get("INVAR_DEEPSEEK_WALL_TIMEOUT", "180.0")))
@@ -314,6 +336,9 @@ class DeepSeekChatClient:
             retry_extra = dict(extra)
             if self.tier == Tier.FAST and not self._injected_client:
                 retry_extra["extra_body"] = {"thinking": {"type": "disabled"}}
+                retry_extra["temperature"] = float(temperature)
+                retry_extra["top_p"] = float(top_p) if top_p is not None else 1.0
+            retry_extra.pop("seed", None)
             response = _call_and_capture(budget, retry_extra)
         latency = (time.perf_counter() - start) * 1000.0
         choice0_final = response.choices[0]
@@ -367,6 +392,7 @@ class DeepSeekChatClient:
             messages = _ensure_json_keyword_in_system(messages)
         content = self.generate(
             messages,
+            temperature=temperature,
             max_tokens=max_tokens,
             thinking=thinking,
             json_object=json_object,

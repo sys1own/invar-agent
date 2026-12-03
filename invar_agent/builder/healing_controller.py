@@ -1,6 +1,7 @@
 """Zero-token repairs and strictly leaf-scoped, budgeted source proposals."""
 from __future__ import annotations
 
+from functools import lru_cache
 import ast
 import copy
 import json
@@ -68,77 +69,186 @@ def _ensure_nonempty_blocks(tree: ast.AST) -> ast.AST:
     return tree
 
 
+_RESERVED_HELPERS = frozenset({"_invar_sdiv", "safe_sqrt", "safe_log", "safe_exp", "smooth_clamp"})
+
+
+def _is_reserved_helper_name(name: str) -> bool:
+    return name in _RESERVED_HELPERS or name.startswith("_invar_original_")
+
+
+def _is_tier1_wrapper_pair(tree: ast.Module, original_name: str) -> bool:
+    port_name = original_name[len("_invar_original_"):]
+    if not port_name:
+        return False
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == port_name and node.body:
+            first = node.body[0]
+            if (isinstance(first, ast.Assign) and len(first.targets) == 1
+                    and isinstance(first.targets[0], ast.Name) and first.targets[0].id == "result"
+                    and isinstance(first.value, ast.Call) and isinstance(first.value.func, ast.Name)
+                    and first.value.func.id == original_name):
+                return True
+    return False
+
+
+@lru_cache(maxsize=1)
+def _canonical_kernel_runtime_dumps() -> dict[str, set[str]]:
+    from .emitters.hybrid_compute import KERNEL_RUNTIME
+    from ..research.kernel_purity import SAFE_DIV_SRC
+
+    out: dict[str, set[str]] = {}
+    for src in (KERNEL_RUNTIME, SAFE_DIV_SRC):
+        for node in ast.parse(src).body:
+            if isinstance(node, ast.FunctionDef) and node.name in _RESERVED_HELPERS:
+                out.setdefault(node.name, set()).add(ast.dump(node, annotate_fields=False, include_attributes=False))
+    return out
+
+
+def _sdiv_call(left: ast.expr, right: ast.expr) -> ast.Call:
+    return ast.Call(func=ast.Name(id="_invar_sdiv", ctx=ast.Load()), args=[left, right], keywords=[])
+
+
 def _sanitize_builder_module(code: str) -> str:
     """Totalize scalar arithmetic in Builder leaf modules (fail-closed DOMAIN_ERROR)."""
     helpers = {
-        "_invar_sdiv": "def _invar_sdiv(a, b):\n    if not isinstance(a, (int, float)) or not isinstance(b, (int, float)):\n        return a / b\n    if not math.isfinite(a) or not math.isfinite(b) or b == 0:\n        raise ValueError(f'DOMAIN_ERROR: division by zero or non-finite operand ({a}, {b})')\n    value = a / b\n    if not math.isfinite(value):\n        raise ValueError(f'DOMAIN_ERROR: non-finite division result ({a}, {b})')\n    return value\n",
+        "_invar_sdiv": (
+            "def _invar_sdiv(a, b):\n"
+            "    if isinstance(a, numbers.Complex) and isinstance(b, numbers.Complex):\n"
+            "        if b == 0 or not (cmath.isfinite(a) and cmath.isfinite(b)):\n"
+            "            raise ValueError(f'DOMAIN_ERROR: division by zero or non-finite operand ({a}, {b})')\n"
+            "        q = a / b\n"
+            "        if not cmath.isfinite(q):\n"
+            "            raise ValueError(f'DOMAIN_ERROR: non-finite division result ({a}, {b})')\n"
+            "        return q\n"
+            "    q = a / b\n"
+            "    if hasattr(q, '__array__') and not bool(((q - q) == 0).all()):\n"
+            "        raise ValueError('DOMAIN_ERROR: non-finite array division result')\n"
+            "    return q\n"
+        ),
         "safe_sqrt": "def safe_sqrt(x):\n    if not math.isfinite(x) or x < 0.0:\n        raise ValueError(f'DOMAIN_ERROR: sqrt of negative or non-finite value ({x})')\n    return math.sqrt(x)\n",
         "safe_log": "def safe_log(x):\n    if not math.isfinite(x) or x <= 0.0:\n        raise ValueError(f'DOMAIN_ERROR: log of non-positive or non-finite value ({x})')\n    return math.log(x)\n",
-        "safe_exp": "def safe_exp(x):\n    if not math.isfinite(x) or x > 700.0 or x < -700.0:\n        raise ValueError(f'DOMAIN_ERROR: exp overflow or non-finite value ({x})')\n    return math.exp(x)\n",
-        "smooth_clamp": "def smooth_clamp(x, lo, hi):\n    return min(hi, max(lo, x))\n",
+        "safe_exp": "def safe_exp(x):\n    if not math.isfinite(x) or x > 709.0:\n        raise ValueError(f'DOMAIN_ERROR: exp overflow or non-finite value ({x})')\n    return math.exp(x)\n",
     }
+    canonical_dumps: dict[str, set[str]] = {
+        name: {ast.dump(ast.parse(src).body[0], annotate_fields=False, include_attributes=False)}
+        for name, src in helpers.items()
+    }
+    for name, dumps in _canonical_kernel_runtime_dumps().items():
+        canonical_dumps.setdefault(name, set()).update(dumps)
     needed: set[str] = set()
 
-    class Guard(ast.NodeTransformer):
-        def visit_FunctionDef(self, node):
-            return node if node.name in helpers else self.generic_visit(node)
-
-        def visit_BinOp(self, node):
-            self.generic_visit(node)
-            if isinstance(node.op, ast.Div):
-                needed.add("_invar_sdiv")
-                return ast.copy_location(ast.Call(func=ast.Name(id="_invar_sdiv", ctx=ast.Load()), args=[node.left, node.right], keywords=[]), node)
-            return node
-
-        def visit_Call(self, node):
-            self.generic_visit(node)
-            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "math" and node.func.attr in {"sqrt", "log", "exp"}:
-                name = "safe_" + node.func.attr
-                needed.add(name)
-                node.func = ast.Name(id=name, ctx=ast.Load())
-            return node
-
-    tree = ast.parse(code)
-    prev_dump = ast.dump(tree, annotate_fields=False, include_attributes=False)
     try:
-        candidate_tree = Guard().visit(copy.deepcopy(tree))
+        tree = ast.parse(code)
+        top_body = set(tree.body)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and _is_reserved_helper_name(node.name):
+                if node in top_body and node.name in canonical_dumps and ast.dump(node, annotate_fields=False, include_attributes=False) in canonical_dumps[node.name]:
+                    continue
+                if node in top_body and node.name.startswith("_invar_original_") and _is_tier1_wrapper_pair(tree, node.name):
+                    continue
+                raise BuildFault("PY_DOMAIN_ARITHMETIC_GUARD", f"reserved helper shadowed: {node.name}")
+            elif isinstance(node, (ast.AsyncFunctionDef, ast.ClassDef)) and _is_reserved_helper_name(node.name):
+                raise BuildFault("PY_DOMAIN_ARITHMETIC_GUARD", f"reserved helper shadowed: {node.name}")
+            elif isinstance(node, ast.arg) and _is_reserved_helper_name(node.arg):
+                raise BuildFault("PY_DOMAIN_ARITHMETIC_GUARD", f"reserved helper shadowed: {node.arg}")
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) and _is_reserved_helper_name(node.id):
+                raise BuildFault("PY_DOMAIN_ARITHMETIC_GUARD", f"reserved helper shadowed: {node.id}")
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    bound = (alias.asname or alias.name).split(".")[0]
+                    if _is_reserved_helper_name(bound):
+                        raise BuildFault("PY_DOMAIN_ARITHMETIC_GUARD", f"reserved helper shadowed: {bound}")
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                for name in node.names:
+                    if _is_reserved_helper_name(name):
+                        raise BuildFault("PY_DOMAIN_ARITHMETIC_GUARD", f"reserved helper shadowed: {name}")
+
+        existing_names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+        candidate_tree = copy.deepcopy(tree)
+        guard_top_body = set(candidate_tree.body)
+
+        class Guard(ast.NodeTransformer):
+            def __init__(self) -> None:
+                self._tmp_idx = 0
+
+            def _fresh_tmp(self, stem: str) -> str:
+                while True:
+                    cand = f"_invar_aug_{stem}_{self._tmp_idx}"
+                    self._tmp_idx += 1
+                    if cand not in existing_names:
+                        existing_names.add(cand)
+                        return cand
+
+            def visit_FunctionDef(self, node):
+                return node if node in guard_top_body and node.name in helpers else self.generic_visit(node)
+
+            def visit_BinOp(self, node):
+                self.generic_visit(node)
+                if isinstance(node.op, ast.Div):
+                    needed.add("_invar_sdiv")
+                    return ast.copy_location(_sdiv_call(node.left, node.right), node)
+                return node
+
+            def visit_AugAssign(self, node):
+                self.generic_visit(node)
+                if not isinstance(node.op, ast.Div):
+                    return node
+                needed.add("_invar_sdiv")
+                tgt = node.target
+                if isinstance(tgt, ast.Name):
+                    return ast.copy_location(ast.Assign(targets=[ast.Name(id=tgt.id, ctx=ast.Store())], value=_sdiv_call(ast.Name(id=tgt.id, ctx=ast.Load()), node.value)), node)
+                if isinstance(tgt, ast.Subscript):
+                    obj_v, key_v, kv = self._fresh_tmp("obj"), self._fresh_tmp("key"), tgt.slice
+                    if isinstance(kv, ast.Slice):
+                        kv = ast.Call(func=ast.Name(id="slice", ctx=ast.Load()), args=[x if x is not None else ast.Constant(None) for x in (kv.lower, kv.upper, kv.step)], keywords=[])
+                    sub = lambda ctx: ast.Subscript(value=ast.Name(id=obj_v, ctx=ast.Load()), slice=ast.Name(id=key_v, ctx=ast.Load()), ctx=ctx)
+                    stmts = [ast.Assign(targets=[ast.Name(id=obj_v, ctx=ast.Store())], value=tgt.value), ast.Assign(targets=[ast.Name(id=key_v, ctx=ast.Store())], value=kv), ast.Assign(targets=[sub(ast.Store())], value=_sdiv_call(sub(ast.Load()), node.value))]
+                    return [ast.copy_location(s, node) for s in stmts]
+                if isinstance(tgt, ast.Attribute):
+                    obj_v = self._fresh_tmp("obj")
+                    attr = lambda ctx: ast.Attribute(value=ast.Name(id=obj_v, ctx=ast.Load()), attr=tgt.attr, ctx=ctx)
+                    stmts = [ast.Assign(targets=[ast.Name(id=obj_v, ctx=ast.Store())], value=tgt.value), ast.Assign(targets=[attr(ast.Store())], value=_sdiv_call(attr(ast.Load()), node.value))]
+                    return [ast.copy_location(s, node) for s in stmts]
+                return node
+
+            def visit_Call(self, node):
+                self.generic_visit(node)
+                if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "math" and node.func.attr in {"sqrt", "log", "exp"}:
+                    name = "safe_" + node.func.attr
+                    needed.add(name)
+                    node.func = ast.Name(id=name, ctx=ast.Load())
+                return node
+
+        prev_dump = ast.dump(tree, annotate_fields=False, include_attributes=False)
+        candidate_tree = Guard().visit(candidate_tree)
         if not needed:
             return code
         names = _defined_names(candidate_tree)
         index = 0
-        while index < len(candidate_tree.body) and (
-            isinstance(candidate_tree.body[index], (ast.Import, ast.ImportFrom))
-            or isinstance(candidate_tree.body[index], ast.Expr)
-            and isinstance(candidate_tree.body[index].value, ast.Constant)
-            and isinstance(candidate_tree.body[index].value.value, str)
-        ):
+        while index < len(candidate_tree.body) and (isinstance(candidate_tree.body[index], (ast.Import, ast.ImportFrom)) or (isinstance(candidate_tree.body[index], ast.Expr) and isinstance(candidate_tree.body[index].value, ast.Constant) and isinstance(candidate_tree.body[index].value.value, str))):
             index += 1
-        for name in sorted(needed - names):
-            definitions = ast.parse(helpers[name]).body
-            candidate_tree.body[index:index] = definitions
-            index += len(definitions)
-        if not any(
-            isinstance(node, ast.Import) and any(a.name == "math" and a.asname in {None, "math"} for a in node.names)
-            for node in candidate_tree.body
-        ):
-            index = 0
-            while index < len(candidate_tree.body) and (
-                isinstance(candidate_tree.body[index], ast.Expr)
-                and isinstance(candidate_tree.body[index].value, ast.Constant)
-                and isinstance(candidate_tree.body[index].value.value, str)
-                or isinstance(candidate_tree.body[index], ast.ImportFrom)
-                and candidate_tree.body[index].module == "__future__"
-            ):
-                index += 1
-            candidate_tree.body.insert(index, ast.Import(names=[ast.alias(name="math")]))
+        injected = sorted(needed - names)
+        for name in injected:
+            defs = ast.parse(helpers[name]).body
+            candidate_tree.body[index:index] = defs
+            index += len(defs)
+        req_mods = (["math"] if set(injected) & {"safe_sqrt", "safe_log", "safe_exp"} else []) + (["numbers", "cmath"] if "_invar_sdiv" in injected else [])
+        for mod_name in req_mods:
+            if not any(isinstance(n, ast.Import) and any(a.name == mod_name and a.asname in {None, mod_name} for a in n.names) for n in candidate_tree.body):
+                imp_idx = 0
+                while imp_idx < len(candidate_tree.body) and ((isinstance(candidate_tree.body[imp_idx], ast.Expr) and isinstance(candidate_tree.body[imp_idx].value, ast.Constant) and isinstance(candidate_tree.body[imp_idx].value.value, str)) or (isinstance(candidate_tree.body[imp_idx], ast.ImportFrom) and candidate_tree.body[imp_idx].module == "__future__")):
+                    imp_idx += 1
+                candidate_tree.body.insert(imp_idx, ast.Import(names=[ast.alias(name=mod_name)]))
         _ensure_nonempty_blocks(candidate_tree)
         if ast.dump(candidate_tree, annotate_fields=False, include_attributes=False) == prev_dump:
             return code
         result = ast.unparse(candidate_tree) + "\n"
         ast.parse(result)
         return result
-    except Exception:  # noqa: BLE001
-        return code
+    except BuildFault:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise BuildFault("PY_DOMAIN_ARITHMETIC_GUARD", f"failed to sanitize builder module: {exc}") from exc
 
 
 @dataclass
@@ -203,15 +313,7 @@ class HealingController:
         if error_code == "HIN_SEMANTIC_TAG_MISMATCH":
             raise BuildFault(error_code, "Semantic tags require an authorized scientific correction")
         if error_code == "BOUND_CLAMP_VIOLATION":
-            for field in port.outputs:
-                if field.bounds and field.scalar_type in {"f64", "i64"}:
-                    lo, hi = field.bounds.lower, field.bounds.upper
-                    if lo is not None:
-                        lo = lo if field.bounds.lower_inclusive else math.nextafter(lo, math.inf)
-                        body.append(f"    result[{field.name!r}] = max({lo!r}, result[{field.name!r}])")
-                    if hi is not None:
-                        hi = hi if field.bounds.upper_inclusive else math.nextafter(hi, -math.inf)
-                        body.append(f"    result[{field.name!r}] = min({hi!r}, result[{field.name!r}])")
+            raise BuildFault(error_code, "leaf output violates its declared bounds; values are never clamped")
         body.append("    return result")
         code = ast.unparse(tree) + "\n\n" + "\n".join(body) + "\n"
         ast.parse(code)

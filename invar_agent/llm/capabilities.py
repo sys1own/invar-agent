@@ -25,6 +25,8 @@ class ProviderCapabilities(BaseModel):
     extra_request_payload: dict[str, Any] = Field(default_factory=dict)
     cache_mode: Literal["explicit_breakpoint", "implicit_auto", "prefix_disk", "none"] = "implicit_auto"
     max_output_tokens_safe: int = 4096
+    supports_seed: bool = False
+    default_seed: int = 0
     source: Literal["builtin", "config", "probe", "downgrade"] = "builtin"
 
 
@@ -32,11 +34,11 @@ _BUILTIN: dict[str, dict[str, Any]] = {
     "deepseek": dict(decoding_tier="C_JSON_OBJECT", transport="openai_sdk", downgrade_ladder=("D_LENIENT_SAP",),
                      supports_thinking=True, requires_json_word_in_prompt=True, cache_mode="prefix_disk",
                      thinking_disable_payload={"extra_body": {"thinking": {"type": "disabled"}}},
-                     max_output_tokens_safe=16384),
-    "openai": dict(decoding_tier="A_STRICT_SCHEMA", transport="openai_compatible_http"),
-    "gemini": dict(decoding_tier="A_STRICT_SCHEMA", transport="openai_compatible_http"),
+                     max_output_tokens_safe=16384, supports_seed=False),
+    "openai": dict(decoding_tier="A_STRICT_SCHEMA", transport="openai_compatible_http", supports_seed=True),
+    "gemini": dict(decoding_tier="A_STRICT_SCHEMA", transport="openai_compatible_http", supports_seed=False),
     "openrouter": dict(decoding_tier="A_STRICT_SCHEMA", transport="openai_compatible_http",
-                       extra_request_payload={"provider": {"require_parameters": True}}),
+                       extra_request_payload={"provider": {"require_parameters": True}}, supports_seed=False),
 }
 _UNKNOWN = dict(decoding_tier="C_JSON_OBJECT", transport="openai_compatible_http",
                 downgrade_ladder=("D_LENIENT_SAP",), requires_json_word_in_prompt=True)

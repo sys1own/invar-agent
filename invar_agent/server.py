@@ -933,8 +933,10 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
         from invar_agent.research.vault import ResearchVaultManager, write_vault_manifest
 
         diag = dict(detail or {})
+        f_dump: Optional[dict[str, Any]] = None
         if feasibility is not None:
-            diag["feasibility"] = feasibility.model_dump() if hasattr(feasibility, "model_dump") else feasibility
+            f_dump = feasibility.model_dump() if hasattr(feasibility, "model_dump") else dict(feasibility)
+            diag["feasibility"] = f_dump
         failure_reason = reason or outcome_status
         certificate = incomplete_certificate(run_uid, question, failure_reason, diagnostics=diag)
         vault_dir = ResearchVaultManager(state.workspace_root).run_dir(run_uid)
@@ -947,8 +949,16 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
             encoding="utf-8",
         )
         (vault_dir / "unified_module.py").write_text("", encoding="utf-8")
+        core_md = ""
+        if isinstance(f_dump, dict):
+            c_items = f_dump.get("smt_unsat_core_items") or []
+            if c_items:
+                lines_md = [f"- `{it.get('constraint_id', '')}`: `{it.get('expr', '')}` (`{it.get('source_quote', '')}`)" for it in c_items if isinstance(it, dict)]
+                core_md = f"\n\n## SMT UNSAT Core ({f_dump.get('smt_status') or 'UNSAT'})\n" + "\n".join(lines_md)
+            elif f_dump.get("smt_status"):
+                core_md = f"\n\n## SMT Status\n- `{f_dump.get('smt_status')}`\n"
         (vault_dir / "report.md").write_text(
-            f"# Research Planning Outcome ({outcome_status})\n\nPrompt: {question[:400]}\n",
+            f"# Research Planning Outcome ({outcome_status})\n\nPrompt: {question[:400]}{core_md}\n",
             encoding="utf-8",
         )
         nl_report = diag.get("nl_report")
@@ -1145,7 +1155,11 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                 if verdict_upper.startswith("REFUSED"):
                     f_dump = feasibility.model_dump()
                     persist_planning_terminal(
-                        diag_run_uid, req.question, verdict_upper, feasibility=feasibility
+                        diag_run_uid,
+                        req.question,
+                        verdict_upper,
+                        detail={"nl_report": outcome.get("nl_report")} if outcome.get("nl_report") else None,
+                        feasibility=feasibility,
                     )
                     return {
                         "state": verdict_upper,
@@ -1154,6 +1168,9 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                         "blueprint": None,
                         "refusal": f_dump,
                         "feasibility": f_dump,
+                        "smt_unsat_core": f_dump.get("smt_unsat_core"),
+                        "smt_unsat_core_items": f_dump.get("smt_unsat_core_items", []),
+                        "smt_status": f_dump.get("smt_status"),
                         "diagnostics_summary": {"verdict": verdict_upper, "rationale": f_dump.get("rationale", "")},
                     }
             blueprint_dict = outcome["blueprint"]
@@ -1410,8 +1427,12 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                             "diagnostics_summary": feasibility.rationale,
                         }
                     if verdict_upper.startswith("REFUSED"):
+                        f_dump = feasibility.model_dump()
                         persist_planning_terminal(
-                            diag_run_uid, req.question, verdict_upper,
+                            diag_run_uid,
+                            req.question,
+                            verdict_upper,
+                            detail={"nl_report": outcome.get("nl_report")} if outcome.get("nl_report") else None,
                             feasibility=feasibility,
                         )
                         state.research_broadcaster.publish_terminal(
@@ -1419,7 +1440,13 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                             status=verdict_upper,
                             epistemic_verdict=verdict_upper,
                             stage="Feasibility",
-                            extra={"feasibility": feasibility.model_dump()},
+                            extra={
+                                "feasibility": f_dump,
+                                "refusal": f_dump,
+                                "smt_unsat_core": f_dump.get("smt_unsat_core"),
+                                "smt_unsat_core_items": f_dump.get("smt_unsat_core_items", []),
+                                "smt_status": f_dump.get("smt_status"),
+                            },
                         )
                         return {
                             "state": verdict_upper,
@@ -1427,8 +1454,11 @@ def create_app(workspace_root: str | Path | None = None, provider: Optional[str]
                             "started": False,
                             "blueprint": None,
                             "run_uid": diag_run_uid,
-                            "feasibility": feasibility.model_dump(),
-                            "refusal": feasibility.model_dump(),
+                            "feasibility": f_dump,
+                            "refusal": f_dump,
+                            "smt_unsat_core": f_dump.get("smt_unsat_core"),
+                            "smt_unsat_core_items": f_dump.get("smt_unsat_core_items", []),
+                            "smt_status": f_dump.get("smt_status"),
                             "diagnostics_summary": feasibility.rationale,
                         }
                 blueprint_dict = outcome["blueprint"]

@@ -270,40 +270,6 @@ def _relax_keywords(query: str) -> List[str]:
     return out
 
 
-def relaxed_queries(query: str, max_queries: int = 2) -> List[str]:
-    """Pass-2 relaxed queries: top 2-3 highest-IDF domain keywords.
-
-    ``"GENERIC metriplectic discrete gradient"`` -> ``["metriplectic discrete
-    gradient", "discrete gradient metriplectic"]`` style cores that strict
-    academic APIs can actually match.
-    """
-    kws = _relax_keywords(query)
-    if len(kws) < 3:
-        return []
-    queries: List[str] = []
-    # Windowed cores over the score-sorted keywords, each rendered in the
-    # query's original word order: [k0 k1 k2] and [k1 k2 k3] cover both the
-    # leading method terms and the trailing method+object pairs.
-    order = {t.lower(): i for i, t in enumerate((query or "").split())}
-
-    def _render(window: List[str]) -> str:
-        return " ".join(sorted(window, key=lambda t: order.get(t.lower(), 99)))
-
-    if len(kws) >= 3:
-        queries.append(_render(kws[:3]))
-    if len(kws) >= 4:
-        queries.append(_render(kws[1:4]))
-    elif len(kws) == 3:
-        queries.append(_render(kws[:3]))
-    # De-duplicate while preserving order.
-    seen, unique = set(), []
-    for q in queries:
-        if q not in seen:
-            seen.add(q)
-            unique.append(q)
-    return unique[:max_queries]
-
-
 def entity_concept(query: str) -> str:
     """Compact 1-2 word canonical concept for entity APIs (Pass 3).
 

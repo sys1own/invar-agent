@@ -307,8 +307,7 @@ def test_tier1_coercion_clamp_and_invalid_dimension_gates():
     namespace = {}
     exec(compile(coerced.source, "adapter.py", "exec"), namespace)
     assert namespace["simulation_step"](100, .1) == {"x": 1}
-    clamped = healer.tier1("def simulation_step(x,k):\n    return {'x': -1}\n", port, error_code="BOUND_CLAMP_VIOLATION")
-    exec(compile(clamped.source, "clamp.py", "exec"), namespace)
-    assert namespace["simulation_step"](1, .1) == {"x": 0}
+    with pytest.raises(BuildFault, match="never clamped"):
+        healer.tier1("def simulation_step(x,k):\n    return {'x': -1}\n", port, error_code="BOUND_CLAMP_VIOLATION")
     with pytest.raises(BuildFault, match="Incommensurable"):
         healer.tier1(code, port, error_code="HIN_SI_DIM_MISMATCH", details={"source_dimension": [0]*7, "target_dimension": [1,0,0,0,0,0,0]})

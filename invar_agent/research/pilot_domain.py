@@ -253,9 +253,13 @@ def propose_domains(
     ])
     sample_pts = _parameter_sample_points(mech, param_boxes, defaults)
 
-    # Step 2: dt_p = dt / 8, steps_p = min(8 * steps, 65536)
-    steps_p = min(max(8 * base_steps, 8), 65536)
-    dt_p = horizon / steps_p if horizon > 0 else base_dt / 8.0
+    # Step 2: dt_p = dt / 8, steps_p = min(8 * steps, 65536) (MC paths already run 256 draws/step)
+    if sealed_ir.archetype == Archetype.MONTE_CARLO:
+        steps_p = min(max(base_steps, 8), 64)
+        dt_p = base_dt
+    else:
+        steps_p = min(max(8 * base_steps, 8), 65536)
+        dt_p = horizon / steps_p if horizon > 0 else base_dt / 8.0
     trace_map = forcing_slots or slot_map
     trace_slots = tuple(range(len(trace_map)))
 

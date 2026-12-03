@@ -1,15 +1,10 @@
 import math
 
 def _invar_sdiv(a, b):
-    if not math.isfinite(a):
-        a = math.copysign(1e+100, a) if math.isinf(a) else 0.0
-    if not math.isfinite(b):
-        return 0.0
-    if b >= 0.0 and b < 1e-30:
-        return a / 1e-30
-    if b < 0.0 and b > -1e-30:
-        return a / -1e-30
-    return a / b
+    if not math.isfinite(a) or not math.isfinite(b) or b == 0.0:
+        return float('nan')
+    q = a / b
+    return q if math.isfinite(q) else float('nan')
 
 def mm_rate(s, vmax, km):
     denom = km + s

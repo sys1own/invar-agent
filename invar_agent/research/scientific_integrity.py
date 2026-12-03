@@ -23,16 +23,6 @@ from .evolution import check_evolution_reference
 from ..runtime.research_reference import ReferenceError, run_reference
 
 
-SCIENTIFIC_CONTRACT = """Scientific outputs must be computed from simulated states, never set or clipped to success thresholds.
-Contract bounds are predicates, not assignments. Explicitly compute every contracted observable.
-If no parameter setting satisfies the discovery predicates, report no solution, not fabricated success.
-Match the requested physical horizon exactly. Every time-phased protocol must visit every phase
-strictly inside that horizon. A named integration variant must execute that actual numerical scheme;
-use explicit RHS functions and real stage evaluations, not aliases or relabelled Euler updates.
-Keep derived observables separate from physical state and immutable input parameters.
-Reserve the predicate symbol tol for numerical zero-check bands, not physical bounds."""
-
-
 _NONNEGATIVE_PROOF = '''
 from fractions import Fraction
 import json, sys

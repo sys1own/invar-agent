@@ -376,11 +376,3 @@ def generate_comprehensive_research_report(
                  + ("certified " if is_certified else "sandbox ")
                  + "telemetry; no values are extrapolated._")
     return "\n".join(lines)
-
-
-def report_markdown_title(markdown: str) -> str:
-    """First heading of a report, for chat display fallbacks."""
-    for line in markdown.splitlines():
-        if line.startswith("# "):
-            return line[2:].strip()
-    return "Research Report"

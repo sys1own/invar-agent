@@ -16,15 +16,10 @@ DIAG_SIZE = 8
 
 SAFE_DIV_SRC = (
     "def _invar_sdiv(a, b):\n"
-    "    if not math.isfinite(a):\n"
-    "        a = math.copysign(1e100, a) if math.isinf(a) else 0.0\n"
-    "    if not math.isfinite(b):\n"
-    "        return 0.0\n"
-    "    if b >= 0.0 and b < 1e-30:\n"
-    "        return a / 1e-30\n"
-    "    if b < 0.0 and b > -1e-30:\n"
-    "        return a / (-1e-30)\n"
-    "    return a / b\n"
+    "    if not math.isfinite(a) or not math.isfinite(b) or b == 0.0:\n"
+    "        return float('nan')\n"
+    "    q = a / b\n"
+    "    return q if math.isfinite(q) else float('nan')\n"
 )
 
 
@@ -333,29 +328,3 @@ def intrinsic_defs(used: Iterable[str]) -> List[ast.FunctionDef]:
             if isinstance(fn, ast.FunctionDef):
                 out.append(fn)
     return out
-
-
-_SLOT_SUM_RE = re.compile(
-    r"state\[(\d+)\](?:\s*\+\s*state\[(\d+)\])+"
-)
-
-
-def verified_projection_slots(tree: ast.Module, contracts: Sequence[Any]) -> Set[int]:
-    """Identify physical state slots participating in declared conservation sums."""
-    slots: Set[int] = set()
-    for contract in contracts or ():
-        invs = (
-            contract.get("invariants", [])
-            if isinstance(contract, dict)
-            else getattr(contract, "invariants", []) or []
-        )
-        for inv in invs:
-            assertion = str(
-                inv.get("assertion", "")
-                if isinstance(inv, dict)
-                else getattr(inv, "assertion", "") or ""
-            )
-            for match in _SLOT_SUM_RE.finditer(assertion):
-                for idx_str in re.findall(r"state\[(\d+)\]", match.group(0)):
-                    slots.add(int(idx_str))
-    return slots

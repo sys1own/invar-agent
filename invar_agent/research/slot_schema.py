@@ -34,15 +34,6 @@ _UPPER_CEIL_NAME_RE = re.compile(r"(?:^|_)(?:bound|max|limit|ceiling|cap)(?:_|$)
 _EXTREMA_PREFIX_RE = re.compile(r"^(peak|max|min)_(.+)$", re.I)
 
 
-def to_blueprint_role(role: str) -> Literal["read_only_parameter", "evolving_state", "diagnostic"]:
-    """Map unified 4-role classifier label to ResearchBlueprint.slot_roles Literal."""
-    if role == ROLE_CONTROL_PARAM or role == "read_only_parameter":
-        return "read_only_parameter"
-    if role == ROLE_DIAGNOSTIC or role == "diagnostic":
-        return "diagnostic"
-    return "evolving_state"
-
-
 def from_blueprint_role(role: Optional[str]) -> Optional[str]:
     """Map ResearchBlueprint.slot_roles Literal to unified 4-role label."""
     if not role:
@@ -540,45 +531,6 @@ def classify_slot_roles(
     return by_slot
 
 
-def compile_initial_state_from_values(
-    variable_map: Optional[Dict[str, int]],
-    initial_values: Optional[Dict[str, float]],
-    base_initial_state: Optional[Sequence[float]] = None,
-) -> List[float]:
-    """Deterministically compile ``initial_state`` by iterating ``variable_map`` indices 0..N-1."""
-    vm = {str(k): int(v) for k, v in (variable_map or {}).items() if int(v) >= 0}
-    init_vals = {str(k): float(v) for k, v in (initial_values or {}).items()}
-    max_vm = max(vm.values(), default=-1)
-    size = max(max_vm + 1, len(base_initial_state or ()))
-    if size <= 0:
-        return []
-    out = [0.0] * size
-    if base_initial_state:
-        for i, val in enumerate(base_initial_state):
-            if i < size:
-                out[i] = float(val)
-    if not init_vals or not vm:
-        return out
-    lower_vals = {k.lower(): v for k, v in init_vals.items()}
-    stem_vals = {observable_name(k): v for k, v in init_vals.items()}
-    by_slot: Dict[int, List[str]] = {}
-    for name, idx in vm.items():
-        by_slot.setdefault(idx, []).append(name)
-    for idx in range(size):
-        for name in by_slot.get(idx, ()):
-            if name in init_vals:
-                out[idx] = float(init_vals[name])
-                break
-            if name.lower() in lower_vals:
-                out[idx] = float(lower_vals[name.lower()])
-                break
-            stem = observable_name(name)
-            if stem in stem_vals:
-                out[idx] = float(stem_vals[stem])
-                break
-    return out
-
-
 def validate_slot_writes(code, variable_map, roles):
     slot_roles = classify_slot_roles(variable_map, code, explicit_roles=roles)
     name_by_slot: Dict[int, str] = {}
@@ -692,74 +644,6 @@ _STRICT_POS_SWEEP_RE = re.compile(
 )
 
 
-def audit_contract_alignment(
-    contracts: Sequence[Any],
-    variable_map: Optional[Dict[str, int]],
-    slot_roles: Optional[Dict[str, str]] = None,
-    *,
-    prompt: str = "",
-    code: str = "",
-) -> None:
-    """Pre-execution alignment audit for TIME_STEP, CONTROL_PARAM, and extrema invariants."""
-    vm = dict(variable_map or {})
-    validate_contract_slots(contracts, variable_map=vm)
-    var_roles = classify_variable_roles(vm, code, contracts, explicit_roles=slot_roles)
-
-    # 1. Check whether prompt explicitly sets a nonzero t_0
-    explicit_nonzero_t0 = False
-    for m in _NONZERO_T0_RE.finditer(prompt or ""):
-        try:
-            if abs(float(m.group(1))) > 1e-12:
-                explicit_nonzero_t0 = True
-                break
-        except ValueError:
-            pass
-
-    # 2. Extract strictly positive prompt-specified control parameter ranges [lo, hi] with lo > 0
-    positive_param_ranges: List[Tuple[str, float, float]] = []
-    for m in _STRICT_POS_SWEEP_RE.finditer(prompt or ""):
-        try:
-            lo = float(m.group(2))
-            hi = float(m.group(3))
-        except ValueError:
-            continue
-        if lo > 0.0 and hi > lo:
-            positive_param_ranges.append((m.group(1).lower(), lo, hi))
-
-    has_internal_sweep = bool(
-        code and re.search(r"\bfor\s+\w+\s+in\s+range\(", code)
-        and any(p_name in code.lower() for p_name, _, _ in positive_param_ranges)
-    )
-
-    for contract in contracts or ():
-        c = contract if isinstance(contract, dict) else contract.model_dump()
-        init = c.get("initial_state") or []
-        if not init:
-            continue
-        cid = str(c.get("contract_id") or "")
-        for name, raw_slot in vm.items():
-            slot = int(raw_slot)
-            if slot < 0 or slot >= len(init):
-                continue
-            val = float(init[slot])
-            role = var_roles.get(name)
-            if role == ROLE_TIME_STEP and not explicit_nonzero_t0 and abs(val) > 1e-12:
-                raise ValueError(
-                    f"SLOT_ALIGNMENT_ERROR: contract '{cid}' initializes TIME_STEP slot "
-                    f"'{name}' (state[{slot}]) to {val!r} instead of 0.0 "
-                    "(possible initial_state/variable_map positional shift)"
-                )
-            if role == ROLE_CONTROL_PARAM and abs(val) <= 1e-15 and not has_internal_sweep:
-                nlow = name.lower()
-                for p_stem, lo, hi in positive_param_ranges:
-                    if nlow == p_stem or nlow.startswith(p_stem + "_"):
-                        raise ValueError(
-                            f"SLOT_ALIGNMENT_ERROR: contract '{cid}' initializes strictly positive "
-                            f"CONTROL_PARAM '{name}' (state[{slot}]) to 0.0, outside prompt range "
-                            f"[{lo:g}, {hi:g}] (possible initial_state/variable_map positional shift)"
-                        )
-
-
 def _bound_directions_in_assertion(assertion: str) -> Tuple[bool, bool]:
     """Return ``(has_lower, has_upper)`` finite numeric bounds for an assertion."""
     try:
@@ -810,77 +694,6 @@ def _bound_directions_in_assertion(assertion: str) -> Tuple[bool, bool]:
                         has_lower = True
             lhs = rhs
     return has_lower, has_upper
-
-
-def validate_contract_faithfulness(
-    contracts: Sequence[Any],
-    variable_map: Optional[Dict[str, int]] = None,
-    prompt: str = "",
-    code: str = "",
-    *,
-    require_sweep_coverage: bool = False,
-) -> None:
-    """Reject hollowed two-sided bands (`state[i] >= 0.0`), hollow upper ceilings, and degenerate sweeps."""
-    vm = dict(variable_map or {})
-    for contract in contracts or ():
-        c = contract if isinstance(contract, dict) else contract.model_dump()
-        cid = str(c.get("contract_id") or "")
-        for inv in c.get("invariants") or ():
-            name = str(inv.get("variable_name") or "")
-            assertion = str(inv.get("assertion") or "")
-            if _BAND_NAME_RE.search(name):
-                has_lo, has_hi = _bound_directions_in_assertion(assertion)
-                if not (has_lo and has_hi):
-                    raise ValueError(
-                        f"CONTRACT_FAITHFULNESS_ERROR: two-sided band/window invariant "
-                        f"'{name}' in '{cid}' degraded to one-sided/trivial assertion "
-                        f"'{assertion}'; encode both finite lower and upper bounds."
-                    )
-            elif (_UPPER_CEIL_NAME_RE.search(name)
-                  and not name.lower().startswith(("min_", "lower_"))
-                  and not name.lower().endswith(("_nonneg", "_nonnegative", "_positivity", "_finite"))):
-                _has_lo, has_hi = _bound_directions_in_assertion(assertion)
-                if not has_hi:
-                    raise ValueError(
-                        f"CONTRACT_FAITHFULNESS_ERROR: upper-ceiling invariant "
-                        f"'{name}' in '{cid}' lacks a finite upper bound in '{assertion}'."
-                    )
-
-    if require_sweep_coverage and prompt:
-        sweep_params: List[str] = []
-        for m in _STRICT_POS_SWEEP_RE.finditer(prompt):
-            sweep_params.append(m.group(1).lower())
-        if not sweep_params and re.search(r"\bsweep\b", prompt, re.I):
-            for name, role in classify_variable_roles(vm, code, contracts).items():
-                if role == ROLE_CONTROL_PARAM:
-                    sweep_params.append(name.lower())
-        if sweep_params and len(contracts or ()) >= 2:
-            roles = classify_variable_roles(vm, code, contracts)
-            ctrl_slots = [
-                int(slot) for name, slot in vm.items()
-                if roles.get(name) == ROLE_CONTROL_PARAM
-                and any(name.lower() == sp or name.lower().startswith(sp + "_") for sp in sweep_params)
-            ]
-            if ctrl_slots:
-                vectors = [
-                    tuple(
-                        round(float((c if isinstance(c, dict) else c.model_dump()).get("initial_state", [])[s]), 12)
-                        if s < len((c if isinstance(c, dict) else c.model_dump()).get("initial_state") or [])
-                        else 0.0
-                        for s in ctrl_slots
-                    )
-                    for c in contracts
-                ]
-                has_code_sweep = bool(
-                    code and re.search(r"\bfor\s+\w+\s+in\s+range\(", code)
-                    and any(sp in code.lower() for sp in sweep_params)
-                )
-                if len(set(vectors)) <= 1 and not has_code_sweep:
-                    raise ValueError(
-                        "CONTRACT_FAITHFULNESS_ERROR: prompt requests a parameter sweep, "
-                        "but all contracts duplicate identical CONTROL_PARAM initial_state values "
-                        "with no sweep loop in the kernel."
-                    )
 
 
 def canonical_variable_map(contracts, variable_map):

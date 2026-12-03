@@ -34,7 +34,7 @@ def test_guarded_division_specialization_preserves_only_domain_safe_arithmetic()
     with pytest.raises(UnsupportedVerification,match="ROUNDING_DENOMINATOR_NOT_SEPARATED"):
         _normalize_guarded_divisions(source,dict(x=0,y=1,z=2),dict(x=(1,2),y=(-1,1),z=(0,2)),.1)
     with pytest.raises(UnsupportedVerification,match="GUARDED_DIVISION_IMPLEMENTATION_UNBOUND"):
-        _normalize_guarded_divisions(source.replace("return a / b","return a * b"),dict(x=0,y=1,z=2),dict(x=(1,2),y=(1,2),z=(0,2)),.1)
+        _normalize_guarded_divisions(source.replace("a / b","a * b"),dict(x=0,y=1,z=2),dict(x=(1,2),y=(1,2),z=(0,2)),.1)
 
 
 @pytest.mark.parametrize("formula,status",[("exp(x) > 0","SAT"),("exp(x) < 0","UNSAT"),("implies(x > 3,x > 0)","SAT")])

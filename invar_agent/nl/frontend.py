@@ -144,6 +144,41 @@ def _classify_unresolved_reason(diagnostics: tuple[DiagnosticItem, ...]) -> Inco
     return InconclusiveReasonCode.NL_FRONTEND_UNRESOLVED
 
 
+async def project_blueprint_once(
+    prompt: str,
+    *,
+    mode: Literal["research", "builder"],
+    llm_caller: NLCaller,
+    derivation: str = "",
+    evidence_bundle: str = "",
+) -> IntentBlueprint | None:
+    """Single Stage-2 projection (e.g. to extract formal constraints after a Stage-1 refusal)."""
+    prompt_nfc = unicodedata.normalize("NFC", prompt or "")
+    wire_schema = (
+        to_portable_wire_schema(IntentBlueprint, exclude=("builder_overlay",))
+        if mode == "research"
+        else to_portable_wire_schema(IntentBlueprint)
+    )
+    s2_sys = load_prompt_text("stage2_project.txt")
+    s2_user = _build_block_b(
+        prompt=prompt_nfc,
+        evidence_bundle=evidence_bundle if mode == "builder" else "",
+        derivation=derivation,
+    )
+    res = await _invoke(
+        llm_caller,
+        "nl_stage2",
+        [{"role": "system", "content": s2_sys}, {"role": "user", "content": s2_user}],
+        wire_schema,
+    )
+    if not res.ok or res.parsed is None:
+        return None
+    try:
+        return blueprint_from_wire(pre_normalize_raw_blueprint(res.parsed), mode=mode)
+    except (ValidationError, ValueError):
+        return None
+
+
 async def run_frontend(
     prompt: str,
     *,
@@ -154,105 +189,111 @@ async def run_frontend(
     locked_symbols: frozenset[str] = frozenset(),
     locked_equation_ids: frozenset[str] = frozenset(),
     skip_stage1: bool = False,
+    assume_feasible: bool = False,
+    initial_blueprint: IntentBlueprint | None = None,
+    initial_derivation: str = "",
     progress_cb: ProgressCallback | None = None,
 ) -> FrontendResult:
     """Execute Stage 1 (free Markdown) -> Stage 2 (invar.intent.v1) -> deterministic compile -> Line 3 repair."""
     prompt_nfc = unicodedata.normalize("NFC", prompt or "")
-    derivation = ""
+    derivation = initial_derivation
     tier_used = ""
     recovery_steps: list[str] = []
 
-    # ---- Stage 1: Free-form scientific / architecture derivation ----
-    if not skip_stage1:
-        _emit(progress_cb, "nl_stage1_dispatch", {"mode": mode})
-        s1_sys = load_prompt_text("stage1_research.txt" if mode == "research" else "stage1_builder.txt")
-        s1_ev = "\n\n".join(p for p in (evidence_bundle.strip(), literature.strip()) if p)
-        s1_user = _build_block_b(prompt=prompt_nfc, evidence_bundle=s1_ev)
-        s1_res = await _invoke(
-            llm_caller,
-            "nl_stage1",
-            [{"role": "system", "content": s1_sys}, {"role": "user", "content": s1_user}],
-            None,
-        )
-        _emit(progress_cb, "nl_stage1_done", {"ok": s1_res.ok, "refused": s1_res.refused})
-        if s1_res.refused:
-            return FrontendResult(
-                ok=True,
-                mode=mode,
-                early_verdict="REFUSED_UNSUITABLE",
-                refusal_reason=s1_res.refusal_reason or "Provider refused request",
-                tier_used=s1_res.tier_used,
+    if initial_blueprint is not None:
+        bp: IntentBlueprint | None = initial_blueprint
+    else:
+        # ---- Stage 1: Free-form scientific / architecture derivation ----
+        if not skip_stage1:
+            _emit(progress_cb, "nl_stage1_dispatch", {"mode": mode})
+            s1_sys = load_prompt_text("stage1_research.txt" if mode == "research" else "stage1_builder.txt")
+            s1_ev = "\n\n".join(p for p in (evidence_bundle.strip(), literature.strip()) if p)
+            s1_user = _build_block_b(prompt=prompt_nfc, evidence_bundle=s1_ev)
+            s1_res = await _invoke(
+                llm_caller,
+                "nl_stage1",
+                [{"role": "system", "content": s1_sys}, {"role": "user", "content": s1_user}],
+                None,
             )
-        if s1_res.ok:
-            derivation = s1_res.raw_text
+            _emit(progress_cb, "nl_stage1_done", {"ok": s1_res.ok, "refused": s1_res.refused})
+            if s1_res.refused:
+                return FrontendResult(
+                    ok=True,
+                    mode=mode,
+                    early_verdict="REFUSED_UNSUITABLE",
+                    refusal_reason=s1_res.refusal_reason or "Provider refused request",
+                    tier_used=s1_res.tier_used,
+                )
+            if s1_res.ok:
+                derivation = s1_res.raw_text
 
-    # ---- Stage 2: Constrained blueprint projection (+ at most 1 schema re-ask) ----
-    wire_schema = (
-        to_portable_wire_schema(IntentBlueprint, exclude=("builder_overlay",))
-        if mode == "research"
-        else to_portable_wire_schema(IntentBlueprint)
-    )
-    s2_sys = load_prompt_text("stage2_project.txt")
-    # Never pass literature or SHBT into Stage 2 (Section 3.4); only original prompt, evidence bundle, and derivation
-    s2_user = _build_block_b(
-        prompt=prompt_nfc,
-        evidence_bundle=evidence_bundle if mode == "builder" else "",
-        derivation=derivation,
-    )
+        # ---- Stage 2: Constrained blueprint projection (+ at most 1 schema re-ask) ----
+        wire_schema = (
+            to_portable_wire_schema(IntentBlueprint, exclude=("builder_overlay",))
+            if mode == "research"
+            else to_portable_wire_schema(IntentBlueprint)
+        )
+        s2_sys = load_prompt_text("stage2_project.txt")
+        # Never pass literature or SHBT into Stage 2 (Section 3.4); only original prompt, evidence bundle, and derivation
+        s2_user = _build_block_b(
+            prompt=prompt_nfc,
+            evidence_bundle=evidence_bundle if mode == "builder" else "",
+            derivation=derivation,
+        )
 
-    bp: IntentBlueprint | None = None
-    last_schema_err = ""
-    for stage_name in ("nl_stage2", "nl_stage2_reask"):
-        _emit(progress_cb, "nl_stage2_dispatch", {"stage": stage_name})
-        msgs = [{"role": "system", "content": s2_sys}, {"role": "user", "content": s2_user}]
-        if stage_name == "nl_stage2_reask" and last_schema_err:
-            msgs.append({
-                "role": "user",
-                "content": f"Your previous JSON failed schema validation: {last_schema_err}\nOutput a single valid invar.intent.v1 json object.",
-            })
-        s2_res = await _invoke(llm_caller, stage_name, msgs, wire_schema)
-        tier_used = s2_res.tier_used or tier_used
-        recovery_steps.extend(s2_res.recovery_steps)
-        _emit(progress_cb, "nl_stage2_done", {"stage": stage_name, "ok": s2_res.ok, "tier": s2_res.tier_used})
+        bp = None
+        last_schema_err = ""
+        for stage_name in ("nl_stage2", "nl_stage2_reask"):
+            _emit(progress_cb, "nl_stage2_dispatch", {"stage": stage_name})
+            msgs = [{"role": "system", "content": s2_sys}, {"role": "user", "content": s2_user}]
+            if stage_name == "nl_stage2_reask" and last_schema_err:
+                msgs.append({
+                    "role": "user",
+                    "content": f"Your previous JSON failed schema validation: {last_schema_err}\nOutput a single valid invar.intent.v1 json object.",
+                })
+            s2_res = await _invoke(llm_caller, stage_name, msgs, wire_schema)
+            tier_used = s2_res.tier_used or tier_used
+            recovery_steps.extend(s2_res.recovery_steps)
+            _emit(progress_cb, "nl_stage2_done", {"stage": stage_name, "ok": s2_res.ok, "tier": s2_res.tier_used})
 
-        if s2_res.refused:
+            if s2_res.refused:
+                return FrontendResult(
+                    ok=True,
+                    mode=mode,
+                    early_verdict="REFUSED_UNSUITABLE",
+                    refusal_reason=s2_res.refusal_reason or "Provider refused request",
+                    stage1_markdown=derivation,
+                    tier_used=tier_used,
+                    recovery_steps=tuple(recovery_steps),
+                )
+            if not s2_res.ok or s2_res.parsed is None:
+                last_schema_err = s2_res.error or "No valid JSON object returned"
+                continue
+            try:
+                bp = blueprint_from_wire(pre_normalize_raw_blueprint(s2_res.parsed), mode=mode)
+                break
+            except (ValidationError, ValueError) as exc:
+                last_schema_err = str(exc)
+
+        if bp is None:
+            _emit(progress_cb, "nl_unresolved", {"reason": InconclusiveReasonCode.NL_SCHEMA_UNRECOVERABLE.value})
             return FrontendResult(
-                ok=True,
+                ok=False,
                 mode=mode,
-                early_verdict="REFUSED_UNSUITABLE",
-                refusal_reason=s2_res.refusal_reason or "Provider refused request",
+                reason_code=InconclusiveReasonCode.NL_SCHEMA_UNRECOVERABLE,
+                diagnostics=(
+                    DiagnosticItem(
+                        error_code="E_SCHEMA",
+                        offending_collection="root",
+                        offending_id="root",
+                        math_explanation=f"Stage 2 schema validation failed after re-ask: {last_schema_err}",
+                        valid_options=[],
+                    ),
+                ),
                 stage1_markdown=derivation,
                 tier_used=tier_used,
                 recovery_steps=tuple(recovery_steps),
             )
-        if not s2_res.ok or s2_res.parsed is None:
-            last_schema_err = s2_res.error or "No valid JSON object returned"
-            continue
-        try:
-            bp = blueprint_from_wire(pre_normalize_raw_blueprint(s2_res.parsed), mode=mode)
-            break
-        except (ValidationError, ValueError) as exc:
-            last_schema_err = str(exc)
-
-    if bp is None:
-        _emit(progress_cb, "nl_unresolved", {"reason": InconclusiveReasonCode.NL_SCHEMA_UNRECOVERABLE.value})
-        return FrontendResult(
-            ok=False,
-            mode=mode,
-            reason_code=InconclusiveReasonCode.NL_SCHEMA_UNRECOVERABLE,
-            diagnostics=(
-                DiagnosticItem(
-                    error_code="E_SCHEMA",
-                    offending_collection="root",
-                    offending_id="root",
-                    math_explanation=f"Stage 2 schema validation failed after re-ask: {last_schema_err}",
-                    valid_options=[],
-                ),
-            ),
-            stage1_markdown=derivation,
-            tier_used=tier_used,
-            recovery_steps=tuple(recovery_steps),
-        )
 
     # Recover exact numeric bindings that Stage 1 already reviewed but Stage 2
     # occasionally drops during projection.  This is deterministic transcription,
@@ -299,6 +340,7 @@ async def run_frontend(
             mode=mode,
             user_prompt=prompt_nfc,
             locked_symbols=locked_symbols,
+            assume_feasible=assume_feasible,
         )
         if cres.ok:
             if cres.early_verdict is not None:

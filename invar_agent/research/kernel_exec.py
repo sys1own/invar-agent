@@ -183,43 +183,6 @@ def kernel_mode_for_blueprint(bp: ResearchBlueprint) -> str:
     return "rk4_ode"
 
 
-def execution_archetype_for_blueprint(bp: ResearchBlueprint) -> str:
-    text = f"{getattr(bp, 'title', '') or ''} {getattr(bp, 'falsifiable_hypothesis', '') or ''}".lower()
-    if any(
-        k in text
-        for k in (
-            "monte carlo", "ensemble", "replication", "2sls", "wald", "ols",
-            "estimator", "cramer-rao", "cramér-rao", "sample variance", "bootstrap", "welford",
-        )
-    ):
-        return ARCHETYPE_MONTE_CARLO_ENSEMBLE
-    if any(
-        k in text
-        for k in (
-            "fixed point", "fixed-point", "nash equilibrium", "replicator",
-            "bellman", "kkt", "variational inequality", "stationary distribution", "game theory",
-        )
-    ):
-        return ARCHETYPE_EQUILIBRIUM_FIXED_POINT
-    if any(
-        k in text
-        for k in (
-            "bifurcation", "dose-response", "dose response", "parameter sweep",
-            "phase diagram", "roc curve", "hill curve", "titration",
-        )
-    ):
-        return ARCHETYPE_PARAMETER_BIFURCATION_SWEEP
-    return ARCHETYPE_DYNAMICAL_STEPPER
-
-
-def kernel_log_label(mode: str) -> str:
-    if mode == "custom_discrete_map":
-        return "custom discrete-map (z[k+1] = Phi_dt(z[k]))"
-    if mode == "rk4_ode":
-        return "RK4 trajectory"
-    return mode.replace("_", " ")
-
-
 _INVARIANT_FUNCS = {
     "len": len, "abs": abs, "min": min, "max": max, "sum": sum,
     "all": all, "any": any, "sqrt": math.sqrt, "sin": math.sin,
@@ -438,15 +401,6 @@ def _json_safe(tel: Dict[str, float]) -> Dict[str, float]:
         k: (float(v) if isinstance(v, (int, float)) and math.isfinite(float(v)) else 0.0)
         for k, v in (tel or {}).items()
     }
-
-
-def _aggregate_telemetry(results: Sequence[SimulationResult]) -> Dict[str, float]:
-    agg: Dict[str, float] = {}
-    for r in results:
-        for k, v in (r.telemetry or {}).items():
-            if isinstance(v, (int, float)) and math.isfinite(float(v)):
-                agg[k] = float(v)
-    return agg
 
 
 def _pareto_front(variants: Dict[str, Dict[str, float]]) -> List[str]:

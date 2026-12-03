@@ -1,15 +1,6 @@
 """Bounded generic ODE calibration using exact variational sensitivities."""
 from .base import package_name, selected
 from . import hybrid_compute
-from ..dataset_schema import InvarDomainError, infer_dataset_schema
-
-
-def infer_calibration_dataset_schema(file_name: str, headers: list[str], *, known_symbols: set[str] | None = None):
-    """Infer dataset column-to-symbol bindings and SI scale hints (UPG-017 / R5-BUG-017)."""
-    schema, flags = infer_dataset_schema(file_name, headers, known_symbols=known_symbols)
-    if flags and not schema.columns:
-        raise InvarDomainError("; ".join(flags))
-    return schema, flags
 
 
 LOADER = '''import csv

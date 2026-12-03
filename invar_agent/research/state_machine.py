@@ -233,7 +233,7 @@ class ResearchStateMachine:
             ref_v = bp_verdict if (bp_verdict.startswith("REFUSED") and feas is not None) else str(ref_obj.verdict.value).upper()
             if ref_v.startswith("REFUSED"):
                 state.status, state.epistemic_verdict, state.reason_code = "REFUSED", ref_v, ref_v
-                state.refusal = ref_obj.model_dump()
+                state.refusal = ref_obj.model_dump() if hasattr(ref_obj, "model_dump") else dict(ref_obj)
                 state.set_phase("TERMINAL_INCONCLUSIVE")
                 await self._emit("search_log", "refused", {"feasibility": state.refusal})
                 return
@@ -416,7 +416,7 @@ class ResearchStateMachine:
                     else "FORMAL_IHCG_OR_EXECUTION_EVIDENCE_MISSING"
                 )
                 state.meaningfulness_certificate = incomplete_certificate(
-                    state.blueprint.blueprint_id, state.blueprint.falsifiable_hypothesis, reason
+                    state.blueprint.blueprint_id, state.blueprint.falsifiable_hypothesis, reason, diagnostics={"feasibility": state.refusal} if state.refusal else None
                 )
 
         if state.executed_module_digest is not None:
@@ -471,7 +471,7 @@ class ResearchStateMachine:
         await self._emit("accelerator_log", "research_completed", {
             "phase": state.phase, "epistemic_verdict": state.epistemic_verdict,
             "meaningfulness_certificate": state.meaningfulness_certificate.model_dump(mode="json"),
-            "status": state.status, "reason_code": state.reason_code,
+            "status": state.status, "reason_code": state.reason_code, "refusal": state.refusal,
             "compile_repair_count": state.compile_repair_count, "report": state.report,
             "run_id": state.blueprint.blueprint_id, "report_path": str(report_path) if report_path else "",
             "literature_count": self._literature_count() or len(state.literature),

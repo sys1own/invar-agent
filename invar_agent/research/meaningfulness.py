@@ -58,15 +58,6 @@ class EpistemicVerdict(str, Enum):
     INCONCLUSIVE_UNVERIFIED = "INCONCLUSIVE_UNVERIFIED"
 
 
-class ContractClass(str, Enum):
-    VACUOUS = "VACUOUS"
-    TAUTOLOGICAL = "TAUTOLOGICAL"
-    CONSTRAINING = "CONSTRAINING"
-    INFEASIBLE = "INFEASIBLE"
-    INFEASIBLE_UNDER_MODEL = "INFEASIBLE_UNDER_MODEL"
-    UNKNOWN = "UNKNOWN"
-
-
 class SlotSpec(StrictModel):
     slot_idx: int = Field(ge=0)
     symbol: str = Field(min_length=1)

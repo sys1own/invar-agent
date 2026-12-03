@@ -182,7 +182,10 @@ def lerp(a, b, t):
 
 
 def safe_div(a, b):
-    return a / (b if abs(b) > 1e-30 else 1e-30)
+    if not math.isfinite(a) or not math.isfinite(b) or b == 0.0:
+        return float("nan")
+    q = a / b
+    return q if math.isfinite(q) else float("nan")
 
 
 _MASK64 = (1 << 64) - 1

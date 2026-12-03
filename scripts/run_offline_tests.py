@@ -339,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
             "tests/test_no_legacy.py",
             "tests/test_v2_kernel_byte_identity.py",
             "tests/nl/test_contracts_wire.py",
+            "tests/test_loc_budget.py",
             "-q",
             "-n",
             "0",

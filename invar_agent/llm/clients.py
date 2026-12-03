@@ -68,12 +68,22 @@ PROVIDER_API_BASES: Dict[str, str] = {
 # so payloads are built from this table and stripped once on an explicit
 # "unsupported parameter" 400 (see ChatLLMClient.generate).
 _PROVIDER_CAPABILITIES: Dict[str, Dict[str, Any]] = {
-    "gemini": {"supports_temperature": True, "supports_top_p": True, "max_tokens_param": "max_tokens"},
-    "openai": {"supports_temperature": True, "supports_top_p": True, "max_tokens_param": "max_tokens"},
-    "openrouter": {"supports_temperature": True, "supports_top_p": True, "max_tokens_param": "max_tokens"},
-    "deepseek": {"supports_temperature": False, "supports_top_p": False, "max_tokens_param": "max_tokens"},
+    "gemini": {"supports_temperature": True, "supports_top_p": True, "supports_seed": False, "max_tokens_param": "max_tokens"},
+    "openai": {"supports_temperature": True, "supports_top_p": True, "supports_seed": True, "max_tokens_param": "max_tokens"},
+    "openrouter": {"supports_temperature": True, "supports_top_p": True, "supports_seed": False, "max_tokens_param": "max_tokens"},
+    "deepseek": {
+        "supports_temperature": "when_thinking_disabled",
+        "supports_top_p": "when_thinking_disabled",
+        "supports_seed": False,
+        "max_tokens_param": "max_tokens",
+    },
 }
-_DEFAULT_CAPABILITIES: Dict[str, Any] = {"supports_temperature": True, "supports_top_p": True, "max_tokens_param": "max_tokens"}
+_DEFAULT_CAPABILITIES: Dict[str, Any] = {
+    "supports_temperature": True,
+    "supports_top_p": True,
+    "supports_seed": False,
+    "max_tokens_param": "max_tokens",
+}
 
 # Remember (provider, model) pairs that rejected optional sampling params so we
 # strip them preemptively for the rest of the process (no blind retries).
@@ -122,20 +132,40 @@ class ChatLLMClient:
     def _capabilities(self) -> Dict[str, Any]:
         return _PROVIDER_CAPABILITIES.get(self.provider, _DEFAULT_CAPABILITIES)
 
+    @staticmethod
+    def _thinking_disabled(extra_payload: Optional[Dict[str, Any]]) -> bool:
+        if not extra_payload:
+            return False
+        th = extra_payload.get("thinking")
+        if isinstance(th, dict) and th.get("type") == "disabled":
+            return True
+        eb = extra_payload.get("extra_body")
+        return isinstance(eb, dict) and isinstance(eb.get("thinking"), dict) and eb["thinking"].get("type") == "disabled"
+
+    @staticmethod
+    def _cap_enabled(flag: Any, thinking_disabled: bool) -> bool:
+        if flag == "when_thinking_disabled":
+            return thinking_disabled
+        return bool(flag)
+
     def _build_payload(self, messages: List[Dict[str, str]], temperature: float,
                        max_tokens: int, strip_optional: bool = False,
                        extra_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Build the request payload from the provider capability table."""
         caps = self._capabilities()
+        thinking_off = self._thinking_disabled(extra_payload)
         payload: Dict[str, Any] = {"model": self.model, "messages": messages}
         payload[caps.get("max_tokens_param", "max_tokens")] = max_tokens
         if not strip_optional:
-            if caps.get("supports_temperature", True):
+            if self._cap_enabled(caps.get("supports_temperature", True), thinking_off):
                 payload["temperature"] = temperature
-            if caps.get("supports_top_p", True):
+            if self._cap_enabled(caps.get("supports_top_p", True), thinking_off):
                 payload["top_p"] = 1.0
         if extra_payload:
-            payload.update(extra_payload)
+            for k, v in extra_payload.items():
+                if k == "seed" and (strip_optional or not caps.get("supports_seed", False)):
+                    continue
+                payload[k] = v
         return payload
 
     def _post(self, payload: Dict[str, Any]) -> Tuple[Dict[str, Any], float]:
@@ -189,8 +219,10 @@ class ChatLLMClient:
         try:
             data, latency = call_with_retries(lambda: self._post(payload))
         except LLMProviderError as exc:
-            # Retry ONCE without optional params when the provider rejects them (not for schema/tool extra_payload).
-            if not strip_optional and not extra_payload and is_unsupported_param_error(exc):
+            # Retry ONCE without optional params when the provider rejects them (not for schema/tool failures).
+            has_sampling = any(k in payload for k in ("temperature", "top_p", "seed"))
+            has_structured = any(k in payload for k in ("tools", "response_format"))
+            if not strip_optional and (not extra_payload or (has_sampling and not has_structured)) and is_unsupported_param_error(exc):
                 _STRIPPED_OPTIONAL_PARAMS.add((self.provider, self.model))
                 payload = self._build_payload(
                     messages, temperature, max_tokens, strip_optional=True, extra_payload=extra_payload

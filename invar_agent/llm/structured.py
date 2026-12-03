@@ -177,6 +177,8 @@ def call_structured_llm(
         extra_s1: dict[str, Any] = dict(caps.extra_request_payload)
         if route.disable_thinking and caps.supports_thinking and caps.thinking_disable_payload:
             extra_s1.update(caps.thinking_disable_payload)
+        if caps.supports_seed and provider != "deepseek":
+            extra_s1.setdefault("seed", caps.default_seed)
         wire_attempts = 0
         total_in = 0
         total_out = 0
@@ -270,6 +272,8 @@ def call_structured_llm(
         tier_msgs, tier_extra = _prepare_tier_request(active_tier, messages, schema, schema_name, caps)
         if route.disable_thinking and caps.supports_thinking and caps.thinking_disable_payload:
             tier_extra.update(caps.thinking_disable_payload)
+        if caps.supports_seed and provider != "deepseek":
+            tier_extra.setdefault("seed", caps.default_seed)
 
         budget = route.max_tokens
         downgrade_now = False

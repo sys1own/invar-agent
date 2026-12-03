@@ -21,6 +21,8 @@ from invar_agent.builder.uast_models import BuilderArchitectureSpec, BuilderProf
 from invar_agent.builder.research_bridge import build_research_instrument
 from test_builder_state_machine import offline
 
+pytestmark = pytest.mark.xdist_group("builder_profiles")
+
 
 def run_python(root, code=None, args=()):
     environment={**os.environ,'PYTHONPATH':str(root/'src'),'PYTHONDONTWRITEBYTECODE':'1','OPENBLAS_NUM_THREADS':'1'}
