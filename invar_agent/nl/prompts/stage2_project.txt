@@ -36,9 +36,13 @@ RULES
 GRAMMAR AND CONSTRUCTS (the compiler accepts exactly these)
 - Guards and predicates: comparisons < <= > >= == !=, joined by and, or, not. Never a single "="
   inside a guard or if(...). if(cond, a, b) is the only conditional form.
-- There is no call syntax to read a state at a time or an estimator: never write T(0.5, 600),
-  x(5) or expectation(v, t=3). Reduce a trajectory with a functionals entry (op min, max or
-  final over the full horizon, empty window) and refer to the functional id in predicates.
+- Predicates never read a state at a time or call an estimator: never write x(5) or
+  expectation(v, t=3). Add a functionals entry and refer to its id. op is one of max, min, final,
+  peak_abs, period, point, integral, first_time. target is arithmetic over states, observables and
+  parameters; for first_time it is a predicate. Field readings are u[3], u[first], u[last] or
+  u@0.5 (u@x;y on several axes). window_low and window_high bound the time window and are "" for
+  the whole horizon; op point puts the time in window_low.
+- Never write an expression on an equation lhs. Ids use letters, digits and underscore.
 - Never name a symbol e, pi, d, state, dt or a function name; write e_rough, d_pipe, and so on.
 - Every parameter, constant and initial state in the DERIVATION table keeps its numeric value_expr,
   including assumed_default and literature_standard ones. Never leave a value empty when the
@@ -61,7 +65,7 @@ GRAMMAR AND CONSTRUCTS (the compiler accepts exactly these)
   that field. The coordinate symbol is an independent symbol with domain 0..L, the time symbol is
   the independent_var, and a pointwise read such as the midpoint value is a requested quantity,
   not a call like T(0.5, 600).
-- A swept or free variable is a parameter with both domain_low and domain_high set.
+- A swept or quantified free variable is a parameter with both domain_low and domain_high set.
 - A problem with no dynamics (pure algebra) has independent_var "" and declares no time symbol.
 - When the user's data (a file, spreadsheet or table) was not supplied, set feasibility_verdict
   NEEDS_CLARIFICATION and list two or three precise questions in clarification_needed.
@@ -81,9 +85,9 @@ STOCHASTIC MODELS
   desugars it to Euler-Maruyama. Do not declare symbols named dt or dW.
 - mc_samples and seed are SIMULATION_CONFIG values, never HYPOTHESIS_CLAIM predicates.
 - The recurrence index is the independent_var written as x[n]; never declare a separate step
-  count or step size symbol. Estimators such as mean_over_paths or variance_over_paths do not
-  exist: an expectation or variance of a terminal state is stated as a claim on the state itself
-  (functionals op final) and the engine evaluates it over the seeded ensemble.
-- An existence search over a swept parameter ("the smallest k such that ...") has no search
-  primitive: keep the swept parameter with its domain, state the threshold as a HYPOTHESIS_CLAIM
-  about the output (forall_domain over the sweep), and never encode "min"/"argmin" in a predicate.
+  count or step size symbol. Ensemble statistics are functionals whose target is mean(f), variance(f),
+  std(f) or prob(predicate); with op final a bare target means its mean.
+- A request for the smallest or largest parameter value meeting a bound goes in analyses with kind
+  min_satisfying or max_satisfying, parameter set to the swept parameter and output to a functional
+  or observable id; state the bound as an intent item with quantifier boundary_threshold. Never
+  encode "min" or "argmin" in a predicate.

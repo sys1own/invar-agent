@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from typing import get_args, get_origin
 
 import pytest
@@ -201,3 +202,13 @@ def test_bounded_undefined_quantity_is_swept_and_quantifier_prefix_dropped() -> 
     assert {s.name: s.role for s in result.blueprint.symbols} == {"m": "parameter", "n": "parameter"}
     assert result.blueprint.intent_items[0].predicate_expr == "m * n > 30"
     assert any(o.target == "c1_value" for o in result.sealed_sciir.ir.observables)
+
+
+def test_prompts_carry_grammar_only_never_test_vocabulary() -> None:
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    words = (root / "tests/fixtures/nl/live_prompt_vocabulary.txt").read_text(encoding="utf-8").split()
+    for path in sorted((root / "invar_agent/nl/prompts").glob("*.txt")):
+        text = path.read_text(encoding="utf-8").lower()
+        assert [w for w in words if re.search(rf"\b{w}\b", text)] == [], path.name

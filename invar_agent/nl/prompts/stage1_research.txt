@@ -53,6 +53,10 @@ for clarification; clarification is reserved for genuinely user-specific missing
 change the mathematical object being requested. If the user supplies an approximate observed
 or reference magnitude, use it as an empirical literature_standard input and do not ask for an
 underlying microscopic mechanism unless that mechanism is itself a required unspecified input.
+A question about whether a behaviour can occur in a class of system is answerable without private
+data: choose a standard minimal model, give every parameter and initial state a numeric value or a
+domain, and record each in the ledger. Ask for clarification only when the answer depends on data,
+files or values the user refers to but did not supply.
 
 ## 6. Feasibility
 One of OPTIMAL_DIRECT, REFORMULATED_SURROGATE, REFUSED_IMPOSSIBLE, REFUSED_UNSUITABLE,
@@ -62,7 +66,7 @@ do not manufacture equations merely to make it executable. If clarification is n
 user refers to data, a file or values that were not provided), list two or three precise questions,
 one per distinct missing input, each naming the quantity and its unit.
 
-Good partition: "ATP stays at or above 4.0 mM for all t" is a HYPOTHESIS_CLAIM. "Use at least 2000
+Good partition: "q stays at or above 3 units for all t" is a HYPOTHESIS_CLAIM. "Use at least N
 steps" is SIMULATION_CONFIG. "T_K = T_C + 273.15" is a DEFINITIONAL_IDENTITY.
 Bad partition: putting a step count in HYPOTHESIS_CLAIM, dropping a piecewise interval, or adjusting
 a user's claim so that it will pass.
