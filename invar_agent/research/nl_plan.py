@@ -129,9 +129,7 @@ async def plan_with_nl_frontend(
     # SHBT routing precedes projection so registry equations are available before any refusal or failure.
     shbt_res = resolve_shbt_solvability(question)
     if shbt_res.should_activate:
-        extra_context = "
-
-".join(p for p in (extra_context.strip(), shbt_res.evidence_markdown) if p)
+        extra_context = f"{extra_context.strip()}\n\n{shbt_res.evidence_markdown}".strip()
 
     fe: FrontendResult = await run_frontend(
         question, mode="research", llm_caller=nl_caller, evidence_bundle=extra_context,
