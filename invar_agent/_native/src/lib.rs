@@ -259,6 +259,14 @@ fn py_compute_alpha_canonical_system(py: Python<'_>, eqs_json: &str, max_aut_bra
 }
 
 #[pyfunction]
+fn py_si_unit_references(symbols_json: &str) -> PyResult<Vec<usize>> {
+    serde_json::from_str(symbols_json)
+        .map_err(|e| e.to_string())
+        .and_then(|symbols| buckingham_pi::si_references(&symbols))
+        .map_err(PyValueError::new_err)
+}
+
+#[pyfunction]
 #[pyo3(signature = (s_stack, dead_tol=1e-10, svd_tol=1e-10))]
 fn py_compute_sensitivity_svd(py: Python<'_>, s_stack: Vec<Vec<f64>>, dead_tol: f64, svd_tol: f64) -> PyResult<String> {
     py.allow_threads(|| adjoint::compute_sensitivity_svd(&s_stack,dead_tol,svd_tol).and_then(epistemic_json)).map_err(PyValueError::new_err)
@@ -554,6 +562,7 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_check_algebraic_equivalence, m)?)?;
     m.add_function(wrap_pyfunction!(py_canonicalize_csel_expr, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_alpha_canonical_system, m)?)?;
+    m.add_function(wrap_pyfunction!(py_si_unit_references, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_sensitivity_svd, m)?)?;
     m.add_function(wrap_pyfunction!(py_compute_ift_equilibrium_sensitivity, m)?)?;
     m.add_function(wrap_pyfunction!(py_certify_krawczyk_fixed_point, m)?)?;
