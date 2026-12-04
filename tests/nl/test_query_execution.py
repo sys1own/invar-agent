@@ -205,11 +205,27 @@ def test_a_run_with_a_claim_also_runs_its_search_without_touching_the_verdict(tm
         sealed.assert_sealed()
 
 
-def test_claim_on_a_query_output_is_refused_with_a_typed_code(tmp_path: Path) -> None:
+@pytest.mark.serial
+def test_a_false_claim_on_an_event_time_is_falsified_where_the_event_comes_late(tmp_path: Path) -> None:
     quote = "the event time t_hit of z reaching 2 is less than 3 s"
     document = _document(
         [claim("c1", "HYPOTHESIS_CLAIM", "t_hit < 3", quote, "forall_domain", "none", "s")],
         [_functional("t_hit", "first_time", "z < 2")], kind="UNIVERSAL",
+    )
+    state = _run(_PREAMBLE + f"Claim: {quote}.", document, tmp_path)
+    assert state.status == "VERIFIED_FALSIFICATION", (state.reason_code, state.meaningfulness_certificate.failure_reason)
+    certificate = state.meaningfulness_certificate
+    rate = certificate.falsification_certificate.counterexample_theta["r"]
+    assert 3.0 < math.log(3.0) / rate <= 9.0  # the event happens at the witness, after the deadline
+    assert state.ihcg.queries["t_hit"]["op"] == "first_time"
+    assert all(meaningfulness_gates(certificate).values()) and verify_certificate_receipt(certificate)
+
+
+def test_a_claim_on_a_period_is_still_refused_with_a_typed_code(tmp_path: Path) -> None:
+    quote = "the period of z is less than 3 s"
+    document = _document(
+        [claim("c1", "HYPOTHESIS_CLAIM", "z_period < 3", quote, "forall_domain", "none", "s")],
+        [_functional("z_period", "period", "z")], kind="UNIVERSAL",
     )
     with pytest.raises(FormalizationError) as error:
         _run(_PREAMBLE + f"Claim: {quote}.", document, tmp_path)

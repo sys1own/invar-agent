@@ -171,13 +171,15 @@ class IhcgGraph(StrictModel):
     claim_bounds: Bounds | None = None
     claimless: bool = False
     search: dict[str, Any] | None = None  # a requested threshold search; never part of a claim
+    queries: dict[str, dict[str, str]] | None = None  # the meaning of each trajectory query a claim reads
     h_ihcg: str = ""
 
     @model_serializer(mode="wrap")
     def serialize_ihcg(self, handler):
         data = handler(self)
-        if self.search is None:
-            data.pop("search", None)
+        for optional in ("search", "queries"):
+            if data.get(optional) is None:
+                data.pop(optional, None)
         if not self.assumptions_ledger:
             data.pop("assumptions_ledger", None)
         if self.forcing_schedule is None:
@@ -402,7 +404,7 @@ class FalsificationCertificate(StrictModel):
     external_checker_status: Literal["NOT_REQUESTED", "UNAVAILABLE", "VERIFIED", "FAILED"] = "NOT_REQUESTED"
     unresolved_bound_unbounded: bool = False
     effective_max_boxes: int = Field(default=0, ge=0, le=32768)
-    enclosure_method: Literal["NATIVE_STRICT_F64_THRESHOLD", "LIPSCHITZ_GRID"] | None = None
+    enclosure_method: Literal["NATIVE_STRICT_F64_THRESHOLD", "LIPSCHITZ_GRID", "VALIDATED_FLOW_COVER"] | None = None
 
     @property
     def passed(self) -> bool:
@@ -678,7 +680,8 @@ class IhcgCompiler:
         data.update(omega=_bounds(domain), archetype=archetype)
         classify_obligation_evidence(prompt, data, question_kind=question_kind)
         temporal = check_bound_temporal_scope(prompt, data.get("obligations", ()), {
-            name: eq.get("kind") for name, eq in data.get("equations", {}).items() if isinstance(eq, Mapping)
+            **{name: eq.get("kind") for name, eq in data.get("equations", {}).items() if isinstance(eq, Mapping)},
+            **{name: f"TRAJECTORY_{q['op'].upper()}" for name, q in (data.get("queries") or {}).items()},
         })
         if temporal:
             raise ValueError(f"{temporal[0]['code']}: {temporal[0]['message']}")

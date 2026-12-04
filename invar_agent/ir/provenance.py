@@ -170,6 +170,8 @@ _TRAJECTORY_FUNCTIONALS = frozenset({
     "TRAJECTORY_MIN",
     "TRAJECTORY_PEAK_ABS",
     "TRAJECTORY_PERIOD",
+    "TRAJECTORY_INTEGRAL",
+    "TRAJECTORY_FIRST_TIME",
 })
 _TEMPORAL_SCOPE = re.compile(
     r"\b(?:always|ever|never|peaks?|peak[- ]to[- ]peak|windows?|"

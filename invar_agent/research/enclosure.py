@@ -319,18 +319,54 @@ def parameter_probe(graph: Any, search: Mapping[str, Any], contract: Any, famili
     return _flow_probe(graph, search, contract, families, parameter, query)
 
 
+def seal_claim_queries(queries: Any, equations: Mapping[str, Any], domain: dict[str, list[float]], clock: str,
+                       t0: float, span: float) -> dict[str, dict[str, str]]:
+    """The sealed meaning of the queries a claim reads, adding each output's range to `domain`. The range
+    follows from the declared boxes alone, never from a computed trajectory, so it cannot imply the claim."""
+    definitions = {n: _parse(e["expression"]) for n, e in equations.items() if e["kind"] == "ALGEBRAIC"}
+    box = {n: tuple(b) for n, b in {**{n: (v, v) for n, v in _NAMED_CONSTANTS.items()}, **domain}.items()}
+    if clock:
+        box[clock] = (t0, t0 + span)
+    out = {}
+    for query in queries:
+        if query.op == "period" or query.probes or query.aggregator != "NONE":
+            raise ValueError("a period, a spatial probe or an ensemble aggregate cannot be judged yet")
+        if query.op == "first_time":
+            lo, hi = t0, t0 + span
+        else:
+            body = _Inline(definitions, (), [_MAX_INLINED_NODES]).visit(_parse(query.body.replace("^", "**")))
+            value = _iv(body, box)
+            lo, hi = value.lo, value.hi
+            if query.op == "peak_abs":
+                lo, hi = 0.0, max(abs(lo), abs(hi))
+            if query.op == "integral":
+                width = float(Fraction(query.t_end or t0 + span) - Fraction(query.t_start or t0))
+                lo, hi = (v * width if v == 0.0 else math.nextafter(v * width, side) for v, side in ((lo, -math.inf), (hi, math.inf)))
+        if not (math.isfinite(lo) and math.isfinite(hi)):
+            raise ValueError(f"the range of {query.output!r} is unbounded on the declared domain")
+        domain[query.output] = [lo, hi]
+        out[query.output] = {"op": query.op, "body": query.body, "t_start": query.t_start, "t_end": query.t_end, "clock": clock}
+    return out
+
+
 def claim_probe(graph: Any, contract: Any, families: Mapping[str, Any] | None, margin: ast.AST,
                 ) -> tuple[Callable[[Mapping[str, tuple[float, float]]], FlowAnswer], dict[str, tuple[float, float]]]:
     """Bounds of a claim margin over boxes of the model's constants, and the ranged constants it depends on."""
     graph.assert_sealed()
     if families is None:  # without the plan's declarations a discretized field cannot be told from an ODE
         raise EnclosureDeclined("ENCLOSURE_INPUT_UNSUPPORTED", "the run carries no model declarations")
-    system = build_flow_system(graph, {}, contract, families)
+    sealed = getattr(graph, "queries", None) or {}
+    clocks = [{"name": q["clock"], "role": "INDEPENDENT_VAR"} for q in sealed.values() if q["clock"]]
+    system = build_flow_system(graph, {"symbols": clocks[:1]}, contract, families)
     states, given, read = system.request["states"], system.request["parameters"], _variables(margin)
     queries = []
     for name in sorted(read - given.keys()):
         equation = graph.equations.get(name)
-        if equation is not None and equation.kind in REDUCTION_OPS:
+        if name in sealed:
+            queries.append(system.query(name, sealed[name]))
+            read = read | _variables(_Inline(system.definitions, (), [_MAX_INLINED_NODES]).visit(
+                _parse(sealed[name]["body"].replace("^", "**"))))
+        elif equation is not None and equation.kind in REDUCTION_OPS:
             queries.append(system.query(name, {"op": REDUCTION_OPS[equation.kind], "body": equation.state_symbol}))
         elif name in states:
             queries.append(system.query(name, {"op": "final", "body": name}))
@@ -351,10 +387,18 @@ def claim_probe(graph: Any, contract: Any, families: Mapping[str, Any] | None, m
         request = {**system.request, "parameters": {**given, **values}, "time_budget_ms": _SEARCH_CALL_MS,
                    "order": 20 if all(a == b for a, b in box.values()) else 10}
         answers = _call(FlowSystem(request, system.definitions, system.horizon), queries)
-        for answer in answers.values():
-            if answer.status != ENCLOSED:
+        bounds, absent = {}, None
+        for query in queries:
+            answer = answers[query["id"]]
+            if answer.status == ENCLOSED:
+                bounds[query["id"]] = (answer.lo, answer.hi)
+                continue
+            floor = answer.proven_negative_until  # an undecided or absent event is later than every proven prefix
+            if answer.status == EVENT_ABSENT:
+                floor = math.nextafter(float(Fraction(query.get("t_end") or system.request["horizon"])), math.inf)
+            if floor is None:
                 return answer
-        bounds = {n: (a.lo, a.hi) for n, a in answers.items()}
+            absent, bounds[query["id"]] = answer, (floor, math.inf)
         for name in _variables(margin) & given.keys():
             a, b = box.get(name, (float(given[name]),) * 2)
             bounds[name] = (_widened(float(a))[0], _widened(float(b))[1])
@@ -362,15 +406,21 @@ def claim_probe(graph: Any, contract: Any, families: Mapping[str, Any] | None, m
             out = _iv(margin, bounds)
         except (_DomainError, ArithmeticError, ValueError) as exc:
             return FlowAnswer("ENCLOSURE_DOMAIN_UNPROVEN", str(exc)[:200])
+        if absent and not out.hi < 0:  # an event that never happens refutes a deadline and proves nothing else
+            return absent
         return FlowAnswer(ENCLOSED, lo=out.lo, hi=out.hi)
 
     return at, ranged
 
 
 def evaluate_claim(graph: Any, contract: Any, families: Mapping[str, Any] | None, margin: ast.AST) -> dict[str, Any]:
-    """What a cover of the declared constants proves about a universal claim: `PROVED_ON_DOMAIN`, `REFUTED`
-    with a witness point, or `UNDECIDED` with the reason. The record is evidence, not a verdict."""
-    record: dict[str, Any] = {"quantifier": "FORALL", "engine": "validated_flow", "status": "UNDECIDED"}
+    """What a cover of the declared constants proves about a claim: `PROVED_ON_DOMAIN`, `REFUTED` or
+    `UNDECIDED` with the reason. A `witness` is the counterexample of a universal claim or the example of an
+    existential one; the other answer of either needs the whole cover. The record is evidence, not a verdict."""
+    quantifier = getattr(graph, "quantifier_mode", "FORALL")
+    sign = -1 if quantifier == "EXISTS" else 1  # the margin sign a complete cover has to show
+    covered, met = ("REFUTED", "PROVED_ON_DOMAIN") if sign < 0 else ("PROVED_ON_DOMAIN", "REFUTED")
+    record: dict[str, Any] = {"quantifier": quantifier, "engine": "validated_flow", "status": "UNDECIDED"}
     try:
         at, ranged = claim_probe(graph, contract, families, margin)
         environment = [_parse(e) for e in graph.environmental_assumptions]
@@ -383,22 +433,30 @@ def evaluate_claim(graph: Any, contract: Any, families: Mapping[str, Any] | None
         if lo < hi and slot.symbol not in ranged and not clock:
             return {**record, "reason": "ENCLOSURE_STATED_RANGE_NOT_COVERED", "detail": slot.symbol}
 
-    def bounded(box: Mapping[str, tuple[float, float]]) -> FlowAnswer:
-        if any(_variables(e) <= box.keys() and _truth(e, box) is False for e in environment):
-            return FlowAnswer(ENCLOSED, lo=math.inf, hi=math.inf)  # no admissible point to satisfy
-        return at(box)
+    pinned = {n: tuple(b) for n, b in getattr(graph, "omega", {}).items() if b[0] == b[1]}
 
-    cover = cover_domain(bounded, ranged, 1, refused=STRUCTURAL)
-    leaves = [leaf for leaf in cover.leaves if math.isfinite(leaf[1])]
+    def bounded(box: Mapping[str, tuple[float, float]]) -> FlowAnswer:
+        known = {**pinned, **box}
+        admissible = [_truth(e, known) for e in environment if _variables(e) <= known.keys()]
+        if False in admissible:
+            return FlowAnswer(ENCLOSED, lo=sign * math.inf, hi=sign * math.inf)  # no admissible point to judge
+        answer = at(box)
+        if answer.lo is not None and (answer.hi < 0 if sign > 0 else answer.lo > 0) and not all(admissible):
+            return FlowAnswer("ENVIRONMENT_UNDECIDED")  # a witness must lie where the claim is stated
+        return answer
+
+    cover = cover_domain(bounded, ranged, sign, refused=STRUCTURAL)
+    leaves = [leaf for leaf in cover.leaves if math.isfinite(leaf[1]) or math.isfinite(leaf[2])]
     if cover.status == "OPPOSITE":
         leaves = leaves[-1:]
-        record |= {"status": "REFUTED", "witness": cover.witness}
+        record |= {"status": met, "witness": cover.witness}
     elif cover.status == "COMPLETE" and leaves:
-        record["status"] = "PROVED_ON_DOMAIN"
+        record["status"] = covered
     else:
         record["reason"] = cover.reason or "NO_ADMISSIBLE_POINT"
     if leaves and cover.status != "UNDECIDED":
-        record["margin"] = [min(leaf[1] for leaf in leaves), max(leaf[2] for leaf in leaves)]
+        ends = min(leaf[1] for leaf in leaves), max(leaf[2] for leaf in leaves)
+        record["margin"] = [v if math.isfinite(v) else None for v in ends]  # unbounded where an event never happens
     return {**record, "domain": {n: list(b) for n, b in ranged.items()}, "boxes": len(cover.leaves), "calls": cover.calls,
             "digest": blake3.blake3(json.dumps(cover.leaves).encode()).hexdigest()}
 
@@ -406,10 +464,10 @@ def evaluate_claim(graph: Any, contract: Any, families: Mapping[str, Any] | None
 def widen_fidelity(audit: Any, value: float, answer: FlowAnswer) -> Any:
     """Grow the error budget until `value ± epsilon_total` holds the enclosure of the same quantity at the
     same constants. The budget never shrinks, and a value the enclosure excludes fails."""
-    if not audit.passed or answer.status != ENCLOSED:
+    if not audit.passed or answer.status not in (ENCLOSED, EVENT_ABSENT):
         return audit
     reach = audit.epsilon_total + 1e-12 * max(1.0, abs(value))  # the executed value carries its own rounding
-    if answer.lo > value + reach or answer.hi < value - reach:
+    if answer.status == EVENT_ABSENT or not math.isfinite(answer.lo) or answer.lo > value + reach or answer.hi < value - reach:
         return audit.model_copy(update={"passed": False, "failure_reason": "ENCLOSURE_EXECUTABLE_MISMATCH"})
     needed = math.nextafter(max(value - answer.lo, answer.hi - value), math.inf)
     if needed <= audit.epsilon_total:

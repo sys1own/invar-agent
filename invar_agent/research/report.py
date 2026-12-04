@@ -126,13 +126,15 @@ def render_claim_evaluation(record: Dict[str, Any]) -> List[str]:
     lines = ["### Claim on its declared domain", "", f"**Evaluation:** `{record.get('status')}`" + (
         f" (`{record['reason']}`)" if record.get("reason") else ""), ""]
     if record.get("margin"):
-        where = "at the counterexample" if record.get("witness") else "everywhere on the domain"
-        lines.append(f"- Claim margin {where}: [{record['margin'][0]:.12g}, {record['margin'][1]:.12g}] (positive means it holds).")
+        point = "Counterexample" if record.get("status") == "REFUTED" else "Example"
+        where = f"at the {point.lower()}" if record.get("witness") else "everywhere on the domain"
+        ends = ", ".join("unbounded" if v is None else f"{v:.12g}" for v in record["margin"])
+        lines.append(f"- Claim margin {where}: [{ends}] (positive means it holds).")
     if record.get("domain"):
         lines.append("- Constants covered: " + ", ".join(f"`{n}` in [{lo:g}, {hi:g}]" for n, (lo, hi) in record["domain"].items())
                      + f" ({record.get('boxes')} boxes).")
     if record.get("witness"):
-        lines.append("- Counterexample: " + ", ".join(f"`{n}={v:.12g}`" for n, v in record["witness"].items()) + ".")
+        lines.append(f"- {point}: " + ", ".join(f"`{n}={v:.12g}`" for n, v in record["witness"].items()) + ".")
     return [*lines, "", "_This evaluation is evidence; the verdict above also requires every gate._"]
 
 

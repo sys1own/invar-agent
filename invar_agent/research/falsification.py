@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import z3
 
@@ -42,6 +42,7 @@ class MarginSpec:
     evaluator: Callable[[Mapping[str, float]], tuple[float, float]] | None = None
     gradient_enclosure: Callable[[m.Bounds], Sequence[tuple[float, float]]] | None = None
     ihcg_digest: str | None = None
+    cover: Mapping[str, Any] | None = None  # an enclosure cover on which the margin is negative everywhere
 
 
 class _Unresolved(Exception):
@@ -430,6 +431,12 @@ def run_mode2b_exhaustive_refutation(ihcg: IhcgGraph, margin_spec: MarginSpec, f
     deadline = time.monotonic()+1.5
     if _model_feasibility(ihcg, ihcg.omega, deadline) != "SAT":
         return _certificate(mode, ihcg, fidelity, "MODEL_ENVIRONMENT_NOT_CERTIFIED_FEASIBLE", effective_max_boxes=limit)
+    if cover := margin_spec.cover:  # trajectories of an ODE are refuted over the enclosed flow, not a state box
+        sup = cover["margin"][1]
+        reason = None if sup + fidelity.epsilon_total < 0 else "MARGIN_WITHIN_UNCERTAINTY_OR_NOT_NEGATIVE"
+        return _certificate(mode, ihcg, fidelity, reason, certified_sup_upper_bound=sup,
+            certified_refuted_volume_fraction=0.0 if reason else 1.0, certified_subbox_count=cover["boxes"],
+            boxes_evaluated=cover["calls"], effective_max_boxes=max(limit, cover["calls"]), enclosure_method="VALIDATED_FLOW_COVER")
     if margin_spec.evaluator is not None:
         return _lipschitz_grid(ihcg, margin_spec, fidelity, limit, deadline)
     node = _bound_expression(ihcg, margin_spec.expression)

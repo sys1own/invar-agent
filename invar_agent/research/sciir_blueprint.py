@@ -33,6 +33,7 @@ def sciir_temporal_scope_diagnostics(ir, user_prompt: str, question_kind: str):
             "provenance": ob.provenance.model_dump(mode="json") if ob.provenance else None,
         }, question_kind=question_kind))
     reductions = {obs.target: obs.reduction for obs in ir.observables if obs.reduction}
+    reductions |= {q.output: f"TRAJECTORY_{q.op.upper()}" for q in ir.queries}
     return check_bound_temporal_scope(user_prompt, obligations, reductions)
 
 
@@ -314,6 +315,7 @@ def sciir_to_research_blueprint(
     ihcg_obligations: list[dict[str, Any]] = []
     invariants: list[dict[str, Any]] = []
     q_mode = "FORALL"
+    claim_queries: dict[str, Any] = {}
     for ob in ir.obligations:
         lhs_txt = _inline_lets(_render_expr_to_python(ob.lhs_expr, sym_names, for_ihcg=True))
         rhs_txt = _inline_lets(_render_expr_to_python(ob.rhs_expr, sym_names, for_ihcg=True))
@@ -338,10 +340,8 @@ def sciir_to_research_blueprint(
         ihcg_obligations.append(grounded)
         if grounded["obligation_class"] != "HYPOTHESIS_TARGET":
             continue
-        if used := sorted({q.output for q in ir.queries} & set(_re.findall(r"[A-Za-z_]\w*", expr_t))):
-            from invar_agent.ir.diagnostics import Diagnostic, LoweringError
-            raise LoweringError([Diagnostic(code="QUERY_CLAIM_NOT_CERTIFIABLE", field="obligations", symbol=ob.id,
-                                            message=f"Claims on trajectory query outputs {used} cannot be certified yet.")])
+        read = set(_re.findall(r"[A-Za-z_]\w*", expr_t))
+        claim_queries |= {q.output: q for q in ir.queries if q.output in read}
         if ob.quantifier.upper() in {"EXISTS", "BOUNDARY", "FORALL"}:
             q_mode = ob.quantifier.upper()
         invariants.append({
@@ -549,6 +549,27 @@ def sciir_to_research_blueprint(
         ]
         mechanism_params.extend(causal[:1])
 
+    sealed_queries = None
+    if claim_queries:  # after every other domain is final: a query's range follows from them
+        from invar_agent.research.enclosure import seal_claim_queries
+
+        clock = next((s for s in symbols_sorted if s.role == SlotRole.INDEPENDENT_VAR), None)
+        try:
+            if ir.archetype.value != "ODE_PDE":
+                raise ValueError("only a deterministic time-dependent model has trajectory queries")
+            horizon = (clock.name if clock else "", float(clock.initial_or_default) if clock else 0.0, dt * steps)
+            sealed_queries = seal_claim_queries(claim_queries.values(), ihcg_equations, domain, *horizon)
+        except (ValueError, KeyError, ArithmeticError) as exc:
+            from invar_agent.ir.diagnostics import Diagnostic, LoweringError
+            raise LoweringError([Diagnostic(code="QUERY_CLAIM_NOT_CERTIFIABLE", field="obligations", symbol=min(claim_queries),
+                                            message=f"Claims on {sorted(claim_queries)} cannot be certified: {exc}")]) from exc
+        for query in (q for q in claim_queries.values() if q.op != "first_time"):  # an event may never happen
+            try:  # what follows from ranges the question states bounds the claim; a model-declared range does not
+                seal_claim_queries([query], ihcg_equations, stated := dict(claim_bounds), *horizon)
+                claim_bounds[query.output] = stated[query.output]
+            except (ValueError, KeyError, ArithmeticError):
+                continue
+
     arch_map = {
         "ODE_PDE": "ODE_PDE",
         "MONTE_CARLO": "MONTE_CARLO",
@@ -588,6 +609,8 @@ def sciir_to_research_blueprint(
             width = 4.0 * max(widths) + 1e-12
             ihcg_evidence["evidence"]["mc_difference_bounds"] = [-width, width]
 
+    if sealed_queries:
+        ihcg_evidence["evidence"]["queries"] = sealed_queries
     if ir.level_set is not None:
         from invar_agent.research.enclosure import sealed_search
 

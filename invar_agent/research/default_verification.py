@@ -22,8 +22,9 @@ import z3
 from invar_agent import _native
 from . import meaningfulness as m
 from .accretion import code_hash
-from .enclosure import ENCLOSED, claim_probe, evaluate_claim, widen_fidelity
+from .enclosure import ENCLOSED, EVENT_ABSENT, claim_probe, evaluate_claim, widen_fidelity
 from .forcing import apply_forcing, forcing_grid, merge_segment_result
+from .query_algebra import QueryEvaluationError, eval_temporal_query
 from .epistemic import ExecutionEvidence
 from .evolution import _SymbolicKernel
 from .falsification import MarginSpec, WitnessEvaluation, _claim_margin, _model_constraints, _is_formula, _ExactTranslator
@@ -667,6 +668,7 @@ class _Kernel:
             for i,term in enumerate(m._equation_arithmetic(e.expression))}
         purity = json.loads(arena.verify_observational_purity(m._json(expressions)))
         if not purity["valid"]: raise UnsupportedVerification("ARENA_PURITY_VIOLATION")
+        self.queries = self.graph.queries or {}
         self.margin = _claim_margin(self.graph)
         self.raw_margin = _claim_margin(self.graph, substitute_model=False)
         self.functional = copy.deepcopy(self.raw_margin)
@@ -680,8 +682,8 @@ class _Kernel:
             "equation_form":"assignment","functional_expression":ast.unparse(self.functional),
             "functional_controls":{s:self.base[s] for s in self.controls}}
         self.formal["symbol_metadata"] = {s.symbol:{"unit_scale":s.unit_scale} for s in self.graph.slots}
-        self.trace_functional = copy.deepcopy(self.functional)
-        if self.temporal:
+        self.trace_functional = ast.Constant(0.0) if self.queries else copy.deepcopy(self.functional)
+        if self.temporal and not self.queries:
             relevant = m._variables(self.functional) & self.temporal.keys()
             if relevant:
                 if len(relevant) != 1 or m._variables(self.functional)-relevant-set(self.controls):
@@ -715,7 +717,7 @@ class _Kernel:
         dt = self.contract.dt/self.refinement if dt is None else dt
         if steps > 65536: raise UnsupportedVerification("VERIFICATION_GRID_BUDGET_EXCEEDED")
         requested_trace = trace
-        trace = trace or bool(self.temporal)
+        trace = trace or bool(self.temporal) or bool(self.queries)
         if trace:
             tree = ast.parse(code)
             if any(isinstance(n, ast.FunctionDef) and n.name == "_verified_source_step" for n in tree.body):
@@ -735,6 +737,8 @@ class _Kernel:
             initial.append(0.0)
         self._compile(code,already_instrumented=True)
         cpp = self.compiled[code]
+        traced = (index, *[self.slots[e.state_symbol] for e in self.temporal.values()],
+                  *(self.slots.values() if self.queries else ())) if trace else ()
         if self.graph.forcing_schedule is not None:
             try:
                 seg_steps_list = list(forcing_grid(self.graph.forcing_schedule, self.slots, dt, steps))
@@ -749,13 +753,13 @@ class _Kernel:
                         self.machine.bridge.run(
                             cpp, cur_state, dt, n_seg,
                             timeout_seconds=min(2.0, self.contract.timeout_seconds),
-                            trace_slots=(index, *[self.slots[e.state_symbol] for e in self.temporal.values()]) if trace else (),
+                            trace_slots=traced,
                         )
                         if cpp
                         else self.machine.bridge.run_python(
                             code, cur_state, dt, n_seg,
                             timeout_seconds=2.0,
-                            trace_slots=(index, *[self.slots[e.state_symbol] for e in self.temporal.values()]) if trace else (),
+                            trace_slots=traced,
                         )
                     )
                 except KernelExecutionError as error:
@@ -764,7 +768,7 @@ class _Kernel:
                     seg_res = self.machine.bridge.run_python(
                         code, cur_state, dt, n_seg,
                         timeout_seconds=2.0,
-                        trace_slots=(index, *[self.slots[e.state_symbol] for e in self.temporal.values()]) if trace else (),
+                        trace_slots=traced,
                     )
                 if not seg_res.get("finite"):
                     raise UnsupportedVerification("NONFINITE_EXECUTABLE_RESULT")
@@ -772,10 +776,10 @@ class _Kernel:
                 result = merge_segment_result(result, seg_res)
         else:
             try:
-                result = self.machine.bridge.run(cpp, initial, dt, steps, timeout_seconds=min(2.0,self.contract.timeout_seconds),trace_slots=(index,*[self.slots[e.state_symbol] for e in self.temporal.values()]) if trace else ()) if cpp else self.machine.bridge.run_python(code, initial, dt, steps, timeout_seconds=2.0,trace_slots=(index,*[self.slots[e.state_symbol] for e in self.temporal.values()]) if trace else ())
+                result = self.machine.bridge.run(cpp, initial, dt, steps, timeout_seconds=min(2.0,self.contract.timeout_seconds),trace_slots=traced) if cpp else self.machine.bridge.run_python(code, initial, dt, steps, timeout_seconds=2.0,trace_slots=traced)
             except KernelExecutionError as error:
                 if not error.compile_error: raise UnsupportedVerification("EXECUTABLE_SANDBOX_FAILED") from error
-                result = self.machine.bridge.run_python(code, initial, dt, steps, timeout_seconds=2.0,trace_slots=(index,*[self.slots[e.state_symbol] for e in self.temporal.values()]) if trace else ())
+                result = self.machine.bridge.run_python(code, initial, dt, steps, timeout_seconds=2.0,trace_slots=traced)
         if not result.get("finite"): raise UnsupportedVerification("NONFINITE_EXECUTABLE_RESULT")
         audit = purity_audit_from_diag(result["diag"], domain_tag=f"stage{self.state.research_stage}/default", static_purity_passed=True)
         if audit.projected_steps or audit.stabilized_steps: raise UnsupportedVerification("RUNTIME_ENFORCEMENT")
@@ -785,6 +789,8 @@ class _Kernel:
             for j,(name,equation) in enumerate(self.temporal.items(),start=1):
                 samples = (initial[self.slots[equation.state_symbol]],*[float(row[j]) for row in result["trace_values"]])
                 point[name] = m.quadratic_peak(times,samples,minimum=equation.kind == "TRAJECTORY_MIN")[0]
+        if self.queries:
+            self._read_queries(point, initial, result["trace_values"], dt)
         for name,equation in self.outputs.items():
             expected = m._iv(m._parse(equation.expression),{s:(v,v) for s,v in point.items()})
             if not expected.lo <= point[name] <= expected.hi:
@@ -806,11 +812,31 @@ class _Kernel:
                 raise UnsupportedVerification("TRAJECTORY_OUTSIDE_OMEGA")
         trajectory = {s:(float(result.get("trace_min",initial)[i]),float(result.get("trace_max",initial)[i])) for s,i in self.slots.items()}
         self.physical_checks = {o.id:m._truth(m._parse(o.expression),trajectory) is True for o in self.graph.obligations if o.obligation_class == "CONSERVATION_GUARD"}
+        if requested_trace and self.queries:  # a query is one number per grid; its refinement is audited as a value
+            return point,audit,(self.signal_value(point),)*(steps+1)
         if requested_trace:
             before = {s:initial[i] for s,i in self.slots.items()}
             first = _point_value(ast.unparse(self.trace_functional),{**before,**self.formal["functional_controls"]})
             return point,audit,(first,*[float(row[0]) for row in result["trace_values"]])
         return point, audit
+
+    def _read_queries(self, point, initial, trace_values, dt):
+        """Fill each sealed query symbol with its value on this run's state trace."""
+        start = list(initial)
+        if self.graph.forcing_schedule is not None:
+            start = apply_forcing(start, next(iter(forcing_grid(self.graph.forcing_schedule, self.slots, dt, len(trace_values))))[1])
+        head = {s: float(start[i]) for s,i in self.slots.items()}
+        for name,value in self.expected.items():  # algebraic outputs as the initial state implies them
+            head[name] = _point_value(_expression(value), head)
+        offset = 1 + len(self.temporal)
+        rows = [head, *({s: float(row[offset+j]) for j,s in enumerate(self.slots)} for row in trace_values)]
+        clock = next(iter(self.queries.values()))["clock"]
+        times = [head.get(clock, 0.0) + k*dt for k in range(len(rows))]
+        for row,time_now in zip(rows,times):
+            if clock: row[clock] = time_now
+        for name,query in self.queries.items():
+            try: point[name] = eval_temporal_query(query, times, rows)[0]
+            except QueryEvaluationError as exc: raise UnsupportedVerification(exc.code) from exc
 
     def _integrator(self, scheme):
         names = sorted(self.odes)
@@ -876,7 +902,7 @@ class _Kernel:
         try: at, _ = claim_probe(self.graph, self.contract, getattr(self.state, "state_families", None), self.margin)
         except (ValueError, KeyError, SyntaxError, ZeroDivisionError): return audit
         answer = at({k:(float(v),)*2 for k,v in (overrides or {}).items()})
-        if answer.status != ENCLOSED: return audit
+        if answer.status not in (ENCLOSED, EVENT_ABSENT): return audit
         return widen_fidelity(audit, _point_value(ast.unparse(self.raw_margin), self.run(overrides)[0]), answer)
 
 
@@ -957,7 +983,11 @@ class DefaultVerificationRunner:
             purity = m.PurityAudit(static_purity_passed=True,domain_tag="source-binding")
             return ExecutionEvidence(executable_digest=code_hash(code),formal_uast=kernel.formal,purity=purity,
                 identifiability=active,evaluation=WitnessEvaluation(signed_margin=0,epsilon_total=0),fidelity=fidelity)
-        fidelity = kernel.fidelity()
+        try: fidelity = kernel.fidelity()
+        except UnsupportedVerification as exc:
+            if kernel.odes and str(exc) == "EVENT_NOT_REACHED_IN_HORIZON":  # no value to certify; a deadline may be refuted
+                state.claim_evaluation = evaluate_claim(graph, kernel.contract, getattr(state, "state_families", None), kernel.margin)
+            raise
         point, purity = kernel.run()
         margin = _point_value(ast.unparse(kernel.raw_margin),point)
         evaluation = WitnessEvaluation(signed_margin=margin,epsilon_total=fidelity.epsilon_total)
@@ -986,10 +1016,19 @@ class DefaultVerificationRunner:
         point_box = {s: (max(graph.omega[s][0], min(graph.omega[s][1], v)), max(graph.omega[s][0], min(graph.omega[s][1], v))) for s, v in point.items()}
         if not _env_holds_at(point, point_box, max(1e-9, 100.0 * fidelity.epsilon_total)):
             raise UnsupportedVerification("EXECUTION_VIOLATES_ENVIRONMENT")
-        proof = None  # evaluated before the gates, so a true claim that stops at one still shows what was proven
-        if kernel.odes and graph.quantifier_mode == "FORALL" and margin > fidelity.epsilon_total:
+        proof, held = None, {}  # evaluated before the gates, so a claim that stops at one still shows what was proven
+        if kernel.odes and ((graph.quantifier_mode == "FORALL" and margin > fidelity.epsilon_total)
+                or (graph.quantifier_mode == "EXISTS" and margin + fidelity.epsilon_total < 0)):
             proof = state.claim_evaluation = evaluate_claim(
                 graph, kernel.contract, getattr(state, "state_families", None), kernel.margin)
+        if graph.quantifier_mode == "EXISTS" and proof and proof.get("witness"):  # the evidence is taken at the example
+            example, moved = proof["witness"], kernel.fidelity(proof["witness"])
+            there, clean = kernel.run(example)
+            value = _point_value(ast.unparse(kernel.raw_margin), there)
+            box = {s: (max(lo, min(hi, there[s])),)*2 for s,(lo,hi) in graph.omega.items()}
+            if moved.passed and value > moved.epsilon_total and _env_holds_at(there, box, max(1e-9, 100.0 * moved.epsilon_total)):
+                held, fidelity, point, purity, margin = example, moved, there, clean, value
+                evaluation = WitnessEvaluation(signed_margin=margin,epsilon_total=fidelity.epsilon_total)
         targets = [s.symbol for s in graph.slots if s.role in {"DYNAMIC_STATE","DERIVED_OBSERVABLE"}
             and any(s.symbol in m._variables(m._parse(o.expression)) for o in graph.obligations if o.obligation_class == "HYPOTHESIS_TARGET")]
         if not targets: raise UnsupportedVerification("NO_MODEL_DEPENDENT_TARGET")
@@ -1044,9 +1083,10 @@ class DefaultVerificationRunner:
             return ExecutionEvidence(executable_digest=code_hash(code),formal_uast=kernel.formal,purity=purity,
                 identifiability=active,evaluation=evaluation,fidelity=fidelity)
         if margin+fidelity.epsilon_total < 0 and graph.quantifier_mode in {"FORALL","EXISTS"}:
+            covered = proof if proof and graph.quantifier_mode == "EXISTS" and proof["status"] == "REFUTED" else None
             return ExecutionEvidence(executable_digest=code_hash(code),formal_uast=kernel.formal,purity=purity,
                 identifiability=active,evaluation=evaluation,fidelity=fidelity,theta_star=point,
-                margin_spec=MarginSpec(expression=ast.unparse(kernel.margin)))
+                margin_spec=MarginSpec(expression=ast.unparse(kernel.margin), cover=covered))
         if graph.quantifier_mode == "FORALL" and margin + fidelity.epsilon_total >= 0:
             # For universal claims (FORALL), probe domain boundary endpoints of varying
             # mechanism parameters to search for a genuine Mode 2A counterexample witness.
@@ -1117,11 +1157,12 @@ class DefaultVerificationRunner:
             baseline = baseline.model_copy(update={"parameter_overrides":{},"description":"Executed verified prior model"})
         if any(not graph.omega[p][0] <= v <= graph.omega[p][1] and v != 0.0 for p,v in baseline.parameter_overrides.items()):
             raise UnsupportedVerification("NULL_BASELINE_OUTSIDE_DECLARED_DOMAIN")
-        null_fidelity = prior_kernel.fidelity() if prior_kernel is not None else kernel.fidelity(baseline.parameter_overrides, check_guards=not bool(baseline.parameter_overrides))
+        nulled = {**held, **baseline.parameter_overrides}
+        null_fidelity = prior_kernel.fidelity() if prior_kernel is not None else kernel.fidelity(nulled, check_guards=not bool(baseline.parameter_overrides))
         if not null_fidelity.passed:
             return ExecutionEvidence(executable_digest=code_hash(code),formal_uast=kernel.formal,purity=purity,identifiability=active,
                 evaluation=WitnessEvaluation(signed_margin=margin,epsilon_total=null_fidelity.epsilon_total),fidelity=null_fidelity)
-        null,null_purity = prior_kernel.run() if prior_kernel is not None else kernel.run(baseline.parameter_overrides)
+        null,null_purity = prior_kernel.run() if prior_kernel is not None else kernel.run(nulled)
         value = kernel.signal_value(point)
         null_value = kernel.signal_value(null)
         primary = m.SignificanceResult(observables=(value,),fidelity=fidelity)

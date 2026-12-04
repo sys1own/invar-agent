@@ -399,7 +399,9 @@ class CanonicalSignatureEngine:
             evolution = tuple(sorted([(ast.unparse(Substitute().visit(m._parse(e.state_symbol))),
                 ("" if e.kind == "ODE_RHS" else e.kind+":")+_normalized_residual(Substitute().visit(m._parse(e.expression)), True))
                 for e in ihcg.equations.values() if e.kind != "ALGEBRAIC"]+
-                [(ast.unparse(Substitute().visit(m._parse(s.symbol))),"stochastic:"+s.stochastic_role) for s in ihcg.slots if s.stochastic_role]))
+                [(ast.unparse(Substitute().visit(m._parse(s.symbol))),"stochastic:"+s.stochastic_role) for s in ihcg.slots if s.stochastic_role]+
+                [(ast.unparse(Substitute().visit(m._parse(name))), f"query:{q['op']}:{q['t_start']}:{q['t_end']}:"  # what a query symbol means
+                  + ast.unparse(Substitute().visit(m._parse(q["body"])))) for name, q in (ihcg.queries or {}).items()]))
             def predicate(node):
                 if isinstance(node, ast.Constant) and isinstance(node.value, bool): return str(node.value)
                 if isinstance(node, ast.BoolOp):
