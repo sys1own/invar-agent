@@ -1486,6 +1486,8 @@ def compile_and_preflight_blueprint(
                 refs.add(eq_name)
             if eq_obj.get("state_symbol"):
                 refs.add(eq_obj["state_symbol"])
+        for query in (evidence.get("queries") or {}).values():  # a constant may be read by a sealed query alone
+            refs.update((m._variables(m._parse(query["body"])) & declared_slots) - {query.get("clock")})
         return refs, errs
 
     references, parse_errs = _gather_references()

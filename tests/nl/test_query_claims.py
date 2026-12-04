@@ -18,11 +18,11 @@ _PREAMBLE = "A cooling excess u starts at 8 and decays at fractional rate g per 
 
 
 def _case(statement: str, predicate: str, op: str, body: str = "u", window=("", ""), quantifier="forall_domain",
-          ranged: bool = True, scope: str = "window", given: str = ""):
+          ranged: bool = True, scope: str = "window", given: str = "", extra=()):
     document = doc(
         "EXISTENTIAL" if quantifier == "exists_domain" else "UNIVERSAL", "ENGINEERING_CTRL", "Cooling excess.",
         [sym("t", "independent", "min", "0"), sym("u", "state", "1", "8", "0", "9"),
-         sym("g", "parameter" if ranged else "constant", "1/min", "0.5", *(("0.2", "0.9") if ranged else ("", "")))],
+         sym("g", "parameter" if ranged else "constant", "1/min", "0.5", *(("0.2", "0.9") if ranged else ("", ""))), *extra],
         [eq("eq_u", "ode", "d(u)/dt", "-g*u")],
         items=[claim("c1", "HYPOTHESIS_CLAIM", predicate, statement, quantifier, scope)],
         functionals=[_functional("u_q", op, body) | {"window_low": window[0], "window_high": window[1]}],
@@ -108,3 +108,13 @@ def test_an_event_that_misses_its_deadline_everywhere_is_recorded_but_not_certif
     assert "EVENT_NOT_REACHED_IN_HORIZON" in certificate.failure_reason
     assert certificate.diagnostics["claim_evaluation"]["status"] == "REFUTED"
     assert "unbounded" in state.report
+
+
+def test_a_constant_that_only_the_query_reads_is_kept_in_the_model(tmp_path: Path) -> None:
+    statement = "for every g the time at which u first falls under the floor of 4 is below 2 minutes"
+    state = _run(*_case(statement, "u_q < 2", "first_time", "u < floor_level", scope="none",
+                        given="The floor is 4. ", extra=(sym("floor_level", "constant", "1", "4"),)), tmp_path)
+    assert state.status == "VERIFIED_FALSIFICATION", (state.reason_code, state.meaningfulness_certificate.failure_reason)
+    rate = state.meaningfulness_certificate.falsification_certificate.counterexample_theta["g"]
+    assert math.log(2.0) / rate > 2.0
+    assert "floor_level" in {slot.symbol for slot in state.ihcg.slots}
