@@ -15,7 +15,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Tuple
 
 try:  # pragma: no cover - import guard
     import z3  # type: ignore
@@ -530,6 +530,18 @@ def _extract_blueprint_candidates(blueprint: Any, prompt_nfc: str) -> Tuple[List
     return cands, skipped, raw_sym_nodes
 
 
+def _quickxplain(is_unsat: Callable[[Tuple[int, ...]], bool], bg: Tuple[int, ...], cands: Tuple[int, ...]) -> List[int]:
+    # Module level on purpose: a nested recursive function is a reference cycle, which keeps the Z3
+    # formulas behind ``is_unsat`` alive past the actor task and lets another thread finalize them.
+    if not cands or is_unsat(bg):
+        return []
+    if len(cands) == 1:
+        return list(cands)
+    mid = len(cands) // 2
+    first = _quickxplain(is_unsat, bg + cands[mid:], cands[:mid])
+    return first + _quickxplain(is_unsat, bg + tuple(first), cands[mid:])
+
+
 def _check_blueprint_smt_locked(blueprint: Any, prompt: str = "", timeout_ms: int = 2000) -> BlueprintSMTResult:
     from ..runtime.isolation import is_on_z3_thread
     assert is_on_z3_thread()
@@ -586,13 +598,7 @@ def _check_blueprint_smt_locked(blueprint: Any, prompt: str = "", timeout_ms: in
             return cache[key]
 
         if len(core_idxs) > 1:
-            def _quickxplain(bg: Tuple[int, ...], cand_idxs: Tuple[int, ...]) -> List[int]:
-                if not cand_idxs or _check(bg) == z3.unsat: return []
-                if len(cand_idxs) == 1: return list(cand_idxs)
-                mid = len(cand_idxs) // 2
-                first = _quickxplain(bg + cand_idxs[mid:], cand_idxs[:mid])
-                return first + _quickxplain(bg + tuple(first), cand_idxs[mid:])
-            core_idxs = sorted(_quickxplain((), tuple(core_idxs)))
+            core_idxs = sorted(_quickxplain(lambda idxs: _check(idxs) == z3.unsat, (), tuple(core_idxs)))
 
         core_t = tuple(core_idxs)
         minimal = bool(core_t) and _check(core_t) == z3.unsat and all(_check(core_t[:j] + core_t[j + 1:]) == z3.sat for j in range(len(core_t)))
