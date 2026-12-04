@@ -84,13 +84,18 @@ def sciir_to_research_blueprint(
     mechanism_params: list[str] = []
     control_values: dict[str, float] = {}
 
-    ledger = extract_claim_ledger(user_prompt)
+    ledger = extract_claim_ledger(user_prompt, symbols_sorted)
     from invar_agent.research.claim_ledger import user_locked_constants
 
     control_names = {s.name for s in symbols_sorted if s.role in (SlotRole.CONSTANT, SlotRole.CONTROL_PARAM)}
     locked = user_locked_constants(ledger, control_names)
     claim_bounds = {name: list(bounds) for name, bounds in ledger.intervals.items() if name in sym_names}
     claim_bounds |= {name: list(bounds) for name, bounds in ledger.ranges.items() if name in control_names}
+    if ir.archetype.value == "ODE_PDE":  # a clock range that leaves out the start is a window inside the run
+        for s in symbols_sorted:
+            if s.role == SlotRole.INDEPENDENT_VAR and s.name in claim_bounds:
+                if not claim_bounds[s.name][0] <= s.initial_or_default <= claim_bounds[s.name][1]:
+                    del claim_bounds[s.name]
 
     for idx, s in enumerate(symbols_sorted):
         si_dim = [
@@ -360,7 +365,6 @@ def sciir_to_research_blueprint(
         t0, t1 = ir.config.t_span
         span = max(1e-6, float(t1) - float(t0))
         # ARCH-006: If no explicit user duration, ensure horizon >= 10x slowest SI timescale
-        ledger = extract_claim_ledger(user_prompt)
         if ledger.duration_si_s is None:
             rate_values: list[float] = []
             for s in symbols_sorted:
@@ -408,7 +412,6 @@ def sciir_to_research_blueprint(
         except Exception:
             _time_scale_frac = Fraction(1)
 
-    ledger = extract_claim_ledger(user_prompt)
     _has_horizon_override = (
         horizon_override is not None
         and len(horizon_override) == 2
