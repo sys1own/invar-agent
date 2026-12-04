@@ -1,14 +1,16 @@
-"""Fail-closed execution of trajectory queries and level-set brackets for claimless runs.
+"""Fail-closed execution of trajectory queries and threshold searches.
 
 A query of an ODE model is reported with the validated enclosure of the sealed equations
 (`VALIDATED_FLOW`). Three nested time grids evaluate the executable as an independent cross-check, and
 where the engine declines a query their estimate is reported, labelled `TRAJECTORY_FUNCTIONAL`.
-Anything that can be neither enclosed nor bounded ends `INCONCLUSIVE_UNVERIFIED` with a typed reason;
-a level-set bracket is reported but never certified.
+A threshold search is certified by an exclusion cover of its parameter range; where nothing can be
+enclosed a sampling scan is recorded as an estimate only. Anything that can be neither enclosed nor
+bounded ends `INCONCLUSIVE_UNVERIFIED` with a typed reason.
 """
 from __future__ import annotations
 
 from dataclasses import asdict
+import json
 import math
 from typing import Any, Mapping
 
@@ -17,14 +19,14 @@ import blake3
 from invar_agent.ir.forcing import apply_forcing, forcing_grid, merge_segment_result
 
 from .claims import ComputationCertificate, ComputedQuantity, seal_computation_certificate
-from .enclosure import ENCLOSED, EVENT_ABSENT, FlowAnswer, enclose_queries
-from .epistemic import incomplete_certificate
+from .enclosure import (ENCLOSED, EVENT_ABSENT, REDUCTION_OPS, STRUCTURAL, FlowAnswer, enclose_queries,
+                        parameter_probe, query_for_output, threshold_truth)
+from .epistemic import incomplete_certificate, with_computed_evidence
 from .equilibrium import equilibrium_summary
 from .kernel_purity import instrument_purity
-from .level_set import search_level_set
+from .level_set import certify_level_set, search_level_set
 from .query_algebra import QueryEvaluationError, eval_temporal_query, run_coarse_spatial_companion
 
-_REDUCTION_OPS = {"TRAJECTORY_MAX": "max", "TRAJECTORY_MIN": "min", "TRAJECTORY_FINAL": "final"}
 _MIN_COARSE_STEPS = 200
 # Failures of the grid estimator itself, which a proof about the same query supersedes.
 _ESTIMATOR_LIMITS = {"QUERY_NOT_GRID_CONVERGED", "EVENT_NOT_REACHED_IN_HORIZON", "PERIOD_NOT_ESTABLISHED"}
@@ -115,39 +117,119 @@ class _TraceRunner:
         return value, bound
 
 
-def _query_for_output(sci: Mapping[str, Any], output: str) -> dict[str, Any]:
-    for query in sci.get("queries") or []:
-        if query["output"] == output:
-            return dict(query)
-    for obs in sci.get("observables") or []:
-        if obs.get("target") == output and obs.get("reduction") in _REDUCTION_OPS:
-            return {"output": output, "op": _REDUCTION_OPS[obs["reduction"]], "body": obs["expr"]["name"]}
-    return {"output": output, "op": "final", "body": output}
-
-
 # A scan proves nothing about the points it did not visit, so its statuses are never reported as verdicts.
 _SCAN_STATUS = {
     "CERTIFIED": "SCAN_CROSSING_BRACKETED", "VERIFIED_EVERYWHERE": "SCAN_SATISFIED_AT_EVERY_SAMPLE",
     "VERIFIED_NOWHERE": "SCAN_SATISFIED_AT_NO_SAMPLE", "BOUNDARY_NOT_IN_DOMAIN": "SCAN_FOUND_NO_CROSSING",
     "INCONCLUSIVE_UNVERIFIED": "SCAN_UNRESOLVED",
 }
+_CERTIFIED_SEARCH = {"BOUNDARY_CERTIFIED", "SATISFIED_AT_RANGE_END", "NOT_SATISFIABLE_IN_RANGE"}
 
 
-def _search_boundary(runner: _TraceRunner, sci: Mapping[str, Any]) -> dict[str, Any]:
-    spec = sci["level_set"]
+def _scan_boundary(runner: _TraceRunner, search: Mapping[str, Any], lo: float, hi: float) -> dict[str, Any]:
+    spec, query = search["level_set"], search["query"]
+    try:
+        found = search_level_set(
+            lambda p: runner.evaluate(query, {spec["parameter"]: p}), p_min=lo, p_max=hi,
+            comparator=spec["comparator"], threshold=spec["threshold"], want=spec["want"],
+        )
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
+        return {"status": "SCAN_FAILED", "reason": getattr(exc, "code", "QUERY_EXECUTION_UNVERIFIED")}
+    return {**asdict(found), "status": _SCAN_STATUS[found.status]}
+
+
+def _cross_check(runner: _TraceRunner, query: Mapping[str, Any], parameter: str, end: tuple[float, FlowAnswer]) -> None:
+    """The executable, evaluated at an end of a certified search, may not contradict its enclosure."""
+    try:
+        _checked_value(runner, query, end[1], {parameter: end[0]})
+    except QueryEvaluationError as exc:
+        if exc.code not in _ESTIMATOR_LIMITS:
+            raise
+
+
+def _end_record(end: tuple[float, FlowAnswer] | None) -> dict[str, Any] | None:
+    if end is None:
+        return None
+    parameter, answer = end
+    bounded = answer.lo is not None and math.isfinite(answer.hi)
+    return {"p": parameter, "status": answer.status, "value": [answer.lo, answer.hi] if bounded else None,
+            "at_least": None if bounded else answer.lo}
+
+
+def _certified_search(runner: _TraceRunner, search: Mapping[str, Any]) -> dict[str, Any]:
+    """The record of a sealed threshold search: what is proven, over what range, at which other values."""
+    spec, query = search["level_set"], search["query"]
     parameter = spec["parameter"]
     if parameter not in runner.graph.omega or parameter not in runner.slots:
         raise QueryEvaluationError("BOUNDARY_PARAMETER_UNBOUND", f"{parameter!r} has no executable domain")
     lo, hi = runner.graph.omega[parameter]
     if not lo < hi:
         raise QueryEvaluationError("BOUNDARY_PARAMETER_UNBOUND", f"{parameter!r} has a degenerate domain")
-    query = _query_for_output(sci, spec["query_output"])
-    found = search_level_set(
-        lambda p: runner.evaluate(query, {parameter: p}), p_min=lo, p_max=hi,
-        comparator=spec["comparator"], threshold=spec["threshold"], want=spec["want"],
+    record: dict[str, Any] = {**spec, "output": spec["query_output"], "op": query["op"], "body": query["body"], "range": [lo, hi]}
+    runner.graph.assert_sealed()
+    try:
+        probe = parameter_probe(runner.graph, search, runner.contract, runner.families)
+    except (ValueError, KeyError, SyntaxError, ZeroDivisionError) as exc:
+        return {**record, "status": "BOUNDARY_NOT_CERTIFIED", "reason": getattr(exc, "code", "ENCLOSURE_INPUT_UNSUPPORTED"),
+                "detail": str(exc)[:200], "scan": _scan_boundary(runner, search, lo, hi)}
+    steps = [0]
+
+    def enclose(a: float, b: float) -> FlowAnswer:
+        answer = probe.at(a, b)
+        steps[0] += answer.steps
+        return answer
+
+    found = certify_level_set(
+        enclose, lambda answer: threshold_truth(answer, spec["comparator"], spec["threshold"]),
+        p_min=lo, p_max=hi, want=spec["want"], continuous=query["op"] not in ("first_time", "period"),
     )
-    return {"level_set": {**asdict(found), "status": _SCAN_STATUS[found.status], "parameter": parameter, "output": spec["query_output"],
-                          "comparator": spec["comparator"], "threshold": spec["threshold"], "certified_verdict": False}}
+    if found.status != "BOUNDARY_NOT_CERTIFIED":
+        for end in (found.satisfied, found.unsatisfied):
+            if end is not None:
+                _cross_check(runner, query, parameter, end)
+    start = lo if spec["want"] == "min" else hi
+    bracket = {"BOUNDARY_CERTIFIED": lambda: sorted((found.excluded_to, found.satisfied[0])),
+               "SATISFIED_AT_RANGE_END": lambda: [start, start]}.get(found.status, lambda: None)()
+    record.update(
+        status=found.status, reason=found.reason, engine=probe.engine, held=dict(probe.held), bracket=bracket,
+        crossing=sorted(found.crossing) if found.crossing else None,
+        excluded={"from": start, "to": found.excluded_to, "boxes": len(found.excluded),
+                  "digest": blake3.blake3(json.dumps(found.excluded).encode()).hexdigest()},
+        satisfied=_end_record(found.satisfied), unsatisfied=_end_record(found.unsatisfied),
+        calls=found.calls, steps=steps[0],
+    )
+    if found.reason in STRUCTURAL:
+        record["scan"] = _scan_boundary(runner, search, lo, hi)
+    return record
+
+
+def _boundary_quantity(record: Mapping[str, Any], units: Mapping[str, str]) -> ComputedQuantity | None:
+    if record["status"] not in _CERTIFIED_SEARCH:
+        return None
+    parameter, absent = record["parameter"], record["status"] == "NOT_SATISFIABLE_IN_RANGE"
+    lo, hi = (0.0, 0.0) if absent else record["bracket"]  # an absence is a satisfying set of measure zero
+    name = f"measure of {parameter} meeting the condition" if absent else f"{record['want']} {parameter}"
+    return ComputedQuantity(
+        name=name, unit=units.get(parameter, "1"), value=0.5 * lo + 0.5 * hi, lo=lo, hi=hi, epsilon_total=0.5 * (hi - lo),
+        expression=f"{record['want']} {parameter}: {record['op']}({record['body']}) {record['comparator']} {record['threshold']!r}",
+        method="VALIDATED_BOUNDARY",
+    )
+
+
+def attach_search_evidence(state: Any, planner_result: Mapping[str, Any], bridge: Any) -> None:
+    """A claim run that also asked for a search runs it; the result is signed beside the verdict and
+    read by no gate."""
+    graph = state.ihcg
+    if graph is None or graph.claimless or graph.search is None or state.executed_module_digest is None:
+        return
+    sci = planner_result.get("sci_ir") if isinstance(planner_result.get("sci_ir"), Mapping) else {}
+    try:
+        runner = _TraceRunner(state, bridge, sci, planner_result.get("state_families") or {})
+        record = _certified_search(runner, graph.search)
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
+        record = {**graph.search["level_set"], "status": "BOUNDARY_NOT_CERTIFIED",
+                  "reason": getattr(exc, "code", "QUERY_EXECUTION_UNVERIFIED"), "detail": str(exc)[:300]}
+    state.meaningfulness_certificate = with_computed_evidence(state.meaningfulness_certificate, {"boundary": record})
 
 
 def _telemetry_quantities(state: Any) -> list[ComputedQuantity]:
@@ -163,18 +245,19 @@ def _telemetry_quantities(state: Any) -> list[ComputedQuantity]:
 def _requested_queries(sci: Mapping[str, Any], steady: bool) -> list[dict[str, Any]]:
     """Explicit queries plus requested trajectory reductions; a bare time model reports its final states and outputs."""
     queries = [dict(q) for q in sci.get("queries") or []]
-    queries += [_query_for_output(sci, o["target"]) for o in sci.get("observables") or [] if o.get("reduction") in _REDUCTION_OPS]
+    queries += [query_for_output(sci, o["target"]) for o in sci.get("observables") or [] if o.get("reduction") in REDUCTION_OPS]
     if not queries and not steady and sci.get("archetype") == "ODE_PDE":
         queries = [{"output": s["name"], "op": "final", "body": s["name"]} for s in sci.get("symbols", []) if s.get("role") == "STATE"]
-        queries += [_query_for_output(sci, o["target"]) for o in sci.get("observables") or []]  # a derived value is an answer too
+        queries += [query_for_output(sci, o["target"]) for o in sci.get("observables") or []]  # a derived value is an answer too
     return queries[:32]
 
 
-def _checked_value(runner: _TraceRunner, query: Mapping[str, Any], proof: FlowAnswer) -> tuple[float, float, float, str]:
+def _checked_value(runner: _TraceRunner, query: Mapping[str, Any], proof: FlowAnswer,
+                   overrides: Mapping[str, float] | None = None) -> tuple[float, float, float, str]:
     """`(value, lo, hi, method)` of one query. The enclosure decides; the grid estimate cross-checks
     it, and stands in, under its own label, only where the engine declines."""
     try:
-        value, bound = runner.evaluate(query)
+        value, bound = runner.evaluate(query, overrides) if overrides else runner.evaluate(query)
     except QueryEvaluationError as exc:
         if exc.code not in _ESTIMATOR_LIMITS:
             raise
@@ -195,13 +278,25 @@ def _checked_value(runner: _TraceRunner, query: Mapping[str, Any], proof: FlowAn
     return value, low, high, "TRAJECTORY_FUNCTIONAL"
 
 
-def _query_quantities(runner: _TraceRunner, sci: Mapping[str, Any], queries: list[dict[str, Any]]
-                      ) -> tuple[list[ComputedQuantity], dict[str, Any]]:
-    units = {s["name"]: s["dimension"].get("unit_label") or "1" for s in sci.get("symbols", [])}
+def _units(sci: Mapping[str, Any]) -> dict[str, str]:
+    return {s["name"]: s["dimension"].get("unit_label") or "1" for s in sci.get("symbols", [])}
+
+
+def _query_quantities(runner: _TraceRunner, sci: Mapping[str, Any], queries: list[dict[str, Any]],
+                      searched: str | None = None) -> tuple[list[ComputedQuantity], dict[str, Any]]:
+    """`searched` names the output of a threshold search: that its nominal value cannot be bounded
+    does not withhold the search, which is the request."""
+    units = _units(sci)
     proofs = enclose_queries(runner.graph, sci, runner.contract, runner.families, queries)
     out, audits = [], {}
     for query, proof in zip(queries, proofs):
-        value, lo, hi, method = _checked_value(runner, query, proof)
+        try:
+            value, lo, hi, method = _checked_value(runner, query, proof)
+        except QueryEvaluationError as exc:
+            if query["output"] != searched or exc.code not in _ESTIMATOR_LIMITS:
+                raise
+            audits[query["output"]] = {**proof.audit(), "unreported": exc.code}
+            continue
         out.append(ComputedQuantity(
             name=query["output"], expression=f"{query['op']}({query['body']})", unit=units.get(query["output"], "1"),
             value=value, lo=lo, hi=hi, epsilon_total=max(value - lo, hi - value), method=method,
@@ -237,37 +332,45 @@ def seal_claimless_run(state: Any, planner_result: Mapping[str, Any], bridge: An
     """Attach the computation certificate of a claimless run, or fail closed with a typed reason."""
     sci = planner_result.get("sci_ir") if isinstance(planner_result.get("sci_ir"), Mapping) else {}
     steady = planner_result.get("equilibrium_analytics") or {}
+    search = getattr(state.ihcg, "search", None)
     queries = _requested_queries(sci, bool(steady))
+    boundary: dict[str, Any] | None = None
     try:
+        if sci.get("level_set") and search is None:
+            raise QueryEvaluationError("BOUNDARY_SEARCH_UNSEALED", "The requested search is not part of the sealed graph")
         runner = None
-        if queries or sci.get("level_set"):
+        if queries or search:
             runner = _TraceRunner(state, bridge, sci, planner_result.get("state_families") or {})
-        if runner is not None and sci.get("level_set"):
-            found = _search_boundary(runner, sci)
-            summary = found["level_set"]
-            _unverified(state, "BOUNDARY_BRACKET_NOT_CERTIFIED",
-                        f"{summary['status']} p* in [{summary['p_lo']}, {summary['p_hi']}] for {summary['parameter']}", found)
-            return
+        if search:
+            boundary = _certified_search(runner, search)
         if steady and not steady.get("equilibria"):
             _unverified(state, steady.get("error", "NO_CERTIFIED_EQUILIBRIUM"), steady.get("detail", ""),
-                        {"equilibrium": dict(steady)})
+                        {"equilibrium": dict(steady), **({"boundary": boundary} if boundary else {})})
             return
-        quantities, audits = _equilibrium_quantities(sci, steady) if steady else [], {}
+        found = _boundary_quantity(boundary, _units(sci)) if boundary else None
+        quantities = ([found] if found else []) + (_equilibrium_quantities(sci, steady) if steady else [])
+        audits: dict[str, Any] = {}
         if runner is not None:
-            computed, audits = _query_quantities(runner, sci, queries)
+            computed, audits = _query_quantities(runner, sci, queries, search["level_set"]["query_output"] if search else None)
             quantities += computed
         elif not steady and sci.get("archetype") != "FIXED_POINT":  # a fixed-point kernel trace holds residuals, not values
             quantities += _telemetry_quantities(state)
+        if boundary and found is None:
+            _unverified(state, boundary["status"], f"{boundary['reason']} while searching {boundary['parameter']}",
+                        {"boundary": boundary, "quantities": [q.model_dump(mode="json") for q in quantities]})
+            return
         if not quantities:
             raise QueryEvaluationError("NO_COMPUTED_QUANTITY", "The run produced no bounded value for this request")
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
-        _unverified(state, getattr(exc, "code", "QUERY_EXECUTION_UNVERIFIED"), str(exc)[:300])
+        _unverified(state, getattr(exc, "code", "QUERY_EXECUTION_UNVERIFIED"), str(exc)[:300],
+                    {"boundary": boundary} if boundary else None)
         return
     state.meaningfulness_certificate = seal_computation_certificate(ComputationCertificate(
         run_id=state.blueprint.blueprint_id,
         ihcg_digest=getattr(state.ihcg, "h_ihcg", "") or "0" * 64,
         uast_digest=state.executed_module_digest or "0" * 64,
         purity_audit={"preserved_vs_enforced": {k: str(v) for k, v in state.preserved_vs_enforced.items()}},
-        fidelity_audits=audits, quantities=tuple(quantities[:32]), claim_set_digest=blake3.blake3(b"claimless").hexdigest(), blake3_receipt="0" * 64,
+        fidelity_audits=audits, quantities=tuple(quantities[:32]), boundary=boundary,
+        claim_set_digest=blake3.blake3(b"claimless").hexdigest(), blake3_receipt="0" * 64,
     ))
     state.status = state.epistemic_verdict = "COMPUTED_NO_CLAIM"

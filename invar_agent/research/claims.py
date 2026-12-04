@@ -4,7 +4,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 
 
@@ -256,6 +256,7 @@ class ComputedQuantity(_Strict):
         "ODE_GCI",
         "TRAJECTORY_FUNCTIONAL",
         "VALIDATED_FLOW",
+        "VALIDATED_BOUNDARY",
         "FIXED_POINT_KRAWCZYK",
         "MC_EMPIRICAL_BERNSTEIN",
     ]
@@ -273,7 +274,15 @@ class ComputationCertificate(_Strict):
     quantities: tuple[ComputedQuantity, ...]
     claim_set_digest: str
     assumptions_ledger: tuple[_Any, ...] = ()
+    boundary: dict[str, _Any] | None = None  # the record of a certified threshold search
     blake3_receipt: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_serializer(mode="wrap")
+    def serialize_computation(self, handler):
+        data = handler(self)
+        if self.boundary is None:  # certificates sealed without a search keep their receipts
+            data.pop("boundary", None)
+        return data
 
 
 def seal_computation_certificate(cert: ComputationCertificate) -> ComputationCertificate:

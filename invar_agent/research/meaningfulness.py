@@ -170,11 +170,14 @@ class IhcgGraph(StrictModel):
     forcing_schedule: ForcingSchedule | None = None
     claim_bounds: Bounds | None = None
     claimless: bool = False
+    search: dict[str, Any] | None = None  # a requested threshold search; never part of a claim
     h_ihcg: str = ""
 
     @model_serializer(mode="wrap")
     def serialize_ihcg(self, handler):
         data = handler(self)
+        if self.search is None:
+            data.pop("search", None)
         if not self.assumptions_ledger:
             data.pop("assumptions_ledger", None)
         if self.forcing_schedule is None:
@@ -515,11 +518,13 @@ class MeaningfulnessCertificate(StrictModel):
     uast_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     assumptions_ledger: tuple[FormalizationAssumptionRecord, ...] = ()
     failure_reason: str | None = None
+    computed_evidence: dict[str, Any] | None = None  # signed beside the verdict; no gate reads it
     blake3_receipt: str = Field(pattern=r"^[0-9a-f]{64}$")
 
     @model_serializer(mode="wrap")
     def serialize_certificate(self, handler):
         data = handler(self)
+        if data.get("computed_evidence") is None: data.pop("computed_evidence", None)
         if data.get("certified_valid_domain") is None: data.pop("certified_valid_domain",None)
         if not self.assumptions_ledger: data.pop("assumptions_ledger", None)
         if data.get("failure_reason") is None: data.pop("failure_reason", None)

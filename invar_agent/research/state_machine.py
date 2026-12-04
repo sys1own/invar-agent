@@ -399,7 +399,7 @@ class ResearchStateMachine:
         """CERTIFIED | TERMINAL_INCONCLUSIVE -> SEALED: certificate, report, Vault v2, SSE terminal."""
         from ..llm.telemetry import get_llm_telemetry_summary
         from .epistemic import incomplete_certificate
-        from .query_runner import seal_claimless_run
+        from .query_runner import attach_search_evidence, seal_claimless_run
         from .report import render_meaningfulness_certificate
         from .reporter import generate_comprehensive_research_report
         from .vault import ResearchVaultManager
@@ -417,6 +417,7 @@ class ResearchStateMachine:
                 state.meaningfulness_certificate = incomplete_certificate(
                     state.blueprint.blueprint_id, state.blueprint.falsifiable_hypothesis, reason, diagnostics={"feasibility": state.refusal} if state.refusal else None
                 )
+        attach_search_evidence(state, pr, self.bridge)
 
         if state.executed_module_digest is not None:
             archived = state.blueprint.unified_module_code or state.blueprint.code_template or ""

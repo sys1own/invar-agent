@@ -111,6 +111,51 @@ def rank_literature_by_relevance(
     return [x[2] for x in scored]
 
 
+def _render_end(record: Dict[str, Any], key: str) -> str:
+    end = record.get(key)
+    if not end:
+        return ""
+    value = end.get("value")
+    bound = f"in [{value[0]:.12g}, {value[1]:.12g}]" if value else (
+        f"later than {end['at_least']:.12g}" if end.get("at_least") is not None else f"undecided (`{end['status']}`)")
+    return f"- At `{record['parameter']} = {end['p']:.12g}` the quantity is {bound}."
+
+
+def render_boundary(record: Dict[str, Any]) -> List[str]:
+    """A threshold search in words: what is proven, over what, and what is only estimated."""
+    name, status = record.get("parameter"), record.get("status")
+    condition = f"`{record.get('op')}({record.get('body')}) {record.get('comparator')} {record.get('threshold')}`"
+    which = "smallest" if record.get("want") == "min" else "largest"
+    lines = [f"### Threshold search: {which} `{name}` with {condition}", "", f"**Status:** `{status}`"
+             + (f" (`{record['reason']}`)" if record.get("reason") else ""), ""]
+    span, excluded = record.get("range"), record.get("excluded") or {}
+    if span:
+        lines.append(f"- Declared range: [{span[0]:.12g}, {span[1]:.12g}].")
+    if status == "BOUNDARY_CERTIFIED":
+        lo, hi = record["bracket"]
+        lines.append(f"- The {which} such `{name}` lies in [{lo:.12g}, {hi:.12g}] (width {hi - lo:.3g}).")
+    elif status == "SATISFIED_AT_RANGE_END":
+        lines.append(f"- The condition already holds at the {'lower' if which == 'smallest' else 'upper'} end of the range.")
+    elif status == "NOT_SATISFIABLE_IN_RANGE":
+        lines.append(f"- Proven: no `{name}` in the declared range meets the condition.")
+    elif status == "BOUNDARY_MINIMALITY_NOT_CERTIFIED":
+        lo, hi = record["crossing"]
+        lines.append(f"- A boundary lies in [{lo:.12g}, {hi:.12g}]; it is **not** proven to be the {which}.")
+    else:
+        lines.append("- No boundary is certified.")
+    if excluded and excluded["from"] != excluded["to"]:
+        lo, hi = sorted((excluded["from"], excluded["to"]))
+        lines.append(f"- Proven free of satisfying values: [{lo:.12g}, {hi:.12g}] ({excluded['boxes']} boxes).")
+    lines += [text for text in (_render_end(record, "unsatisfied"), _render_end(record, "satisfied")) if text]
+    if record.get("held"):
+        lines.append("- Other inputs held at: " + ", ".join(f"`{k}={v}`" for k, v in record["held"].items()) + ".")
+    scan = record.get("scan")
+    if scan:
+        estimate = f" near {scan['p_star']:.9g}" if scan.get("p_star") is not None else ""
+        lines.append(f"- Sampling scan, an estimate and not a proof: `{scan['status']}`{estimate}.")
+    return lines
+
+
 def render_meaningfulness_certificate(certificate, preserved=None, equilibria=None) -> str:
     from .epistemic import TRUST_BOUNDARY, parse_run_certificate
     certificate = parse_run_certificate(certificate)
@@ -134,6 +179,8 @@ def render_meaningfulness_certificate(certificate, preserved=None, equilibria=No
             for q in certificate.quantities:
                 if q.method == "TRAJECTORY_FUNCTIONAL" and q.name in audits:
                     lines += ["", f"`{q.name}` is a grid-refinement estimate, not an enclosure: `{audits[q.name]['status']}`."]
+        if getattr(certificate, "boundary", None):
+            lines += ["", *render_boundary(certificate.boundary)]
         lines += ["", "**Trust Boundary (TCB):** " + "; ".join(TRUST_BOUNDARY) + "."]
         return "\n".join(lines)
     lines = ["## Epistemic Meaningfulness Certificate", "", f"**Epistemic verdict:** `{certificate.epistemic_verdict.value}`",
@@ -143,6 +190,14 @@ def render_meaningfulness_certificate(certificate, preserved=None, equilibria=No
         lines += ["| Gate | Passed |", "|---|---|"]
         lines += [f"| `{gate}` | {passed} |" for gate, passed in meaningfulness_gates(certificate).items()]
     else: lines += [f"Unverified: {certificate.failure_reason}. No formal hypothesis was fabricated for this legacy run."]
+    evidence = getattr(certificate, "computed_evidence", None) or getattr(certificate, "diagnostics", None) or {}
+    if evidence.get("boundary"):
+        lines += ["", *render_boundary(evidence["boundary"])]
+        if hasattr(certificate, "ihcg_anchor"):
+            lines += ["", "_This search is computed evidence beside the verdict; no gate reads it._"]
+    if evidence.get("quantities"):
+        lines += ["", "| Quantity | Interval [lo, hi] | Method |", "|---|---|---|"]
+        lines += [f"| `{q['name']}` | [{q['lo']:.9g}, {q['hi']:.9g}] | `{q['method']}` |" for q in evidence["quantities"]]
     audits = preserved or getattr(certificate, "preserved_vs_enforced", {})
     if audits:
         lines += ["", "| Stage/domain | Total | Preserved | Projected | Stabilized | Enforcement ratio |", "|---|---:|---:|---:|---:|---:|"]

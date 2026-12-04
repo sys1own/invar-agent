@@ -1,9 +1,172 @@
-"""Inverse threshold / level-set boundary search (Pillar 2: fail-closed bracket certifier)."""
+"""Inverse threshold / level-set boundary search.
+
+`certify_level_set` decides a search from enclosures over parameter boxes: it covers the range from
+the end the search starts at and excludes every box that provably misses the condition, so "smallest"
+or "largest" needs neither monotonicity nor continuity. `search_level_set` is the sampling scan used
+where nothing can be enclosed; it locates crossings and proves nothing about points it did not visit.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Callable, Literal
+import time
+from typing import Any, Callable, Literal
+
+# What a box or point proves about the condition; `REFUSED` means no box of this model can be judged.
+Truth = Literal["TRUE", "FALSE", "UNKNOWN", "REFUSED"]
+_NARROWEST = 1e-6  # of the range: an undecided box this narrow is not split further
+_RESOLUTION = 1e-3  # of the range: a wider bracket is reported but not certified
+_CROSSING_SAMPLES = 8
+
+
+class _Spent(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class BoundaryCover:
+    """`excluded` holds closed boxes, walked from the starting end up to `excluded_to`, that provably
+    miss the condition. `satisfied` is a point that provably meets it."""
+
+    status: Literal["BOUNDARY_CERTIFIED", "SATISFIED_AT_RANGE_END", "NOT_SATISFIABLE_IN_RANGE",
+                    "BOUNDARY_MINIMALITY_NOT_CERTIFIED", "BOUNDARY_NOT_CERTIFIED"]
+    excluded_to: float
+    excluded: tuple[tuple[float, float], ...]
+    calls: int
+    reason: str = ""
+    satisfied: tuple[float, Any] | None = None
+    unsatisfied: tuple[float, Any] | None = None
+    crossing: tuple[float, float] | None = None
+
+
+def certify_level_set(
+    enclose: Callable[[float, float], Any], judge: Callable[[Any], Truth], *, p_min: float, p_max: float,
+    want: Literal["min", "max"], continuous: bool, max_calls: int = 600, deadline_s: float = 60.0,
+) -> BoundaryCover:
+    """Bracket the first parameter, seen from `p_min` (`want="min"`) or `p_max`, that meets the condition.
+
+    `enclose(a, b)` bounds the quantity for every parameter in `[a, b]` (`a == b` for a point) and
+    `judge` reads from it what holds on all of them. `continuous` says that the quantity depends
+    continuously on the parameter wherever it is enclosed."""
+    if not (math.isfinite(p_min) and math.isfinite(p_max) and p_max > p_min):
+        raise ValueError(f"Invalid level-set parameter domain [{p_min}, {p_max}]")
+    span = p_max - p_min
+    narrow = max(1e-15 * max(1.0, abs(p_min), abs(p_max)), _NARROWEST * span)
+    start, end, sign = (p_min, p_max, 1.0) if want == "min" else (p_max, p_min, -1.0)
+    began = time.monotonic()
+    calls = 0
+    points: dict[float, tuple[Truth, Any]] = {}
+    excluded: list[tuple[float, float]] = []
+    cursor = start  # everything from `start` to here is proven to miss the condition
+
+    def ask(near: float, far: float, share: float = 1.0) -> tuple[Truth, Any]:
+        nonlocal calls
+        if calls >= share * max_calls or time.monotonic() - began >= share * deadline_s:
+            raise _Spent
+        calls += 1
+        answer = enclose(min(near, far), max(near, far))
+        truth = judge(answer)
+        if near == far:
+            points[near] = (truth, answer)
+        return truth, answer
+
+    def done(status: str, reason: str = "", **found: Any) -> BoundaryCover:
+        if cursor != start and cursor not in points:
+            try:
+                ask(cursor, cursor, 1.25)  # the enclosure at the excluded end, for the record
+            except _Spent:
+                pass
+        if cursor != start and points.get(cursor, ("",))[0] == "TRUE":
+            status, reason, found = "BOUNDARY_NOT_CERTIFIED", "ENCLOSURE_INCONSISTENT", {}
+        if cursor in points:
+            found.setdefault("unsatisfied", (cursor, points[cursor][1]))
+        return BoundaryCover(status, cursor, tuple(excluded), calls, reason, **found)
+
+    stack = [(start, end)]  # (near, far) as seen from `start`; the nearest box is on top
+    stuck = ""
+    try:
+        while stack:
+            near, far = stack.pop()
+            truth, answer = ask(near, far, 0.75)  # the rest is kept for finding a satisfying point
+            if truth == "REFUSED":
+                return done("BOUNDARY_NOT_CERTIFIED", answer.status)
+            if truth == "FALSE":
+                excluded.append((near, far))
+                cursor = far
+                continue
+            if truth == "TRUE":  # a neighbour excluded before this box would share a point with it
+                if near != start:
+                    return done("BOUNDARY_NOT_CERTIFIED", "ENCLOSURE_INCONSISTENT")
+                return done("SATISFIED_AT_RANGE_END", satisfied=(start, ask(start, start, 1.25)[1]))
+            middle = near + 0.5 * (far - near)
+            if abs(far - near) > narrow and middle not in (near, far):
+                stack += [(middle, far), (near, middle)]
+                continue
+            stuck = "MARGIN_WITHIN_ENCLOSURE" if answer.status == "ENCLOSED" else answer.status
+            break
+        else:
+            return done("NOT_SATISFIABLE_IN_RANGE")
+    except _Spent:
+        stuck = "BUDGET_EXHAUSTED"
+
+    satisfied: tuple[float, Any] | None = None
+    try:
+        if cursor == start:
+            truth, answer = ask(start, start)
+            if truth == "TRUE":
+                return done("SATISFIED_AT_RANGE_END", satisfied=(start, answer))
+        distance, below = narrow, cursor
+        while True:
+            probe = cursor + sign * distance
+            if sign * (probe - end) >= 0:
+                probe = end
+            truth, answer = ask(probe, probe)
+            if truth == "TRUE":
+                satisfied = (probe, answer)
+                break
+            below, distance = probe, 2 * distance
+            if probe == end:
+                break
+        while satisfied is not None and abs(satisfied[0] - below) > narrow:
+            middle = below + 0.5 * (satisfied[0] - below)
+            if middle in (below, satisfied[0]):
+                break
+            truth, answer = ask(middle, middle)
+            if truth == "TRUE":
+                satisfied = (middle, answer)
+            else:
+                below = middle
+    except _Spent:
+        pass
+    anchored = cursor != start or points.get(start, ("",))[0] == "FALSE"
+    if satisfied is not None and anchored:
+        if abs(satisfied[0] - cursor) <= _RESOLUTION * span:
+            return done("BOUNDARY_CERTIFIED", satisfied=satisfied)
+        stuck = f"BRACKET_WIDER_THAN_RESOLUTION:{stuck}"
+
+    if continuous:  # a boundary between two certified opposite points, without a claim that it is the first
+        try:
+            for k in range(_CROSSING_SAMPLES + 1):
+                sample = end if k == _CROSSING_SAMPLES else start + (end - start) * k / _CROSSING_SAMPLES
+                if sample not in points:
+                    ask(sample, sample)
+            ordered = sorted((p for p, (t, _) in points.items() if t in ("TRUE", "FALSE")), key=lambda p: sign * p)
+            pair = next(((a, b) for a, b in zip(ordered, ordered[1:])
+                         if points[a][0] == "FALSE" and points[b][0] == "TRUE"), None)
+            if pair is not None:
+                low, high = pair
+                while abs(high - low) > narrow:
+                    middle = low + 0.5 * (high - low)
+                    truth = ask(middle, middle)[0] if middle not in (low, high) else "UNKNOWN"
+                    if truth not in ("TRUE", "FALSE"):
+                        break
+                    low, high = (middle, high) if truth == "FALSE" else (low, middle)
+                over = ask(low, high)[1]  # the quantity exists on the whole box
+                if over.status == "ENCLOSED" and abs(high - low) <= _RESOLUTION * span:
+                    return done("BOUNDARY_MINIMALITY_NOT_CERTIFIED", stuck, crossing=(low, high), satisfied=satisfied)
+        except _Spent:
+            pass
+    return done("BOUNDARY_NOT_CERTIFIED", stuck, satisfied=satisfied)
 
 
 @dataclass(frozen=True)

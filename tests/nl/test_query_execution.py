@@ -11,6 +11,8 @@ import pytest
 
 from invar_agent.llm.structured import StructuredResult
 from invar_agent.research.claims import verify_computation_certificate
+from invar_agent.research.epistemic import validate_certificate_artifacts
+from invar_agent.research.meaningfulness import meaningfulness_gates, verify_certificate_receipt
 from invar_agent.research.nl_plan import plan_with_nl_frontend
 from invar_agent.research.plan_errors import FormalizationError
 from invar_agent.research.state_machine import ResearchStateMachine
@@ -67,6 +69,7 @@ def test_requested_queries_are_computed_with_containing_bounds(tmp_path: Path) -
         assert quantities[name].epsilon_total < 1e-9
         assert certificate.fidelity_audits[name]["status"] == "ENCLOSED"
     assert verify_computation_certificate(certificate)
+    assert not {"boundary"} & certificate.model_dump().keys() and state.ihcg.search is None  # old receipts keep verifying
     assert "t_hit" in state.report and "VALIDATED_FLOW" in state.report
     assert "grid-refinement estimate" not in state.report
 
@@ -132,20 +135,74 @@ def test_unreached_event_ends_unverified_without_a_number(tmp_path: Path) -> Non
     assert "Proven" in state.meaningfulness_certificate.failure_reason
 
 
-@pytest.mark.serial  # ~50 s of subprocess solves alone; exceeds the 120 s per-test timeout under xdist load
-def test_level_set_reports_a_containing_bracket_but_never_certifies(tmp_path: Path) -> None:
-    prompt = _PREAMBLE + "Find the smallest r such that z_end is at most 1."
+def _search_document(condition: str, quote: str, op: str, target: str, kind: str = "min_satisfying"):
+    return _document(
+        [claim("q1", "REQUESTED_QUANTITY", condition, quote, "boundary_threshold")], [_functional("z_q", op, target)],
+        [{"id": "an_1", "kind": kind, "states": [], "parameter": "r", "output": "z_q"}],
+    )
+
+
+def test_a_requested_threshold_search_seals_a_certified_bracket(tmp_path: Path) -> None:
+    prompt = _PREAMBLE + "Find the smallest r such that z_q is at most 1."
+    document = _search_document("z_q <= 1", "the smallest r such that z_q is at most 1", "final", "z")
+    state = _run(prompt, document, tmp_path)
+    assert state.status == state.epistemic_verdict == "COMPUTED_NO_CLAIM", state.reason_code
+    certificate = state.meaningfulness_certificate
+    quantities = {q.name: q for q in certificate.quantities}
+    truth = math.log(6.0) / 9.0
+    bracket = quantities["min r"]
+    assert bracket.method == "VALIDATED_BOUNDARY" and bracket.lo <= truth <= bracket.hi and bracket.hi - bracket.lo < 2e-6
+    assert quantities["z_q"].method == "VALIDATED_FLOW"  # the nominal value of the searched output is reported too
+    record = certificate.boundary
+    assert record["status"] == "BOUNDARY_CERTIFIED" and record["bracket"] == [bracket.lo, bracket.hi]
+    assert record["excluded"]["from"] == 0.1 and record["excluded"]["to"] == bracket.lo and record["excluded"]["boxes"] > 0
+    assert state.ihcg.search["level_set"]["threshold"] == 1.0
+    assert verify_computation_certificate(certificate)
+    assert not verify_computation_certificate(certificate.model_copy(update={"boundary": {**record, "bracket": [0.0, 1.0]}}))
+    assert "The smallest such `r` lies in" in state.report and "Proven free of satisfying values" in state.report
+
+
+def test_a_search_survives_a_nominal_value_that_does_not_exist(tmp_path: Path) -> None:
+    prompt = _PREAMBLE + "Find the smallest r such that z_q is at most 5, the time z falls below 0.1."
+    quote = "the smallest r such that z_q is at most 5"
+    state = _run(prompt, _search_document("z_q <= 5", quote, "first_time", "z < 0.1"), tmp_path)
+    assert state.status == "COMPUTED_NO_CLAIM", state.reason_code
+    [bracket] = state.meaningfulness_certificate.quantities
+    assert bracket.lo <= math.log(60.0) / 5.0 <= bracket.hi
+    assert state.meaningfulness_certificate.fidelity_audits["z_q"]["unreported"] == "EVENT_NOT_REACHED_IN_HORIZON"
+
+
+def test_an_unattainable_condition_is_reported_as_proven_absent(tmp_path: Path) -> None:
+    prompt = _PREAMBLE + "Find the largest r such that z_q is at least 7."
+    document = _search_document("z_q >= 7", "the largest r such that z_q is at least 7", "final", "z", "max_satisfying")
+    state = _run(prompt, document, tmp_path)
+    assert state.status == "COMPUTED_NO_CLAIM", state.reason_code
+    assert state.meaningfulness_certificate.boundary["status"] == "NOT_SATISFIABLE_IN_RANGE"
+    assert "Proven: no `r` in the declared range meets the condition." in state.report
+
+
+def test_a_run_with_a_claim_also_runs_its_search_without_touching_the_verdict(tmp_path: Path) -> None:
+    prompt = _PREAMBLE + "Verify that z stays above 7 for every r. Also find the smallest r such that z_q is at most 1."
     document = _document(
-        [claim("q1", "REQUESTED_QUANTITY", "z_end <= 1", "the smallest r such that z_end is at most 1", "boundary_threshold")],
-        [_functional("z_end", "final", "z")],
-        [{"id": "an_1", "kind": "min_satisfying", "states": [], "parameter": "r", "output": "z_end"}],
+        [claim("c1", "HYPOTHESIS_CLAIM", "z > 7", "z stays above 7 for every r", "forall_domain", "always", "1"),
+         claim("q1", "REQUESTED_QUANTITY", "z_q <= 1", "find the smallest r such that z_q is at most 1", "boundary_threshold")],
+        [_functional("z_q", "final", "z")],
+        [{"id": "an_1", "kind": "min_satisfying", "states": [], "parameter": "r", "output": "z_q"}], kind="MIXED",
     )
     state = _run(prompt, document, tmp_path)
-    assert state.status == "INCONCLUSIVE_UNVERIFIED"
-    assert state.reason_code == "BOUNDARY_BRACKET_NOT_CERTIFIED"
-    found = state.meaningfulness_certificate.diagnostics["level_set"]
-    assert found["p_lo"] <= math.log(6.0) / 9.0 <= found["p_hi"]
-    assert found["certified_verdict"] is False
+    assert state.status == "VERIFIED_FALSIFICATION", state.reason_code
+    certificate = state.meaningfulness_certificate
+    record = certificate.computed_evidence["boundary"]
+    assert record["status"] == "BOUNDARY_CERTIFIED" and record["bracket"][0] <= math.log(6.0) / 9.0 <= record["bracket"][1]
+    assert verify_certificate_receipt(certificate) and all(meaningfulness_gates(certificate).values())
+    assert not verify_certificate_receipt(certificate.model_copy(update={"computed_evidence": None}))
+    assert "computed evidence beside the verdict" in state.report
+    replayed = validate_certificate_artifacts(
+        certificate.model_dump(mode="json"), state.blueprint.unified_module_code, state.blueprint.model_dump(mode="json"))
+    assert replayed.computed_evidence == certificate.computed_evidence  # the sealed search is part of the replayed graph
+    sealed = state.ihcg.model_copy(update={"search": None})
+    with pytest.raises(ValueError, match="IHCG_SEAL_MISMATCH"):
+        sealed.assert_sealed()
 
 
 def test_claim_on_a_query_output_is_refused_with_a_typed_code(tmp_path: Path) -> None:

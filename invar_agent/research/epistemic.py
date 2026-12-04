@@ -57,7 +57,7 @@ TRUST_BOUNDARY = (
     "Z3 per-logic soundness", "egg rewrite-axiom soundness",
     "IntervalF64 IEEE-754 outward rounding", "HIN interval typing soundness",
     "adjoint.rs symbolic derivative & interval-extension soundness",
-    "validated_flow.rs ODE enclosure & reduction soundness",
+    "validated_flow.rs ODE enclosure & reduction soundness", "level_set.py exclusion-cover soundness",
     "[1. Ingest] prose→FormalResearchSpec AST binding (audited via assumptions_ledger)",
 )
 
@@ -76,6 +76,15 @@ class IncompleteRunCertificate(m.StrictModel):
 def incomplete_certificate(run_id, hypothesis, reason, *, diagnostics=None):
     certificate = IncompleteRunCertificate(run_id=run_id, hypothesis_quote=hypothesis, failure_reason=reason, diagnostics=diagnostics or {}, blake3_receipt="0"*64)
     return certificate.model_copy(update={"blake3_receipt": _native.py_compute_certificate_receipt(certificate.model_dump_json())})
+
+
+def with_computed_evidence(certificate, evidence):
+    """Re-sign a run certificate with computed results beside its verdict, which they never change."""
+    if isinstance(certificate, IncompleteRunCertificate):
+        return incomplete_certificate(certificate.run_id, certificate.hypothesis_quote, certificate.failure_reason,
+                                      diagnostics={**certificate.diagnostics, **evidence})
+    unsigned = certificate.model_copy(update={"computed_evidence": evidence, "blake3_receipt": "0"*64})
+    return unsigned.model_copy(update={"blake3_receipt": _native.py_compute_certificate_receipt(unsigned.model_dump_json())})
 
 
 def parse_run_certificate(raw):

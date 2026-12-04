@@ -9,22 +9,33 @@ from __future__ import annotations
 
 import ast
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 import json
 import math
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from invar_agent import _native
 
-from .meaningfulness import _csel, _parse
+from .meaningfulness import _DomainError, _csel, _iv, _parse, _variables
 
 ENCLOSED = "ENCLOSED"
 EVENT_ABSENT = "EVENT_PROVEN_ABSENT"
 _NAMED_CONSTANTS = {"pi": math.pi, "e": math.e}
 _BATCH = 8  # the engine takes at most eight integral queries per call
 _BUDGET_MS = 10_000
+_SEARCH_CALL_MS = 5_000
 _MAX_INLINED_NODES = 4096
+REDUCTION_OPS = {"TRAJECTORY_MAX": "max", "TRAJECTORY_MIN": "min", "TRAJECTORY_FINAL": "final"}
+# Refusals that follow from the form of a model, so that no parameter box of it can be enclosed.
+STRUCTURAL = {
+    "ENCLOSURE_NOT_AN_ODE", "ENCLOSURE_MODEL_IS_SEMIDISCRETE", "ENCLOSURE_NONSMOOTH_SWITCH",
+    "ENCLOSURE_UNSUPPORTED_OPERATOR", "ENCLOSURE_INPUT_UNSUPPORTED", "ENCLOSURE_DEFINITION_CYCLE",
+    "ENCLOSURE_INITIAL_VALUE_UNBOUND", "ENCLOSURE_FORCING_UNALIGNED", "QUERY_ENSEMBLE_NOT_EXECUTABLE",
+}
+# Calls of an algebraic model whose interval extension rests on the native outward-rounded kernel.
+_ALGEBRAIC_CALLS = {"abs", "min", "max", "sqrt", "exp", "log", "sin", "cos", "pow",
+                    "logistic_sigmoid", "hill_eq", "michaelis_menten"}
 
 
 class EnclosureDeclined(ValueError):
@@ -177,6 +188,132 @@ def _call(system: FlowSystem, batch: Sequence[dict[str, Any]]) -> dict[str, Flow
         out[query["id"]] = FlowAnswer(answer["status"], answer.get("detail", ""), lo, hi, answer.get("lower"),
                                       report["order"], report["steps"])
     return out
+
+
+def query_for_output(sci: Mapping[str, Any], output: str) -> dict[str, Any]:
+    for query in sci.get("queries") or []:
+        if query["output"] == output:
+            return dict(query)
+    for obs in sci.get("observables") or []:
+        if obs.get("target") == output and obs.get("reduction") in REDUCTION_OPS:
+            return {"output": output, "op": REDUCTION_OPS[obs["reduction"]], "body": obs["expr"]["name"]}
+    return {"output": output, "op": "final", "body": output}
+
+
+def sealed_search(sci: Mapping[str, Any]) -> dict[str, Any]:
+    """The meaning of a requested search, to be sealed with the graph: its condition, the query it
+    reads, and the declarations that building the system needs."""
+    spec = dict(sci["level_set"])
+    keys = ("name", "role", "initial_or_default", "domain")
+    return {
+        "level_set": spec, "query": query_for_output(sci, spec["query_output"]),
+        "symbols": [{k: s.get(k) for k in keys} for s in sci.get("symbols", [])
+                    if s.get("role") in ("INDEPENDENT_VAR", "CONSTANT", "CONTROL_PARAM")],
+    }
+
+
+def threshold_truth(answer: FlowAnswer, comparator: str, threshold: float) -> str:
+    """What an enclosure proves about `quantity <comparator> threshold` for every member of its box."""
+    if answer.status in STRUCTURAL:
+        return "REFUSED"
+    if answer.lo is None:
+        return "UNKNOWN"
+    low, high = _widened(threshold)  # the stated threshold, not just its binary64 rounding
+    lo, hi = answer.lo, answer.hi
+    holds, fails = {">": (lo > high, hi <= low), ">=": (lo >= high, hi < low),
+                    "<": (hi < low, lo >= high), "<=": (hi <= low, lo > high)}[comparator]
+    return "TRUE" if holds else "FALSE" if fails else "UNKNOWN"
+
+
+def _widened(value: float) -> tuple[float, float]:
+    """Bounds of the decimal a binary64 value came from; integers are exact."""
+    if value.is_integer():
+        return value, value
+    return math.nextafter(value, -math.inf), math.nextafter(value, math.inf)
+
+
+@dataclass(frozen=True)
+class ParameterProbe:
+    """The searched quantity over a parameter box, and the values the other symbols are held at."""
+
+    engine: str
+    at: Callable[[float, float], FlowAnswer]
+    held: Mapping[str, str]
+
+
+def _flow_probe(graph: Any, sci: Mapping[str, Any], contract: Any, families: Mapping[str, Any], parameter: str,
+                query: Mapping[str, Any]) -> ParameterProbe:
+    system = build_flow_system(graph, sci, contract, families)
+    states, given = system.request["states"], system.request["parameters"]
+    if parameter not in states and parameter not in given:
+        raise EnclosureDeclined("ENCLOSURE_INPUT_UNSUPPORTED", f"{parameter!r} is not a free input of the flow")
+    native = system.query("0", query)
+    end = Fraction(native.get("t_end") or system.request["horizon"])
+    window_end = float(end) if Fraction(float(end)) <= end else math.nextafter(float(end), -math.inf)
+
+    def at(a: float, b: float) -> FlowAnswer:
+        value: Any = repr(a) if a == b else [repr(a), repr(b)]
+        # A lower order is tighter over wide boxes; points get the full order.
+        request = {**system.request, "order": 20 if a == b else 10, "time_budget_ms": _SEARCH_CALL_MS}
+        if parameter in states:
+            request["initial"] = [value if n == parameter else v for n, v in zip(states, request["initial"])]
+        else:
+            request["parameters"] = {**given, parameter: value}
+        answer = _call(FlowSystem(request, system.definitions, system.horizon), [native])["0"]
+        if native["op"] == "first_time":  # an event that has not happened yet is later than any proven prefix
+            floor = window_end if answer.status == EVENT_ABSENT else answer.proven_negative_until
+            if floor is not None:
+                return replace(answer, lo=floor, hi=math.inf)
+        return answer
+
+    held = {n: v for n, v in {**dict(zip(states, system.request["initial"])), **given}.items()
+            if n != parameter and n not in _NAMED_CONSTANTS}
+    return ParameterProbe("validated_flow", at, held)
+
+
+def _algebraic_probe(graph: Any, sci: Mapping[str, Any], contract: Any, parameter: str,
+                     query: Mapping[str, Any]) -> ParameterProbe:
+    """A model without a time axis needs no integrator: its definitions are evaluated over the box."""
+    if query["op"] != "final" or query.get("probes") or query.get("aggregator", "NONE") != "NONE":
+        raise EnclosureDeclined("ENCLOSURE_UNSUPPORTED_OPERATOR", "an algebraic model has values, not trajectories")
+    definitions = {name: _parse(e.expression) for name, e in graph.equations.items()}
+    body = _Inline(definitions, (), [_MAX_INLINED_NODES]).visit(_parse(str(query["body"]).replace("^", "**")))
+    for node in ast.walk(body):
+        if isinstance(node, (ast.IfExp, ast.Compare, ast.BoolOp)):
+            raise EnclosureDeclined("ENCLOSURE_NONSMOOTH_SWITCH", "a switch has no certified interval extension")
+        if isinstance(node, ast.Call) and node.func.id not in _ALGEBRAIC_CALLS:
+            raise EnclosureDeclined("ENCLOSURE_UNSUPPORTED_OPERATOR", f"{node.func.id!r} is not certified")
+    slots = {s.symbol: s for s in graph.slots}
+    constants = {s["name"]: float(s["initial_or_default"]) for s in sci.get("symbols", [])
+                 if s.get("role") != "INDEPENDENT_VAR" and s.get("initial_or_default") is not None}
+    values = {**_NAMED_CONSTANTS, **constants,
+              **{n: float(contract.initial_state[s.slot_idx]) for n, s in slots.items()
+                 if s.slot_idx < len(contract.initial_state)}}
+    names = _variables(body) - {parameter}
+    if not names <= values.keys() or parameter in definitions:
+        raise EnclosureDeclined("ENCLOSURE_INPUT_UNSUPPORTED", "the quantity reads an unbound or defined symbol")
+    box = {n: _widened(values[n]) for n in names}
+
+    def at(a: float, b: float) -> FlowAnswer:
+        try:
+            out = _iv(body, {**box, parameter: (_widened(a)[0], _widened(b)[1])})
+        except (_DomainError, ArithmeticError, ValueError) as exc:
+            return FlowAnswer("ENCLOSURE_DOMAIN_UNPROVEN", str(exc)[:200])
+        if not (math.isfinite(out.lo) and math.isfinite(out.hi)):
+            return FlowAnswer("ENCLOSURE_DOMAIN_UNPROVEN", "the value is unbounded on this box")
+        return FlowAnswer(ENCLOSED, lo=out.lo, hi=out.hi)
+
+    return ParameterProbe("interval_f64", at, {n: repr(values[n]) for n in sorted(names - _NAMED_CONSTANTS.keys())})
+
+
+def parameter_probe(graph: Any, search: Mapping[str, Any], contract: Any, families: Mapping[str, Any]) -> ParameterProbe:
+    """How to bound the quantity of a sealed search over parameter boxes, or a typed refusal."""
+    graph.assert_sealed()
+    parameter, query = search["level_set"]["parameter"], search["query"]
+    equations = graph.equations.values()
+    if getattr(graph.archetype, "value", graph.archetype) == "PARAM_SWEEP" and all(e.kind == "ALGEBRAIC" for e in equations):
+        return _algebraic_probe(graph, search, contract, parameter, query)
+    return _flow_probe(graph, search, contract, families, parameter, query)
 
 
 def enclose_queries(graph: Any, sci: Mapping[str, Any], contract: Any, families: Mapping[str, Any],

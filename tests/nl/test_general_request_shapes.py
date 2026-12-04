@@ -392,7 +392,8 @@ def test_a_search_for_a_declared_placeholder_runs_and_horizon_end_definitions_ar
         del document["intent_items"][2]
         document["intent_items"][0].update(role="REQUESTED_QUANTITY", quantifier="boundary_threshold")
     state = _run(prompt, document, tmp_path)
-    assert state.reason_code == "BOUNDARY_BRACKET_NOT_CERTIFIED", state.reason_code
-    reason = state.meaningfulness_certificate.failure_reason
-    low, high = (float(v) for v in reason.split("[", 1)[1].split("]", 1)[0].split(","))
-    assert low <= math.log(3.0) / 8.0 <= high
+    assert state.status == "COMPUTED_NO_CLAIM", state.reason_code
+    record = state.meaningfulness_certificate.boundary
+    assert record["status"] == "BOUNDARY_CERTIFIED"
+    low, high = record["bracket"]
+    assert low <= math.log(3.0) / 8.0 <= high and high - low < 2e-6

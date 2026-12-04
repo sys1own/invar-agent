@@ -588,6 +588,11 @@ def sciir_to_research_blueprint(
             width = 4.0 * max(widths) + 1e-12
             ihcg_evidence["evidence"]["mc_difference_bounds"] = [-width, width]
 
+    if ir.level_set is not None:
+        from invar_agent.research.enclosure import sealed_search
+
+        ihcg_evidence["evidence"]["search"] = sealed_search(ir.model_dump(mode="json"))
+
     if forcing_schedule is not None:
         ihcg_evidence["evidence"]["forcing_schedule"] = forcing_schedule.model_dump(mode="json")
         ihcg_evidence["notes"] = forcing_notes
