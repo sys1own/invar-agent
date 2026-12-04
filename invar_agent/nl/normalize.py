@@ -23,6 +23,7 @@ from invar_agent.nl.model_shape import (
     rewrite_expression_lhs,
 )
 from invar_agent.nl.identifiers import is_builtin_redeclaration, remap_identifiers
+from invar_agent.nl.time_reading import states_one_instant
 from invar_agent.nl.contracts import (
     IntentAnalysis,
     IntentAssumption,
@@ -414,7 +415,7 @@ def normalize_blueprint(
                 item.time_scope in ("always", "eventually")
                 or _TEMPORAL_SCOPE.search(item.source_quote or "") is not None
             )
-            if is_temporal and not (pred_ids & func_ids):
+            if is_temporal and not (pred_ids & func_ids) and not states_one_instant(prompt_nfc, item, blueprint):
                 m_fwd = _SIMPLE_CMP_RE.match(item.predicate_expr)
                 m_rev = _REVERSE_CMP_RE.match(item.predicate_expr)
                 target_state: str | None = None

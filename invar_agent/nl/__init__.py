@@ -22,6 +22,7 @@ from invar_agent.nl.lower_sciir import ResearchLoweringResult, lower_to_sciir
 from invar_agent.nl.model_shape import declare_independent_variable, undeclared_independent_variable
 from invar_agent.nl.normalize import NormalizationResult, normalize_blueprint
 from invar_agent.nl.structure import analyze_structure
+from invar_agent.nl.time_reading import check_time_readings
 
 
 @dataclass(frozen=True)
@@ -169,8 +170,9 @@ def compile_blueprint(
         fid = check_fidelity(bp, user_prompt=user_prompt, mode=mode)
         bp = fid.blueprint
         advisories.extend(fid.advisories)
-        if not struct.ok or not fid.ok:
-            combined: list[DiagnosticItem] = list(struct.diagnostics) + list(fid.diagnostics)
+        timing = check_time_readings(bp, norm.temporal_functional_bindings, user_prompt)
+        if not struct.ok or not fid.ok or timing:
+            combined: list[DiagnosticItem] = [*struct.diagnostics, *fid.diagnostics, *timing]
             return CompileResult(
                 ok=False,
                 mode=mode,

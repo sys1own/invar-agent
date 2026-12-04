@@ -7,6 +7,10 @@ RULES
 2. Never change, weaken, remove or add a HYPOTHESIS_CLAIM. The only exception: a claim listed in
    allowed_patch_targets with error E_PREDICATE_DRIFT, where you restore the wording of the quoted
    user prompt.
+   Under E_TEMPORAL_SCOPE_UNBOUND the claim reads another quantity over time than its sentence asks
+   for: change the functional's op or window (or the claim's time_scope). Only if the claim reads a
+   state directly, add the offered functional on that same state and name it in predicate_expr.
+   Never change what is bounded, the comparator, a number or the source_quote.
 3. Do not change signs or user-supplied numbers unless the diagnostic cites E_PREDICATE_DRIFT,
    E_NUMERIC_LITERAL_LOST or E_DROPPED_REGIME_BRANCH against the quoted user prompt.
 4. Prefer 1 to 3 operations. value_json is a json-encoded value ("\"mM/s\"") or object; "" for remove.

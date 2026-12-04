@@ -1,6 +1,7 @@
 """Line 3: Surgical 1-hop def-use slicer, allow-listed patch applier, and fingerprint breaker (Section 7.4)."""
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass, field
 import json
 import re
@@ -88,7 +89,10 @@ def build_diagnostic_slice(
 
     for d in diagnostics:
         col, oid = d.offending_collection, d.offending_id
-        if col == "symbols":
+        if d.error_code == "E_TEMPORAL_SCOPE_UNBOUND":  # operator, window or scope; never the quote
+            ctx_claims.add(oid)
+            allowed.update(_time_targets(blueprint, oid))
+        elif col == "symbols":
             ctx_syms.add(oid)
             allowed.add(f"symbols:{oid}")
             allowed.add(f"symbols:{oid}.unit")
@@ -201,7 +205,7 @@ def build_diagnostic_slice(
                                if a.symbol_or_eq_ref in named],
     }
     for key, items in (("functionals", blueprint.functionals), ("analyses", blueprint.analyses)):
-        if failing := [x.model_dump(mode="json") for x in items if f"{key}:{x.id}" in allowed]:
+        if failing := [x.model_dump(mode="json") for x in items if {f"{key}:{x.id}", f"{key}:{x.id}.op"} & allowed]:
             context_obj[key] = failing
     ctx_json = json.dumps(context_obj, separators=(",", ":"), ensure_ascii=True)
     if len(ctx_json) > _MAX_CONTEXT_CHARS:
@@ -217,6 +221,28 @@ def build_diagnostic_slice(
         def_use_context_json=ctx_json,
         allowed_patch_targets=sorted(allowed),
     )
+
+
+def _time_targets(blueprint: IntentBlueprint, claim_id: str) -> set[str]:
+    item = next((c for c in blueprint.intent_items if c.id == claim_id), None)
+    if item is None:
+        return set()
+    names = set(_IDENT_RE.findall(item.predicate_expr))
+    read = {f.id for f in blueprint.functionals if f.id in names or f.target in names}
+    return ({f"functionals:{fid}.{field}" for fid in read for field in ("op", "window_low", "window_high")}
+            | {f"intent_items:{claim_id}.time_scope", f"intent_items:{claim_id}.predicate_expr",
+               f"functionals:+{claim_id}_quantity"})
+
+
+def _reduced_quantity(blueprint: IntentBlueprint, claim_id: str) -> str:
+    """The predicate with every reduction removed: what is bounded, by which comparator and number."""
+    targets = {f.id: f"({f.target})" for f in blueprint.functionals}
+    text = next((c.predicate_expr for c in blueprint.intent_items if c.id == claim_id), "")
+    text = _IDENT_RE.sub(lambda m: targets.get(m[0], m[0]), text).replace("^", "**")
+    try:
+        return ast.dump(ast.parse(text.strip(), mode="eval"))  # grouping counts, redundant brackets do not
+    except SyntaxError:
+        return text
 
 
 def _unbound(symbol: Any) -> bool:
@@ -452,6 +478,13 @@ def apply_blueprint_patch(
         new_bp = blueprint_from_wire(data, mode=mode)
     except (ValidationError, ValueError) as exc:
         return PatchApplyResult(ok=False, blueprint=blueprint, error=f"PATCH_SCHEMA_INVALID: {exc}")
+
+    # A time-reading repair may change how a quantity is reduced over time, never what is claimed about it.
+    for cid in claim_before_map:
+        if (f"intent_items:{cid}.time_scope" in allow_set and f"intent_items:{cid}.source_quote" not in allow_set
+                and _reduced_quantity(blueprint, cid) != _reduced_quantity(new_bp, cid)):
+            return PatchApplyResult(ok=False, blueprint=blueprint,
+                                    error=f"CLAIM_LOCK_VIOLATION: claim {cid!r} may only change its operator, window or time_scope")
 
     # Verify Claim Lock preserved when no drift exception was exercised
     if claim_lock_before is not None and not drift_allowed_claim_ids:
