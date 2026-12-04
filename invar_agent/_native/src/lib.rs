@@ -31,6 +31,7 @@ mod sci_ir;
 mod scope_check;
 mod solvers;
 mod uast;
+mod validated_flow;
 #[cfg(test)]
 mod epistemic_tests;
 
@@ -47,6 +48,7 @@ use hin_engine::HinEngineCore;
 use his::HisBoundaryCore;
 use holographic_hin::PyHolographicHin;
 use uast::{PyGraphPolyglotMaterializer, PyUASTGraph, PyUASTKind};
+use validated_flow::py_enclose_flow;
 
 fn to_set(items: Vec<String>) -> HashSet<String> {
     items.into_iter().collect()
@@ -560,6 +562,7 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_certify_interval_stability, m)?)?;
     m.add_function(wrap_pyfunction!(py_branch_and_bound_refute, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_interval_f64, m)?)?;
+    m.add_function(wrap_pyfunction!(py_enclose_flow, m)?)?;
     m.add_function(wrap_pyfunction!(validate_builder_uast, m)?)?;
     m.add_function(wrap_pyfunction!(schedule_builder_wavefronts, m)?)?;
     m.add_function(wrap_pyfunction!(compute_builder_smw_delta, m)?)?;
