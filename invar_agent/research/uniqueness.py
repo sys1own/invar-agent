@@ -13,6 +13,7 @@ import copy
 import itertools
 import json
 import math
+import re
 import time
 from fractions import Fraction
 from types import MappingProxyType
@@ -70,6 +71,10 @@ class VaultEntry(m.StrictModel):
     verdict: m.EpistemicVerdict
     epsilon_total: float = Field(ge=0)
     epsilon_disc: float = Field(ge=0)
+    rederived_claim: str | None = None  # claim recomputed from the sealed blueprint under current rules
+
+    @property
+    def current_claim(self): return self.rederived_claim or self.cds.canonical_claim
 
     @model_validator(mode="after")
     def verdict_matches_commitment(self):
@@ -274,6 +279,32 @@ def _normalized_residual(node, oriented=True):
         return _canonical_arithmetic(node)
 
 
+def _term_dimension(node, tags):
+    """SI exponents of a term (None for a literal zero); raises when a literal would need units to balance."""
+    if isinstance(node, ast.Constant): return None if node.value == 0 else (0,)*7
+    if isinstance(node, ast.Name): return tuple(Fraction(str(x)) for x in tags[node.id]["si_dim"])
+    if isinstance(node, ast.UnaryOp): return _term_dimension(node.operand, tags)
+    if not isinstance(node, (ast.BinOp, ast.Call)): raise CanonicalizationError("unit balance of this term is undetermined")
+    call = node.func.id if isinstance(node, ast.Call) else None
+    terms = list(node.args) if call else [node.left, node.right]
+    dims = [_term_dimension(term, tags) for term in terms]
+    if not call and isinstance(node.op, (ast.Mult, ast.Div)):
+        sign = 1 if isinstance(node.op, ast.Mult) else -1
+        return None if None in dims else tuple(a+sign*b for a, b in zip(*dims))
+    exponent = Fraction(1, 2) if call == "sqrt" else m._fraction(terms[1]) if call == "pow" or not call and isinstance(node.op, ast.Pow) else None
+    if exponent is not None: return None if dims[0] is None else tuple(a*exponent for a in dims[0])
+    found = {d for d in dims if d is not None}
+    additive = call in {"abs", "min", "max", "clamp"} or not call and isinstance(node.op, (ast.Add, ast.Sub))
+    if len(found) > 1 or not additive and any(any(d) for d in found): raise CanonicalizationError("literal carries implicit units")
+    return next(iter(found), None) if additive else (0,)*7
+
+
+def _claim_shape(claim):
+    """A claim independent of where its model's canonical order put each dimensional quantity."""
+    seen = {}
+    return re.sub(r"\bsi\d+_", lambda found: seen.setdefault(found[0], f"si{len(seen)}_"), claim)
+
+
 def _box_implies(node, box):
     def extent(term):
         if isinstance(term, ast.Name) and term.id in box:
@@ -394,30 +425,47 @@ class CanonicalSignatureEngine:
                 else: value = "1"
                 p, q = tags[symbol]["unit_scale"]; replacements[symbol] = m._parse(f"({value})*({q}/{p})")
             class Substitute(ast.NodeTransformer):
-                def visit_Name(self, n): return copy.deepcopy(replacements[n.id]) if n.id in replacements else n
+                def __init__(self, mapping=replacements): self.mapping = mapping
+                def visit_Name(self, n): return copy.deepcopy(self.mapping[n.id]) if n.id in self.mapping else n
+            # A Pi image holds a comparison only if it balances in SI units; otherwise setting the repeating
+            # quantities to one erases the quantity or its threshold. Such comparisons stay in SI coordinates,
+            # named by canonical position, semantic tag and dimension.
+            in_si = dict(replacements)
+            for j, symbol in enumerate(s for s in order if any(tags[s]["si_dim"])):
+                p, q = tags[symbol]["unit_scale"]
+                code = "_".join(str(Fraction(str(x))) for x in tags[symbol]["si_dim"]).replace("-", "n").replace("/", "o")
+                in_si[symbol] = m._parse(f"(si{j}_{tags[symbol]['semantic_tag']}_{code})*({q}/{p})")
             normalized_model = tuple(sorted(_normalized_residual(Substitute().visit(m._parse(expr)), False) for expr in residuals))
             evolution = tuple(sorted([(ast.unparse(Substitute().visit(m._parse(e.state_symbol))),
                 ("" if e.kind == "ODE_RHS" else e.kind+":")+_normalized_residual(Substitute().visit(m._parse(e.expression)), True))
                 for e in ihcg.equations.values() if e.kind != "ALGEBRAIC"]+
                 [(ast.unparse(Substitute().visit(m._parse(s.symbol))),"stochastic:"+s.stochastic_role) for s in ihcg.slots if s.stochastic_role]))
-            def predicate(node):
+            def predicate(node, kind):
                 if isinstance(node, ast.Constant) and isinstance(node.value, bool): return str(node.value)
                 if isinstance(node, ast.BoolOp):
-                    return "("+(" and " if isinstance(node.op, ast.And) else " or ").join(sorted(predicate(x) for x in node.values))+")"
-                if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not): return f"not ({predicate(node.operand)})"
-                if isinstance(node, ast.Call) and node.func.id == "implies": return f"implies({predicate(node.args[0])},{predicate(node.args[1])})"
+                    return "("+(" and " if isinstance(node.op, ast.And) else " or ").join(sorted(predicate(x, kind) for x in node.values))+")"
+                if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not): return f"not ({predicate(node.operand, kind)})"
+                if isinstance(node, ast.Call) and node.func.id == "implies": return f"implies({predicate(node.args[0], kind)},{predicate(node.args[1], kind)})"
                 if not isinstance(node, ast.Compare): raise CanonicalizationError("boolean comparison claim required")
                 parts = []
                 for a, op, b in zip([node.left, *node.comparators], node.ops, node.comparators):
-                    a, b = Substitute().visit(copy.deepcopy(a)), Substitute().visit(copy.deepcopy(b))
                     if isinstance(op, (ast.Lt, ast.LtE)): a, b = b, a
                     operator = ">" if isinstance(op, (ast.Lt, ast.Gt)) else ">=" if isinstance(op, (ast.LtE, ast.GtE)) else "==" if isinstance(op, ast.Eq) else "!="
-                    residual = _normalized_residual(ast.BinOp(left=a, op=ast.Sub(), right=b), oriented=operator not in {"==", "!="})
+                    raw = ast.BinOp(left=a, op=ast.Sub(), right=b)
+                    reduced = Substitute().visit(copy.deepcopy(raw))
+                    if kind != "governing":  # governing predicates are sealed equations, already unit-checked
+                        try:
+                            _term_dimension(raw, tags)
+                            # A claim decided by the repeating quantities alone would not say which it names.
+                            lossy = kind == "claim" and m._variables(raw) and not m._variables(reduced)
+                        except CanonicalizationError: lossy = True
+                        if lossy: reduced = Substitute(in_si).visit(copy.deepcopy(raw))
+                    residual = _normalized_residual(reduced, oriented=operator not in {"==", "!="})
                     parts.append(f"({residual}) {operator} 0")
                 return m._and(parts)
-            normalized_claims = tuple(sorted(predicate(m._parse(expr)) for expr in claims))
-            normalized_governing = tuple(sorted(predicate(m._parse(expr)) for expr in governing))
-            environment = tuple(sorted(predicate(m._parse(expr)) for expr in assumptions if expr != "True"))
+            normalized_claims = tuple(sorted(predicate(m._parse(expr), "claim") for expr in claims))
+            normalized_governing = tuple(sorted(predicate(m._parse(expr), "governing") for expr in governing))
+            environment = tuple(sorted(predicate(m._parse(expr), "environment") for expr in assumptions if expr != "True"))
             chart = m._json({"model": normalized_model, "basis": basis, "tags": [{k: v for k, v in tags[s].items() if k not in {"unit_scale", "domain"}} for s in order]})
             domain = _pi_domain(ihcg, tags, order, pivots, free, basis, chart, environment)
             key = (normalized_model, evolution, normalized_governing, normalized_claims, domain.model_dump_json())
@@ -471,15 +519,17 @@ def _strict_strengthening(new, old, epsilon_new, epsilon_old):
     # Widen conversions before solver queries; never prove over an inward box.
     box = {s: (math.nextafter(a, -math.inf), math.nextafter(b, math.inf)) for s, (a, b) in box.items()}
     if not box: return False
-    hnew, hold = m._and(new.canonical_claim_expressions), m._and(old.canonical_claim_expressions)
-    implication = m.solve_query(f"({hnew}) and not ({hold})", box)
-    if implication.status != "UNSAT": return False
     margins = []
     for signature in (new, old):
         if len(signature.canonical_claim_expressions) != 1: return False
         node = m._parse(signature.canonical_claim_expressions[0])
         if not isinstance(node, ast.Compare) or len(node.ops) != 1 or not isinstance(node.ops[0], (ast.Gt, ast.GtE)): return False
+        # A constant (as older entries stored) or an SI-coordinate claim cannot be ordered over the Pi box.
+        if not m._variables(node) or not m._variables(node) <= box.keys(): return False
         margins.append(f"({ast.unparse(node.left)})-({ast.unparse(node.comparators[0])})")
+    hnew, hold = m._and(new.canonical_claim_expressions), m._and(old.canonical_claim_expressions)
+    implication = m.solve_query(f"({hnew}) and not ({hold})", box)
+    if implication.status != "UNSAT": return False
     strict = m.solve_query(f"({hold}) and not ({hnew}) and ({margins[0]}) < {-5*epsilon_new!r} and ({margins[1]}) > {5*epsilon_old!r}", box, witness=True)
     if strict.status != "SAT" or strict.witness is None: return False
     return all(Fraction(str(strict.witness[s])) >= a and Fraction(str(strict.witness[s])) <= b for s, (a, b) in _intervals(new.pi_domain).items())
@@ -525,7 +575,7 @@ def check_intra_vault_uniqueness(candidate_cds: CdsTriplet, ihcg: m.IhcgGraph, v
     for entry in entries:
         old = entry.cds
         if old.model_hash != candidate_cds.model_hash: continue
-        same_claim = old.claim_hash == candidate_cds.claim_hash
+        same_claim = entry.current_claim == candidate_cds.canonical_claim
         # ARCH-008 (BUG-027): Distinct / opposite-polarity claim on the same model
         # (e.g. a VERIFIED_FALSIFICATION following a VERIFIED_DISCOVERY with a
         # different claim polarity or environmental slice) is a distinct epistemic
@@ -540,7 +590,8 @@ def check_intra_vault_uniqueness(candidate_cds: CdsTriplet, ihcg: m.IhcgGraph, v
         precision = entry.epsilon_disc > 0 and epsilon_disc <= entry.epsilon_disc/10
         boundary = verdict == m.EpistemicVerdict.VERIFIED_BOUNDARY_DISCOVERY and entry.verdict == m.EpistemicVerdict.VERIFIED_DISCOVERY
         universal_upgrade = json.loads(candidate_cds.domain_and_verdict)["quantifier"] == "FORALL" and json.loads(old.domain_and_verdict)["quantifier"] == "EXISTS"
-        strengthening = subset and not same_claim and _strict_strengthening(candidate_cds, old, epsilon_total, entry.epsilon_total)
+        strengthening = (subset and not same_claim and entry.current_claim == old.canonical_claim  # not a superseded form
+                         and _strict_strengthening(candidate_cds, old, epsilon_total, entry.epsilon_total))
         if subset and (same_claim and (precision or boundary or universal_upgrade) or strengthening):
             admissions.append(VaultUniquenessAudit(passed=True, vault_class="VALID_BOUND_SHARPENING", related_run_id=f"@research:{entry.run_id}", lineage_edge="sharpens_bounds_of")); continue
         if same_claim and subset and verdict == entry.verdict:
@@ -560,7 +611,8 @@ def check_intra_vault_uniqueness(candidate_cds: CdsTriplet, ihcg: m.IhcgGraph, v
         # is NOVEL_INDEPENDENT if its claim is also distinct from existing vault entries;
         # if it reuses an existing entry's exact claim_hash over a swapped model without
         # active coupling + baseline significance, reject as uncoupled model substitution.
-        if any(entry.cds.canonical_claim == candidate_cds.canonical_claim for entry in entries):
+        shape = _claim_shape(candidate_cds.canonical_claim)
+        if any(_claim_shape(entry.current_claim) == shape for entry in entries):
             return VaultUniquenessAudit(passed=False, failure_reason="ACTIVE_COUPLING_AND_PRIOR_BASELINE_SIGNIFICANCE_REQUIRED")
         return VaultUniquenessAudit(passed=True, vault_class="NOVEL_INDEPENDENT")
     return VaultUniquenessAudit(passed=False, failure_reason="PI_DOMAIN_OR_STRICT_STRENGTHENING_UNPROVEN" if unresolved else "NOVELTY_UNPROVEN")
@@ -688,49 +740,65 @@ def load_verified_vault_entries(vault) -> tuple[VaultEntry, ...]:
                     disc,total = si_error_budgets(graph,disc,total)
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
-        entries.append(VaultEntry(run_id=certificate.run_id, cds=cds, verdict=certificate.epistemic_verdict,
-                                 epsilon_total=total, epsilon_disc=disc))
+        entry = VaultEntry(run_id=certificate.run_id, cds=cds, verdict=certificate.epistemic_verdict,
+                           epsilon_total=total, epsilon_disc=disc)
+        # Only a dimensional entry without SI coordinates can predate the current claim form.
+        if not re.search(r"\bsi\d+_", cds.canonical_claim) and any(any(tag["si_dim"]) for tag in json.loads(cds.pi_domain.coordinate_system)["tags"]):
+            current = _archived_signature(vault, entry, False)
+            if current is not None and current.model_hash == cds.model_hash:
+                entry = entry.model_copy(update={"rederived_claim": current.canonical_claim})
+        entries.append(entry)
     return tuple(entries)
 
 
-def find_archived_duplicate(graph, formal_uast, candidate, verdict, vault, entries):
-    """Compare old signed entries under current canonicalization, without admitting extensions."""
+_ARCHIVED_SIGNATURES: dict = {}  # a sealed graph's signature, computed once per process
+
+
+def _archived_signature(vault, entry, duplicate_comparison):
+    """Recompute a signed entry's signature from its verified sealed blueprint, or None."""
     from ..schemas.research import ResearchBlueprint
     from .epistemic import compile_blueprint_ihcg, parse_run_certificate
     from .vault import verify_vault_manifest
 
+    try:
+        directory = vault.run_dir(entry.run_id)
+        if verify_vault_manifest(directory)["run_id"] != entry.run_id:
+            return None
+        cert = parse_run_certificate((directory / "meaningfulness_certificate.json").read_text(encoding="utf-8"))
+        if (not isinstance(cert, m.MeaningfulnessCertificate) or cert.run_id != entry.run_id
+                or cert.epistemic_verdict != entry.verdict
+                or cert.uniqueness_audit.cds_full_hash != entry.cds.full_hash):
+            return None
+        blueprint = ResearchBlueprint.model_validate_json((directory / "blueprint.json").read_text(encoding="utf-8"))
+        graph = compile_blueprint_ihcg(blueprint, stage=entry.cds.stage_count)
+        if graph is None or graph.h_ihcg != cert.ihcg_anchor.ihcg_digest:
+            return None
+        key = graph.h_ihcg, entry.verdict, duplicate_comparison
+        if key not in _ARCHIVED_SIGNATURES:
+            _ARCHIVED_SIGNATURES[key] = CanonicalSignatureEngine().compute_cds(graph, {
+                "equation_form": "assignment",
+                "symbol_metadata": {slot.symbol: {"unit_scale": slot.unit_scale} for slot in graph.slots},
+            }, entry.verdict, _duplicate_comparison=duplicate_comparison)
+        return _ARCHIVED_SIGNATURES[key]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def find_archived_duplicate(graph, formal_uast, candidate, verdict, vault, entries):
+    """Compare old signed entries under current canonicalization, without admitting extensions."""
     eligible = [entry for entry in entries if entry.verdict == verdict
                 and entry.cds.equation_count == candidate.equation_count
                 and entry.cds.stage_count == candidate.stage_count
                 and json.loads(entry.cds.domain_and_verdict)["quantifier"] == graph.quantifier_mode]
     if not eligible:
         return None
-    engine = CanonicalSignatureEngine()
     try:
-        normalized = engine.compute_cds(graph, formal_uast, verdict, _duplicate_comparison=True)
+        normalized = CanonicalSignatureEngine().compute_cds(graph, formal_uast, verdict, _duplicate_comparison=True)
     except CanonicalizationError:
         return None
     for entry in sorted(eligible, key=lambda item: item.run_id):
-        directory = vault.run_dir(entry.run_id)
-        try:
-            if verify_vault_manifest(directory)["run_id"] != entry.run_id:
-                continue
-            cert = parse_run_certificate((directory / "meaningfulness_certificate.json").read_text(encoding="utf-8"))
-            if (not isinstance(cert, m.MeaningfulnessCertificate) or cert.run_id != entry.run_id
-                    or cert.epistemic_verdict != entry.verdict
-                    or cert.uniqueness_audit.cds_full_hash != entry.cds.full_hash):
-                continue
-            blueprint = ResearchBlueprint.model_validate_json((directory / "blueprint.json").read_text(encoding="utf-8"))
-            graph = compile_blueprint_ihcg(blueprint, stage=entry.cds.stage_count)
-            if graph is None or graph.h_ihcg != cert.ihcg_anchor.ihcg_digest:
-                continue
-            signature = engine.compute_cds(graph, {
-                "equation_form": "assignment",
-                "symbol_metadata": {slot.symbol: {"unit_scale": slot.unit_scale} for slot in graph.slots},
-            }, verdict, _duplicate_comparison=True)
-        except (OSError, ValueError, TypeError, AttributeError):
-            continue
-        if signature.full_hash == normalized.full_hash:
+        signature = _archived_signature(vault, entry, True)
+        if signature is not None and signature.full_hash == normalized.full_hash:
             return VaultUniquenessAudit(
                 passed=False, vault_class="EXACT_ALGEBRAIC_DUPLICATE",
                 related_run_id=f"@research:{entry.run_id}", failure_reason="EXACT_ALGEBRAIC_DUPLICATE",
