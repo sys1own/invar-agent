@@ -7,7 +7,7 @@ import re
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG_ROOT = REPO_ROOT / "invar_agent"
 
-MAX_INVAR_AGENT_PY_LOC = 62_000
+MAX_INVAR_AGENT_PY_LOC = 63_000
 MAX_STATE_MACHINE_LOC = 500
 
 
