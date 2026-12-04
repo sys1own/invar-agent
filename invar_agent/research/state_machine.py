@@ -61,6 +61,8 @@ class ResearchRunState:
     reason_code: str = ""
     compile_repair_count: int = 0
     last_error: Optional[str] = None
+    state_families: Optional[Dict[str, Any]] = None  # from the plan; absent when a blueprint arrives alone
+    claim_evaluation: Optional[Dict[str, Any]] = None
 
     @property
     def certificate(self) -> Any:
@@ -173,7 +175,8 @@ class ResearchStateMachine:
         repair_count = int(pr.get("compile_repair_count") or 0)
         if not repair_count and isinstance(pr.get("nl_report"), dict):
             repair_count = int(pr["nl_report"].get("repair_rounds") or 0)
-        state = ResearchRunState(blueprint=blueprint, run_uid=run_uid, compile_repair_count=repair_count)
+        state = ResearchRunState(blueprint=blueprint, run_uid=run_uid, compile_repair_count=repair_count,
+                                 state_families=pr.get("state_families"))
         if self._preretrieved_literature:
             self._record_literature(self._preretrieved_literature)
             state.literature = list(self.retrieved_sources)
@@ -399,7 +402,7 @@ class ResearchStateMachine:
         """CERTIFIED | TERMINAL_INCONCLUSIVE -> SEALED: certificate, report, Vault v2, SSE terminal."""
         from ..llm.telemetry import get_llm_telemetry_summary
         from .epistemic import incomplete_certificate
-        from .query_runner import attach_search_evidence, seal_claimless_run
+        from .query_runner import attach_run_evidence, seal_claimless_run
         from .report import render_meaningfulness_certificate
         from .reporter import generate_comprehensive_research_report
         from .vault import ResearchVaultManager
@@ -417,7 +420,7 @@ class ResearchStateMachine:
                 state.meaningfulness_certificate = incomplete_certificate(
                     state.blueprint.blueprint_id, state.blueprint.falsifiable_hypothesis, reason, diagnostics={"feasibility": state.refusal} if state.refusal else None
                 )
-        attach_search_evidence(state, pr, self.bridge)
+        attach_run_evidence(state, pr, self.bridge)
 
         if state.executed_module_digest is not None:
             archived = state.blueprint.unified_module_code or state.blueprint.code_template or ""

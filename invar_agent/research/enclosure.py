@@ -1,4 +1,4 @@
-"""Rigorous enclosures of trajectory queries, built from the sealed equations of an ODE run.
+"""Rigorous enclosures of trajectory queries and claim margins, built from the sealed equations of an ODE run.
 
 The system handed to the validated integrator (`_native/src/validated_flow.rs`) comes from the sealed
 IHCG: the evolution equations with algebraic definitions substituted, the sealed initial state and
@@ -15,9 +15,12 @@ import json
 import math
 from typing import Any, Callable, Mapping, Sequence
 
+import blake3
+
 from invar_agent import _native
 
-from .meaningfulness import _DomainError, _csel, _iv, _parse, _variables
+from .level_set import cover_domain
+from .meaningfulness import _DomainError, _csel, _iv, _parse, _truth, _variables
 
 ENCLOSED = "ENCLOSED"
 EVENT_ABSENT = "EVENT_PROVEN_ABSENT"
@@ -314,6 +317,107 @@ def parameter_probe(graph: Any, search: Mapping[str, Any], contract: Any, famili
     if getattr(graph.archetype, "value", graph.archetype) == "PARAM_SWEEP" and all(e.kind == "ALGEBRAIC" for e in equations):
         return _algebraic_probe(graph, search, contract, parameter, query)
     return _flow_probe(graph, search, contract, families, parameter, query)
+
+
+def claim_probe(graph: Any, contract: Any, families: Mapping[str, Any] | None, margin: ast.AST,
+                ) -> tuple[Callable[[Mapping[str, tuple[float, float]]], FlowAnswer], dict[str, tuple[float, float]]]:
+    """Bounds of a claim margin over boxes of the model's constants, and the ranged constants it depends on."""
+    graph.assert_sealed()
+    if families is None:  # without the plan's declarations a discretized field cannot be told from an ODE
+        raise EnclosureDeclined("ENCLOSURE_INPUT_UNSUPPORTED", "the run carries no model declarations")
+    system = build_flow_system(graph, {}, contract, families)
+    states, given, read = system.request["states"], system.request["parameters"], _variables(margin)
+    queries = []
+    for name in sorted(read - given.keys()):
+        equation = graph.equations.get(name)
+        if equation is not None and equation.kind in REDUCTION_OPS:
+            queries.append(system.query(name, {"op": REDUCTION_OPS[equation.kind], "body": equation.state_symbol}))
+        elif name in states:
+            queries.append(system.query(name, {"op": "final", "body": name}))
+        else:
+            raise EnclosureDeclined("ENCLOSURE_INPUT_UNSUPPORTED", f"{name!r} has no enclosure")
+    if not 0 < len(queries) <= _BATCH:
+        raise EnclosureDeclined("ENCLOSURE_INPUT_UNSUPPORTED", "the claim reads no or too many trajectory values")
+    for equation in graph.equations.values():
+        if equation.kind == "ODE_RHS":
+            read = read | _variables(_Inline(system.definitions, (), [_MAX_INLINED_NODES]).visit(_parse(equation.expression)))
+    ranged = {n: tuple(graph.omega[n]) for n in sorted(read & given.keys() & graph.omega.keys())
+              if graph.omega[n][0] < graph.omega[n][1]}
+
+    def at(box: Mapping[str, tuple[float, float]]) -> FlowAnswer:
+        if not box.keys() <= given.keys():
+            return FlowAnswer("ENCLOSURE_INPUT_UNSUPPORTED", "an override is not a constant of the flow")
+        values = {n: repr(float(a)) if a == b else [repr(float(a)), repr(float(b))] for n, (a, b) in box.items()}
+        request = {**system.request, "parameters": {**given, **values}, "time_budget_ms": _SEARCH_CALL_MS,
+                   "order": 20 if all(a == b for a, b in box.values()) else 10}
+        answers = _call(FlowSystem(request, system.definitions, system.horizon), queries)
+        for answer in answers.values():
+            if answer.status != ENCLOSED:
+                return answer
+        bounds = {n: (a.lo, a.hi) for n, a in answers.items()}
+        for name in _variables(margin) & given.keys():
+            a, b = box.get(name, (float(given[name]),) * 2)
+            bounds[name] = (_widened(float(a))[0], _widened(float(b))[1])
+        try:
+            out = _iv(margin, bounds)
+        except (_DomainError, ArithmeticError, ValueError) as exc:
+            return FlowAnswer("ENCLOSURE_DOMAIN_UNPROVEN", str(exc)[:200])
+        return FlowAnswer(ENCLOSED, lo=out.lo, hi=out.hi)
+
+    return at, ranged
+
+
+def evaluate_claim(graph: Any, contract: Any, families: Mapping[str, Any] | None, margin: ast.AST) -> dict[str, Any]:
+    """What a cover of the declared constants proves about a universal claim: `PROVED_ON_DOMAIN`, `REFUTED`
+    with a witness point, or `UNDECIDED` with the reason. The record is evidence, not a verdict."""
+    record: dict[str, Any] = {"quantifier": "FORALL", "engine": "validated_flow", "status": "UNDECIDED"}
+    try:
+        at, ranged = claim_probe(graph, contract, families, margin)
+        environment = [_parse(e) for e in graph.environmental_assumptions]
+    except (ValueError, KeyError, SyntaxError, ZeroDivisionError) as exc:
+        return {**record, "reason": getattr(exc, "code", "ENCLOSURE_INPUT_UNSUPPORTED")}
+    span, stated = float(contract.dt) * int(contract.steps), getattr(graph, "claim_bounds", None) or {}
+    for slot in graph.slots:  # a stated range that the cover would not vary, an initial level for one
+        lo, hi = stated.get(slot.symbol, (0.0, 0.0))
+        clock = slot.role == "CONTROL_PARAM" and lo < hi and lo == contract.initial_state[slot.slot_idx] and math.isclose(hi - lo, span)
+        if lo < hi and slot.symbol not in ranged and not clock:
+            return {**record, "reason": "ENCLOSURE_STATED_RANGE_NOT_COVERED", "detail": slot.symbol}
+
+    def bounded(box: Mapping[str, tuple[float, float]]) -> FlowAnswer:
+        if any(_variables(e) <= box.keys() and _truth(e, box) is False for e in environment):
+            return FlowAnswer(ENCLOSED, lo=math.inf, hi=math.inf)  # no admissible point to satisfy
+        return at(box)
+
+    cover = cover_domain(bounded, ranged, 1, refused=STRUCTURAL)
+    leaves = [leaf for leaf in cover.leaves if math.isfinite(leaf[1])]
+    if cover.status == "OPPOSITE":
+        leaves = leaves[-1:]
+        record |= {"status": "REFUTED", "witness": cover.witness}
+    elif cover.status == "COMPLETE" and leaves:
+        record["status"] = "PROVED_ON_DOMAIN"
+    else:
+        record["reason"] = cover.reason or "NO_ADMISSIBLE_POINT"
+    if leaves and cover.status != "UNDECIDED":
+        record["margin"] = [min(leaf[1] for leaf in leaves), max(leaf[2] for leaf in leaves)]
+    return {**record, "domain": {n: list(b) for n, b in ranged.items()}, "boxes": len(cover.leaves), "calls": cover.calls,
+            "digest": blake3.blake3(json.dumps(cover.leaves).encode()).hexdigest()}
+
+
+def widen_fidelity(audit: Any, value: float, answer: FlowAnswer) -> Any:
+    """Grow the error budget until `value ± epsilon_total` holds the enclosure of the same quantity at the
+    same constants. The budget never shrinks, and a value the enclosure excludes fails."""
+    if not audit.passed or answer.status != ENCLOSED:
+        return audit
+    reach = audit.epsilon_total + 1e-12 * max(1.0, abs(value))  # the executed value carries its own rounding
+    if answer.lo > value + reach or answer.hi < value - reach:
+        return audit.model_copy(update={"passed": False, "failure_reason": "ENCLOSURE_EXECUTABLE_MISMATCH"})
+    needed = math.nextafter(max(value - answer.lo, answer.hi - value), math.inf)
+    if needed <= audit.epsilon_total:
+        return audit
+    disc = audit.epsilon_disc + (needed - audit.epsilon_total)
+    while disc + audit.epsilon_stat + audit.epsilon_round < needed:
+        disc = math.nextafter(disc, math.inf)
+    return audit.model_copy(update={"epsilon_disc": disc, "epsilon_total": disc + audit.epsilon_stat + audit.epsilon_round})
 
 
 def enclose_queries(graph: Any, sci: Mapping[str, Any], contract: Any, families: Mapping[str, Any],

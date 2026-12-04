@@ -121,6 +121,21 @@ def _render_end(record: Dict[str, Any], key: str) -> str:
     return f"- At `{record['parameter']} = {end['p']:.12g}` the quantity is {bound}."
 
 
+def render_claim_evaluation(record: Dict[str, Any]) -> List[str]:
+    """What the enclosures proved about the claim, stated apart from the verdict."""
+    lines = ["### Claim on its declared domain", "", f"**Evaluation:** `{record.get('status')}`" + (
+        f" (`{record['reason']}`)" if record.get("reason") else ""), ""]
+    if record.get("margin"):
+        where = "at the counterexample" if record.get("witness") else "everywhere on the domain"
+        lines.append(f"- Claim margin {where}: [{record['margin'][0]:.12g}, {record['margin'][1]:.12g}] (positive means it holds).")
+    if record.get("domain"):
+        lines.append("- Constants covered: " + ", ".join(f"`{n}` in [{lo:g}, {hi:g}]" for n, (lo, hi) in record["domain"].items())
+                     + f" ({record.get('boxes')} boxes).")
+    if record.get("witness"):
+        lines.append("- Counterexample: " + ", ".join(f"`{n}={v:.12g}`" for n, v in record["witness"].items()) + ".")
+    return [*lines, "", "_This evaluation is evidence; the verdict above also requires every gate._"]
+
+
 def render_boundary(record: Dict[str, Any]) -> List[str]:
     """A threshold search in words: what is proven, over what, and what is only estimated."""
     name, status = record.get("parameter"), record.get("status")
@@ -191,6 +206,8 @@ def render_meaningfulness_certificate(certificate, preserved=None, equilibria=No
         lines += [f"| `{gate}` | {passed} |" for gate, passed in meaningfulness_gates(certificate).items()]
     else: lines += [f"Unverified: {certificate.failure_reason}. No formal hypothesis was fabricated for this legacy run."]
     evidence = getattr(certificate, "computed_evidence", None) or getattr(certificate, "diagnostics", None) or {}
+    if evidence.get("claim_evaluation"):
+        lines += ["", *render_claim_evaluation(evidence["claim_evaluation"])]
     if evidence.get("boundary"):
         lines += ["", *render_boundary(evidence["boundary"])]
         if hasattr(certificate, "ihcg_anchor"):

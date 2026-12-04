@@ -216,20 +216,23 @@ def _boundary_quantity(record: Mapping[str, Any], units: Mapping[str, str]) -> C
     )
 
 
-def attach_search_evidence(state: Any, planner_result: Mapping[str, Any], bridge: Any) -> None:
-    """A claim run that also asked for a search runs it; the result is signed beside the verdict and
-    read by no gate."""
+def attach_run_evidence(state: Any, planner_result: Mapping[str, Any], bridge: Any) -> None:
+    """What a claim run computed beside its verdict: the claim's evaluation on its domain, and a search it
+    also asked for. Both are signed with the certificate and read by no gate."""
     graph = state.ihcg
-    if graph is None or graph.claimless or graph.search is None or state.executed_module_digest is None:
+    if graph is None or graph.claimless:
         return
-    sci = planner_result.get("sci_ir") if isinstance(planner_result.get("sci_ir"), Mapping) else {}
-    try:
-        runner = _TraceRunner(state, bridge, sci, planner_result.get("state_families") or {})
-        record = _certified_search(runner, graph.search)
-    except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
-        record = {**graph.search["level_set"], "status": "BOUNDARY_NOT_CERTIFIED",
-                  "reason": getattr(exc, "code", "QUERY_EXECUTION_UNVERIFIED"), "detail": str(exc)[:300]}
-    state.meaningfulness_certificate = with_computed_evidence(state.meaningfulness_certificate, {"boundary": record})
+    evidence = {"claim_evaluation": state.claim_evaluation} if state.claim_evaluation else {}
+    if graph.search is not None and state.executed_module_digest is not None:
+        sci = planner_result.get("sci_ir") if isinstance(planner_result.get("sci_ir"), Mapping) else {}
+        try:
+            runner = _TraceRunner(state, bridge, sci, planner_result.get("state_families") or {})
+            evidence["boundary"] = _certified_search(runner, graph.search)
+        except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
+            evidence["boundary"] = {**graph.search["level_set"], "status": "BOUNDARY_NOT_CERTIFIED",
+                                    "reason": getattr(exc, "code", "QUERY_EXECUTION_UNVERIFIED"), "detail": str(exc)[:300]}
+    if evidence:
+        state.meaningfulness_certificate = with_computed_evidence(state.meaningfulness_certificate, evidence)
 
 
 def _telemetry_quantities(state: Any) -> list[ComputedQuantity]:

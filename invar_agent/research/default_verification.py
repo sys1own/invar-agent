@@ -22,6 +22,7 @@ import z3
 from invar_agent import _native
 from . import meaningfulness as m
 from .accretion import code_hash
+from .enclosure import ENCLOSED, claim_probe, evaluate_claim, widen_fidelity
 from .forcing import apply_forcing, forcing_grid, merge_segment_result
 from .epistemic import ExecutionEvidence
 from .evolution import _SymbolicKernel
@@ -844,7 +845,9 @@ class _Kernel:
             formal["step_size"] = (self.contract.steps * self.contract.dt) / 4.0
         fidelity_graph = self.graph
         if overrides:
-            if set(overrides)-set(self.graph.mechanism_parameters):
+            inside = {k for k,v in overrides.items() if k in self.controls and self.graph.omega[k][0] <= v <= self.graph.omega[k][1]
+                      and self.graph.omega[k][0] < self.graph.omega[k][1]}  # a counterexample may move any ranged constant
+            if set(overrides)-set(self.graph.mechanism_parameters)-inside:
                 raise UnsupportedVerification("UNDECLARED_NULL_INTERVENTION")
             controls = {k:overrides.get(k,v) for k,v in self.graph.control_values.items()}
             omega_null = dict(self.graph.omega)
@@ -865,7 +868,16 @@ class _Kernel:
             return m.GridRun(scheme=scheme, times=tuple(i*step_size for i in range(steps+1)),
                 values=values, physical_checks=guards)
         audit = m.certify_implementation_fidelity(fidelity_graph, formal, runner)
-        return audit
+        return self._enclosed(audit, overrides) if self.odes and audit.passed else audit
+
+    def _enclosed(self, audit, overrides):
+        """The budget must also hold the validated enclosure of the margin; where the engine declines the
+        model the grid estimate stands alone, and no universal claim over an ODE can then pass."""
+        try: at, _ = claim_probe(self.graph, self.contract, getattr(self.state, "state_families", None), self.margin)
+        except (ValueError, KeyError, SyntaxError, ZeroDivisionError): return audit
+        answer = at({k:(float(v),)*2 for k,v in (overrides or {}).items()})
+        if answer.status != ENCLOSED: return audit
+        return widen_fidelity(audit, _point_value(ast.unparse(self.raw_margin), self.run(overrides)[0]), answer)
 
 
 class DefaultVerificationRunner:
@@ -974,6 +986,10 @@ class DefaultVerificationRunner:
         point_box = {s: (max(graph.omega[s][0], min(graph.omega[s][1], v)), max(graph.omega[s][0], min(graph.omega[s][1], v))) for s, v in point.items()}
         if not _env_holds_at(point, point_box, max(1e-9, 100.0 * fidelity.epsilon_total)):
             raise UnsupportedVerification("EXECUTION_VIOLATES_ENVIRONMENT")
+        proof = None  # evaluated before the gates, so a true claim that stops at one still shows what was proven
+        if kernel.odes and graph.quantifier_mode == "FORALL" and margin > fidelity.epsilon_total:
+            proof = state.claim_evaluation = evaluate_claim(
+                graph, kernel.contract, getattr(state, "state_families", None), kernel.margin)
         targets = [s.symbol for s in graph.slots if s.role in {"DYNAMIC_STATE","DERIVED_OBSERVABLE"}
             and any(s.symbol in m._variables(m._parse(o.expression)) for o in graph.obligations if o.obligation_class == "HYPOTHESIS_TARGET")]
         if not targets: raise UnsupportedVerification("NO_MODEL_DEPENDENT_TARGET")
@@ -1035,7 +1051,7 @@ class DefaultVerificationRunner:
             # For universal claims (FORALL), probe domain boundary endpoints of varying
             # mechanism parameters to search for a genuine Mode 2A counterexample witness.
             varying_params = [p for p in parameters if graph.omega[p][0] < graph.omega[p][1]]
-            candidates = []
+            candidates = [proof["witness"]] if proof and proof.get("witness") else []
             for p in varying_params:
                 for val in (graph.omega[p][1], graph.omega[p][0]):
                     if not math.isclose(val, kernel.base[p], rel_tol=1e-12, abs_tol=1e-12):
@@ -1129,18 +1145,22 @@ class DefaultVerificationRunner:
         comparison = (primary,reference)
         if graph.quantifier_mode == "FORALL" and margin > fidelity.epsilon_total:
             null_margin = _point_value(ast.unparse(kernel.raw_margin),null)
-            null_in_scope = all(null[k] == v for k,v in graph.control_values.items()) and m._truth(
+            null_in_scope = all(null[k] == v for k,v in graph.control_values.items()) and all(
+                lo <= null[s] <= hi for s,(lo,hi) in graph.omega.items()) and m._truth(  # a point outside Omega refutes nothing
                 m._parse(m._and(graph.environmental_assumptions)),{s:(v,v) for s,v in null.items()}) is True
             if null_in_scope and null_margin+null_fidelity.epsilon_total < 0:
                 point,purity,fidelity = null,null_purity,null_fidelity
                 evaluation = WitnessEvaluation(signed_margin=null_margin,epsilon_total=fidelity.epsilon_total)
                 comparison = None
             else:
-                if kernel.odes: raise UnsupportedVerification("TEMPORAL_UNIVERSAL_DOMAIN_UNVERIFIED")
-                claim = m._and([o.expression for o in graph.obligations if o.obligation_class == "HYPOTHESIS_TARGET"])
-                query = m._and([*graph.environmental_assumptions,*_model_constraints(graph).values(),f"not ({claim})"])
-                if m.solve_query(query,graph.omega).status != "UNSAT":
-                    raise UnsupportedVerification("UNIVERSAL_DOMAIN_UNVERIFIED")
+                if kernel.odes:  # a state box says nothing about trajectories; only a complete cover does
+                    if not proof or proof["status"] != "PROVED_ON_DOMAIN":
+                        raise UnsupportedVerification("TEMPORAL_UNIVERSAL_DOMAIN_UNVERIFIED")
+                else:
+                    claim = m._and([o.expression for o in graph.obligations if o.obligation_class == "HYPOTHESIS_TARGET"])
+                    query = m._and([*graph.environmental_assumptions,*_model_constraints(graph).values(),f"not ({claim})"])
+                    if m.solve_query(query,graph.omega).status != "UNSAT":
+                        raise UnsupportedVerification("UNIVERSAL_DOMAIN_UNVERIFIED")
         def boundary_runner(theta):
             forcing = set(graph.forcing_schedule.symbols) if graph.forcing_schedule is not None else set()
             executed,_ = kernel.run({p:theta[p] for p in kernel.controls if p not in forcing})

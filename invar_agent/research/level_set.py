@@ -4,13 +4,15 @@
 the end the search starts at and excludes every box that provably misses the condition, so "smallest"
 or "largest" needs neither monotonicity nor continuity. `search_level_set` is the sampling scan used
 where nothing can be enclosed; it locates crossings and proves nothing about points it did not visit.
+`cover_domain` decides the sign of a claim margin over a whole box of constants the same way.
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import math
 import time
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Container, Literal, Mapping
 
 # What a box or point proves about the condition; `REFUSED` means no box of this model can be judged.
 Truth = Literal["TRUE", "FALSE", "UNKNOWN", "REFUSED"]
@@ -167,6 +169,56 @@ def certify_level_set(
         except _Spent:
             pass
     return done("BOUNDARY_NOT_CERTIFIED", stuck, satisfied=satisfied)
+
+
+@dataclass(frozen=True)
+class DomainCover:
+    """`COMPLETE`: every leaf box has a margin of the asked sign. `OPPOSITE`: `witness` is a point of a box
+    whose margin has the other sign. Anything else is undecided."""
+
+    status: Literal["COMPLETE", "OPPOSITE", "UNDECIDED"]
+    leaves: tuple[tuple[dict[str, tuple[float, float]], float, float], ...]
+    calls: int
+    reason: str = ""
+    witness: dict[str, float] | None = None
+
+
+def cover_domain(
+    enclose: Callable[[dict[str, tuple[float, float]]], Any], domain: Mapping[str, tuple[float, float]], sign: int,
+    *, refused: Container[str] = (), max_calls: int = 256, deadline_s: float = 60.0,
+) -> DomainCover:
+    """Prove `sign * margin > 0` on all of `domain` by splitting it, or find a part where it is negative.
+
+    `enclose(box)` bounds the margin for every point of the box; an unbounded or declined box is split,
+    never discarded. A box too narrow to split stays open while the rest is searched for a negative part."""
+    queue = deque([dict(domain)])  # widest first, so a violation is met well inside the part it fills
+    leaves: list[tuple[dict[str, tuple[float, float]], float, float]] = []
+    began, calls, stuck = time.monotonic(), 0, ""
+    while queue:
+        if calls >= max_calls or time.monotonic() - began >= deadline_s:
+            return DomainCover("UNDECIDED", tuple(leaves), calls, stuck or "BUDGET_EXHAUSTED")
+        box = queue.popleft()
+        answer = enclose(box)
+        calls += 1
+        if answer.status in refused:
+            return DomainCover("UNDECIDED", tuple(leaves), calls, answer.status)
+        if answer.lo is not None:
+            lowest, highest = (answer.lo, answer.hi) if sign > 0 else (-answer.hi, -answer.lo)
+            if lowest > 0.0 or highest < 0.0:
+                leaves.append((box, answer.lo, answer.hi))
+                if lowest > 0.0:
+                    continue
+                return DomainCover("OPPOSITE", tuple(leaves), calls,
+                                   witness={n: a + 0.5 * (b - a) for n, (a, b) in box.items()})
+        widths = {n: (b - a) / (domain[n][1] - domain[n][0]) for n, (a, b) in box.items() if domain[n][1] > domain[n][0]}
+        name = max(widths, key=lambda n: widths[n], default=None)
+        if name is None or widths[name] <= _NARROWEST:
+            stuck = "MARGIN_WITHIN_ENCLOSURE" if answer.lo is not None else answer.status
+            continue
+        a, b = box[name]
+        middle = a + 0.5 * (b - a)
+        queue.extend(({**box, name: (a, middle)}, {**box, name: (middle, b)}))
+    return DomainCover("UNDECIDED" if stuck else "COMPLETE", tuple(leaves), calls, stuck)
 
 
 @dataclass(frozen=True)
