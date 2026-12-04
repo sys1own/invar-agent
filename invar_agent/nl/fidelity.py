@@ -13,6 +13,7 @@ from invar_agent.ir.provenance import (
     _CLAIM,
     _NUMBER,
     bind_obligation_provenance,
+    mask_reference_prepositions,
     scan_quantitative_clauses,
 )
 from invar_agent.nl.contracts import DiagnosticItem, IntentBlueprint, IntentClaim
@@ -124,6 +125,7 @@ def _check_comparator_polarity(item: IntentClaim) -> bool:
         return op in (">=", ">")
     if "<=" in q or "≤" in q:
         return op in ("<=", "<")
+    q = mask_reference_prepositions(q)  # "height above the floor" compares nothing
     if _GE_PHRASES.search(q):
         return op in (">=", ">")
     if _LE_PHRASES.search(q):
