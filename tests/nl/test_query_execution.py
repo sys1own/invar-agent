@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from invar_agent.llm.structured import StructuredResult
+from invar_agent.research.claims import verify_computation_certificate
 from invar_agent.research.nl_plan import plan_with_nl_frontend
 from invar_agent.research.plan_errors import FormalizationError
 from invar_agent.research.state_machine import ResearchStateMachine
@@ -58,11 +59,30 @@ def test_requested_queries_are_computed_with_containing_bounds(tmp_path: Path) -
     )
     state = _run(prompt, document, tmp_path)
     assert state.status == "COMPUTED_NO_CLAIM", state.reason_code
-    quantities = {q.name: q for q in state.meaningfulness_certificate.quantities}
+    certificate = state.meaningfulness_certificate
+    quantities = {q.name: q for q in certificate.quantities}
     for name, truth in (("t_hit", math.log(3.0) / 0.4), ("area", 15.0 * (1.0 - math.exp(-3.6)))):
-        assert quantities[name].lo <= truth <= quantities[name].hi
-        assert quantities[name].epsilon_total < 1e-2
-    assert "t_hit" in state.report
+        assert quantities[name].method == "VALIDATED_FLOW"
+        assert quantities[name].lo - 1e-13 <= truth <= quantities[name].hi + 1e-13  # `truth` itself is rounded
+        assert quantities[name].epsilon_total < 1e-9
+        assert certificate.fidelity_audits[name]["status"] == "ENCLOSED"
+    assert verify_computation_certificate(certificate)
+    assert "t_hit" in state.report and "VALIDATED_FLOW" in state.report
+    assert "grid-refinement estimate" not in state.report
+
+
+def test_a_query_the_engine_declines_is_reported_as_a_labelled_estimate(tmp_path: Path) -> None:
+    prompt = _PREAMBLE + "Report the integral of z."
+    document = _document(
+        [claim("q1", "REQUESTED_QUANTITY", "area", "the integral of z")], [_functional("area", "integral", "z")],
+    )
+    document["equations"][0]["rhs"] = "-r*abs(z)"
+    state = _run(prompt, document, tmp_path)
+    assert state.status == "COMPUTED_NO_CLAIM", state.reason_code
+    [area] = state.meaningfulness_certificate.quantities
+    assert area.method == "TRAJECTORY_FUNCTIONAL" and area.lo <= 15.0 * (1.0 - math.exp(-3.6)) <= area.hi
+    assert state.meaningfulness_certificate.fidelity_audits["area"]["status"] == "ENCLOSURE_UNSUPPORTED_OPERATOR"
+    assert "`area` is a grid-refinement estimate, not an enclosure: `ENCLOSURE_UNSUPPORTED_OPERATOR`" in state.report
 
 
 def test_query_only_thresholds_units_and_peaks_of_observables(tmp_path: Path) -> None:
@@ -82,8 +102,9 @@ def test_query_only_thresholds_units_and_peaks_of_observables(tmp_path: Path) ->
     quantities = {q.name: q for q in state.meaningfulness_certificate.quantities}
     truths = {"t_hit": math.log(3.0) / 0.4, "top": 18.0, "area": 15.0 * (1.0 - math.exp(-3.6))}
     for name, truth in truths.items():
-        assert quantities[name].lo - 1e-9 <= truth <= quantities[name].hi + 1e-9, (name, quantities[name])
-        assert quantities[name].epsilon_total < 1e-2
+        assert quantities[name].method == "VALIDATED_FLOW", (name, state.meaningfulness_certificate.fidelity_audits)
+        assert quantities[name].lo - 1e-13 <= truth <= quantities[name].hi + 1e-13, (name, quantities[name])
+        assert quantities[name].epsilon_total < 1e-9
     assert (quantities["t_hit"].unit, quantities["top"].unit, quantities["area"].unit) == ("s", "mg/L", "(mg/L)*(s)")
 
 
@@ -108,6 +129,7 @@ def test_unreached_event_ends_unverified_without_a_number(tmp_path: Path) -> Non
     state = _run(prompt, document, tmp_path)
     assert state.status == "INCONCLUSIVE_UNVERIFIED"
     assert state.reason_code == "EVENT_NOT_REACHED_IN_HORIZON"
+    assert "Proven" in state.meaningfulness_certificate.failure_reason
 
 
 @pytest.mark.serial  # ~50 s of subprocess solves alone; exceeds the 120 s per-test timeout under xdist load

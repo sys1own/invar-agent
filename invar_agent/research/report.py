@@ -130,6 +130,10 @@ def render_meaningfulness_certificate(certificate, preserved=None, equilibria=No
                 lines.append(
                     f"| `{q.name}` | {q.value:.6g} | [{q.lo:.6g}, {q.hi:.6g}] | {q.epsilon_total:.3g} | `{q.unit}` | `{q.method}` |"
                 )
+            audits = getattr(certificate, "fidelity_audits", {})
+            for q in certificate.quantities:
+                if q.method == "TRAJECTORY_FUNCTIONAL" and q.name in audits:
+                    lines += ["", f"`{q.name}` is a grid-refinement estimate, not an enclosure: `{audits[q.name]['status']}`."]
         lines += ["", "**Trust Boundary (TCB):** " + "; ".join(TRUST_BOUNDARY) + "."]
         return "\n".join(lines)
     lines = ["## Epistemic Meaningfulness Certificate", "", f"**Epistemic verdict:** `{certificate.epistemic_verdict.value}`",

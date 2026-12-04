@@ -255,6 +255,7 @@ class ComputedQuantity(_Strict):
         "ALGEBRAIC_INTERVAL",
         "ODE_GCI",
         "TRAJECTORY_FUNCTIONAL",
+        "VALIDATED_FLOW",
         "FIXED_POINT_KRAWCZYK",
         "MC_EMPIRICAL_BERNSTEIN",
     ]

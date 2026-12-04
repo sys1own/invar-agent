@@ -57,6 +57,7 @@ TRUST_BOUNDARY = (
     "Z3 per-logic soundness", "egg rewrite-axiom soundness",
     "IntervalF64 IEEE-754 outward rounding", "HIN interval typing soundness",
     "adjoint.rs symbolic derivative & interval-extension soundness",
+    "validated_flow.rs ODE enclosure & reduction soundness",
     "[1. Ingest] prose→FormalResearchSpec AST binding (audited via assumptions_ledger)",
 )
 

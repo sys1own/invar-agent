@@ -1,8 +1,10 @@
 """Fail-closed execution of trajectory queries and level-set brackets for claimless runs.
 
-Every reported query value comes from three nested time grids and carries the error bound of
-`query_algebra.eval_temporal_query`. Anything that cannot be bounded ends
-`INCONCLUSIVE_UNVERIFIED` with a typed reason; a level-set bracket is reported but never certified.
+A query of an ODE model is reported with the validated enclosure of the sealed equations
+(`VALIDATED_FLOW`). Three nested time grids evaluate the executable as an independent cross-check, and
+where the engine declines a query their estimate is reported, labelled `TRAJECTORY_FUNCTIONAL`.
+Anything that can be neither enclosed nor bounded ends `INCONCLUSIVE_UNVERIFIED` with a typed reason;
+a level-set bracket is reported but never certified.
 """
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ import blake3
 from invar_agent.ir.forcing import apply_forcing, forcing_grid, merge_segment_result
 
 from .claims import ComputationCertificate, ComputedQuantity, seal_computation_certificate
+from .enclosure import ENCLOSED, EVENT_ABSENT, FlowAnswer, enclose_queries
 from .epistemic import incomplete_certificate
 from .equilibrium import equilibrium_summary
 from .kernel_purity import instrument_purity
@@ -23,11 +26,13 @@ from .query_algebra import QueryEvaluationError, eval_temporal_query, run_coarse
 
 _REDUCTION_OPS = {"TRAJECTORY_MAX": "max", "TRAJECTORY_MIN": "min", "TRAJECTORY_FINAL": "final"}
 _MIN_COARSE_STEPS = 200
+# Failures of the grid estimator itself, which a proof about the same query supersedes.
+_ESTIMATOR_LIMITS = {"QUERY_NOT_GRID_CONVERGED", "EVENT_NOT_REACHED_IN_HORIZON", "PERIOD_NOT_ESTABLISHED"}
 
 
 class _TraceRunner:
     def __init__(self, state: Any, bridge: Any, sci: Mapping[str, Any], families: Mapping[str, Any]) -> None:
-        contract = state.blueprint.contracts[-1]
+        contract = self.contract = state.blueprint.contracts[-1]
         self.bridge, self.graph = bridge, state.ihcg
         self.code = instrument_purity(state.blueprint.code_template)
         self.slots = {s.symbol: s.slot_idx for s in state.ihcg.slots}
@@ -165,16 +170,44 @@ def _requested_queries(sci: Mapping[str, Any], steady: bool) -> list[dict[str, A
     return queries[:32]
 
 
-def _query_quantities(runner: _TraceRunner, sci: Mapping[str, Any], queries: list[dict[str, Any]]) -> list[ComputedQuantity]:
-    units = {s["name"]: s["dimension"].get("unit_label") or "1" for s in sci.get("symbols", [])}
-    out = []
-    for query in queries:
+def _checked_value(runner: _TraceRunner, query: Mapping[str, Any], proof: FlowAnswer) -> tuple[float, float, float, str]:
+    """`(value, lo, hi, method)` of one query. The enclosure decides; the grid estimate cross-checks
+    it, and stands in, under its own label, only where the engine declines."""
+    try:
         value, bound = runner.evaluate(query)
+    except QueryEvaluationError as exc:
+        if exc.code not in _ESTIMATOR_LIMITS:
+            raise
+        if proof.status == ENCLOSED:
+            return 0.5 * proof.lo + 0.5 * proof.hi, proof.lo, proof.hi, "VALIDATED_FLOW"
+        if proof.status == EVENT_ABSENT:
+            raise QueryEvaluationError("EVENT_NOT_REACHED_IN_HORIZON", "Proven: the predicate never turns true inside the window") from exc
+        raise
+    low, high = value - bound, value + bound
+    disjoint = (proof.status == ENCLOSED and (high < proof.lo or low > proof.hi)) or proof.status == EVENT_ABSENT or (
+        proof.proven_negative_until is not None and high < proof.proven_negative_until)
+    if disjoint:
+        found = f"[{proof.lo}, {proof.hi}]" if proof.status == ENCLOSED else proof.status
+        raise QueryEvaluationError("ENCLOSURE_EXECUTABLE_MISMATCH",
+                                   f"The executable gives {value} +- {bound} for {query.get('output')!r}, the sealed equations {found}")
+    if proof.status == ENCLOSED:
+        return 0.5 * proof.lo + 0.5 * proof.hi, proof.lo, proof.hi, "VALIDATED_FLOW"
+    return value, low, high, "TRAJECTORY_FUNCTIONAL"
+
+
+def _query_quantities(runner: _TraceRunner, sci: Mapping[str, Any], queries: list[dict[str, Any]]
+                      ) -> tuple[list[ComputedQuantity], dict[str, Any]]:
+    units = {s["name"]: s["dimension"].get("unit_label") or "1" for s in sci.get("symbols", [])}
+    proofs = enclose_queries(runner.graph, sci, runner.contract, runner.families, queries)
+    out, audits = [], {}
+    for query, proof in zip(queries, proofs):
+        value, lo, hi, method = _checked_value(runner, query, proof)
         out.append(ComputedQuantity(
             name=query["output"], expression=f"{query['op']}({query['body']})", unit=units.get(query["output"], "1"),
-            value=value, lo=value - bound, hi=value + bound, epsilon_total=bound, method="TRAJECTORY_FUNCTIONAL",
+            value=value, lo=lo, hi=hi, epsilon_total=max(value - lo, hi - value), method=method,
         ))
-    return out
+        audits[query["output"]] = proof.audit()
+    return out, audits
 
 
 def _equilibrium_quantities(sci: Mapping[str, Any], result: Mapping[str, Any]) -> list[ComputedQuantity]:
@@ -219,9 +252,10 @@ def seal_claimless_run(state: Any, planner_result: Mapping[str, Any], bridge: An
             _unverified(state, steady.get("error", "NO_CERTIFIED_EQUILIBRIUM"), steady.get("detail", ""),
                         {"equilibrium": dict(steady)})
             return
-        quantities = _equilibrium_quantities(sci, steady) if steady else []
+        quantities, audits = _equilibrium_quantities(sci, steady) if steady else [], {}
         if runner is not None:
-            quantities += _query_quantities(runner, sci, queries)
+            computed, audits = _query_quantities(runner, sci, queries)
+            quantities += computed
         elif not steady and sci.get("archetype") != "FIXED_POINT":  # a fixed-point kernel trace holds residuals, not values
             quantities += _telemetry_quantities(state)
         if not quantities:
@@ -234,6 +268,6 @@ def seal_claimless_run(state: Any, planner_result: Mapping[str, Any], bridge: An
         ihcg_digest=getattr(state.ihcg, "h_ihcg", "") or "0" * 64,
         uast_digest=state.executed_module_digest or "0" * 64,
         purity_audit={"preserved_vs_enforced": {k: str(v) for k, v in state.preserved_vs_enforced.items()}},
-        quantities=tuple(quantities[:32]), claim_set_digest=blake3.blake3(b"claimless").hexdigest(), blake3_receipt="0" * 64,
+        fidelity_audits=audits, quantities=tuple(quantities[:32]), claim_set_digest=blake3.blake3(b"claimless").hexdigest(), blake3_receipt="0" * 64,
     ))
     state.status = state.epistemic_verdict = "COMPUTED_NO_CLAIM"
