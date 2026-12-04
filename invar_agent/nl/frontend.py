@@ -139,6 +139,8 @@ def _classify_unresolved_reason(diagnostics: tuple[DiagnosticItem, ...]) -> Inco
         return InconclusiveReasonCode.NL_UNSUPPORTED_ARCHETYPE
     if "E_UNGROUNDED_CLAIM" in codes:
         return InconclusiveReasonCode.NL_UNGROUNDED_CLAIM
+    if "E_TEMPORAL_SCOPE_UNBOUND" in codes:
+        return InconclusiveReasonCode.CLAIM_TEMPORAL_SCOPE_UNBOUND
     if "E_SCHEMA" in codes:
         return InconclusiveReasonCode.NL_SCHEMA_UNRECOVERABLE
     return InconclusiveReasonCode.NL_FRONTEND_UNRESOLVED
@@ -510,7 +512,7 @@ async def run_frontend(
             d.offending_id
             for d in cres.diagnostics
             if d.offending_collection == "intent_items"
-            and d.error_code in ("E_PREDICATE_DRIFT", "E_UNGROUNDED_CLAIM")
+            and d.error_code in ("E_PREDICATE_DRIFT", "E_UNGROUNDED_CLAIM", "E_TEMPORAL_SCOPE_UNBOUND")
         )
         lock_before = cres.claim_lock or compute_claim_lock(active_bp)
         applied = apply_blueprint_patch(

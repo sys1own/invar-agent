@@ -164,7 +164,11 @@ def test_every_error_code_reachable_through_compile_blueprint() -> None:
     # Missing literature provenance rows are synthesized deterministically in Line 1
     # hygiene; direct E_CONTRACT_VIOLATION structural coverage lives in test_structure.
 
-    all_codes = set(get_args(ErrorCode)) - {"E_TEMPORAL_SCOPE_UNBOUND", "E_UNSUPPORTED_FUNCTIONAL", "E_DOMAIN_UNBOUND", "E_CONTRACT_VIOLATION", "E_DANGLING_REFERENCE"}
+    # E_TEMPORAL_SCOPE_UNBOUND (an invariant claim read from the end value)
+    ts_bp = copy.deepcopy(TRACE2)
+    ts_bp["functionals"][0]["op"] = "final"
+    trigger(ts_bp, prompt=TRACE2_PROMPT)
+    all_codes = set(get_args(ErrorCode)) - {"E_UNSUPPORTED_FUNCTIONAL", "E_DOMAIN_UNBOUND", "E_CONTRACT_VIOLATION", "E_DANGLING_REFERENCE"}
     missing = all_codes - seen
     assert not missing, f"ErrorCodes not triggered by test suite: {sorted(missing)}"
 
