@@ -20,6 +20,7 @@ from invar_agent.research.smt import (
     check_blueprint_feasibility_smt,
     check_invariants_consistent,
 )
+from invar_agent.runtime.isolation import run_on_z3_thread
 from invar_agent.schemas.research import FeasibilityAssessment, FeasibilityVerdict
 from tests.test_z3_thread_confinement import z3_release_thread_probe
 
@@ -337,6 +338,38 @@ def test_z3_thread_confinement_on_blueprint_smt() -> None:
             r = check_blueprint_feasibility_smt(bp, "P >= 18.0 MPa and P <= 9.0 MPa and sqrt(y) >= 2")
             assert r.status == "UNSAT"
         gc.collect()
+    assert foreign == []
+
+
+def test_blueprint_smt_core_minimization_leaves_no_cyclic_z3_garbage() -> None:
+    """Z3 wrappers held by a reference cycle outlive the actor task whenever an
+    automatic collection promotes the cycle mid-call, and then die on whichever
+    thread collects next. With automatic GC off, the actor cannot sweep up after
+    itself, so any such cycle reaches the collection on this thread."""
+    bp = blueprint_from_wire(
+        _base_wire(
+            symbols=[_sym("x"), _sym("y")],
+            intent_items=[
+                _claim("c1", "x >= 18", "x >= 18"),
+                _claim("c2", "x <= 9", "x <= 9"),
+                _claim("c3", "sqrt(y) >= 2", "sqrt(y) >= 2"),
+            ],
+        ),
+        mode="research",
+    )
+    run_on_z3_thread(gc.collect)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with z3_release_thread_probe() as foreign:
+            res = check_blueprint_feasibility_smt(bp, "x >= 18 and x <= 9 and sqrt(y) >= 2")
+            gc.collect()
+    finally:
+        if was_enabled:
+            gc.enable()
+    assert res.status == "UNSAT"
+    assert set(res.core_ids) == {"c1", "c2"}  # a two-member core runs the minimizer
+    assert res.core_minimal is True
     assert foreign == []
 
 
