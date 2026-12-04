@@ -20,6 +20,10 @@ _CLAIM = re.compile(
     r"equal\w*|reach\w*|between|within|remain\w*|always|never)\b",
     re.I,
 )
+# Claim wording that governs a following number even after a reference-frame preposition.
+_GOVERNING_RE = re.compile(
+    _CLAIM.pattern + r"|\b(?:must|should|shall|stays?|keeps?|under|(?:is|are|be|go|goes|gets?)\s+over)\b", re.I
+)
 
 _QUANT_PHRASE_RE = re.compile(
     r"(?:<=|>=|<|>|==|≤|≥|"
@@ -28,6 +32,38 @@ _QUANT_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 _NUM_TOKEN_RE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
+
+# `above`/`below`/`under`/`over` also name the frame a quantity is counted from ("measured above
+# the surface", "degrees above ambient"). Such a phrase compares nothing. That reading needs positive
+# grammatical evidence (see `_names_reference_frame`); every other use stays a comparison.
+_PREPOSITION_RE = re.compile(r"\b(?:above|below|under|over)\b", re.I)
+_REFERENCE_HEAD_RE = re.compile(
+    r"\b(?:(?:measured|expressed|defined|referenced|reckoned|located|situated|positioned|mounted)"
+    r"(?:\s+in\s+[\w°/^]+)?"
+    r"|degrees?(?:\s+(?:celsius|fahrenheit|kelvin|[CF]))?|kelvins?|celsius|fahrenheit"
+    r"|(?:centi|milli|kilo)?met(?:re|er)s?|feet|foot|inch(?:es)?|in\s+(?:K|°[CF]|[cmk]?m)"
+    r"|height|depth|altitude|elevation|distance|excess|offset)\s+$",
+    re.I,
+)
+_NUMERIC_OBJECT_RE = re.compile(r"\s*(?:(?:about|approximately|roughly|around|nearly)\s|zero\b|[-+−(]?\.?\d)", re.I)
+_ASSERTION_FRAME_RE = re.compile(
+    r"\b(?:claim\w*|hypothes\w*|whether|prove|disprove|falsify|verify|check|confirm|show\s+that|ensure)\b", re.I
+)
+_SENTENCE_END_RE = re.compile(r"[.!?;](?=\s)")
+# Comparators that make their own testable clause: a number after one of them is theirs.
+_OWNING_COMPARATOR_RE = re.compile(
+    r"[<>≤≥]|\b(?:above|below|at\s+least|at\s+most|more\s+than|less\s+than|greater\s+than|exceeds?)\b", re.I
+)
+# Text before a number that is not the preposition's: another sentence or independent clause, a
+# duration, or a copula or initial-value statement leading straight to that number.
+_NUMBER_ELSEWHERE_RE = re.compile(
+    r"(?<!i\.e)(?<!e\.g)[.;]\s"
+    r"|(?:,\s*over(?:\s+the(?:\s+first)?)?"
+    r"|\b(?:starts?|started|starting|begins?|began|beginning)(?:\s+(?:out|off))?(?:\s+(?:at|from|with))?"
+    r"|\binitial(?:ly)?(?:\s+value)?(?:\s+(?:of|is|at))?"
+    r"|\b(?:is|are|was|were))\s+$",
+    re.I,
+)
 
 
 _LITERAL_QUOTIENT = re.compile(r"\(\s*(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*\)")
@@ -94,12 +130,40 @@ def bind_obligation_provenance(prompt: str, obligation: dict, *, question_kind: 
     }
 
 
+def _names_reference_frame(text: str, prep: re.Match[str]) -> bool:
+    """True when this preposition locates or defines a quantity and so tests no number.
+
+    All must hold: a measurement participle, unit or dimension noun introduces it; its object is not
+    a number; no assertion verb frames the sentence; and the next number, if one is near, belongs to
+    another comparator, or is stated by other words with no claim wording on the way to it.
+    """
+    if not _REFERENCE_HEAD_RE.search(text, 0, prep.start()) or _NUMERIC_OBJECT_RE.match(text, prep.end()):
+        return False
+    opening = max((m.end() for m in _SENTENCE_END_RE.finditer(text, 0, prep.start())), default=0)
+    if _ASSERTION_FRAME_RE.search(text, opening, prep.start()):
+        return False
+    after = text[prep.end():prep.end() + 40]
+    number = _NUM_TOKEN_RE.search(after)
+    if number is None:
+        return True
+    between = after[:number.start()]
+    if _OWNING_COMPARATOR_RE.search(between):
+        return True
+    return not _GOVERNING_RE.search(between) and _NUMBER_ELSEWHERE_RE.search(between) is not None
+
+
+def mask_reference_prepositions(text: str) -> str:
+    """Blank every reference-frame preposition, keeping all offsets."""
+    return _PREPOSITION_RE.sub(lambda m: " " * len(m[0]) if _names_reference_frame(text, m) else m[0], text)
+
+
 def scan_quantitative_clauses(prompt: str) -> list[QuantitativeClause]:
     """Scan prompt for comparator tokens/phrases within 40 chars of a number."""
     if not prompt:
         return []
     clauses: list[QuantitativeClause] = []
-    for m_cmp in _QUANT_PHRASE_RE.finditer(prompt):
+    masked = mask_reference_prepositions(prompt)
+    for m_cmp in _QUANT_PHRASE_RE.finditer(masked):
         win_end = min(len(prompt), m_cmp.end() + 40)
         after = prompt[m_cmp.end():win_end]
         m_num = _NUM_TOKEN_RE.search(after)
@@ -107,13 +171,16 @@ def scan_quantitative_clauses(prompt: str) -> list[QuantitativeClause]:
             num_end = m_cmp.end() + m_num.end()
             quote_start = max(0, m_cmp.start() - 24)
             quote_end = min(len(prompt), num_end + 12)
+            quote = prompt[quote_start:quote_end].strip()
+            if _CLAIM.search(quote) and not _CLAIM.search(masked[quote_start:quote_end]):
+                continue  # the only claim wording nearby was a reference-frame preposition
             clauses.append(
                 QuantitativeClause(
                     start=m_cmp.start(),
                     end=num_end,
                     comparator=m_cmp.group(0),
                     number_text=m_num.group(0),
-                    quote=prompt[quote_start:quote_end].strip(),
+                    quote=quote,
                 )
             )
     return clauses
