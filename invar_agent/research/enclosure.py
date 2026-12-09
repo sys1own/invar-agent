@@ -413,9 +413,10 @@ def claim_probe(graph: Any, contract: Any, families: Mapping[str, Any] | None, m
     return at, ranged
 
 
-def evaluate_claim(graph: Any, contract: Any, families: Mapping[str, Any] | None, margin: ast.AST) -> dict[str, Any]:
-    """What a cover of the declared constants proves about a claim: `PROVED_ON_DOMAIN`, `REFUTED` or
-    `UNDECIDED` with the reason. A `witness` is the counterexample of a universal claim or the example of an
+def evaluate_claim(graph: Any, contract: Any, families: Mapping[str, Any] | None, margin: ast.AST,
+                   part: Mapping[str, tuple[float, float]] | None = None) -> dict[str, Any]:
+    """What a cover of the declared constants (or of `part` of their ranges) proves about a claim:
+    `PROVED_ON_DOMAIN`, `REFUTED` or `UNDECIDED` with the reason. A `witness` is the counterexample of a universal claim or the example of an
     existential one; the other answer of either needs the whole cover. The record is evidence, not a verdict."""
     quantifier = getattr(graph, "quantifier_mode", "FORALL")
     sign = -1 if quantifier == "EXISTS" else 1  # the margin sign a complete cover has to show
@@ -427,6 +428,7 @@ def evaluate_claim(graph: Any, contract: Any, families: Mapping[str, Any] | None
     except (ValueError, KeyError, SyntaxError, ZeroDivisionError) as exc:
         return {**record, "reason": getattr(exc, "code", "ENCLOSURE_INPUT_UNSUPPORTED")}
     span, stated = float(contract.dt) * int(contract.steps), getattr(graph, "claim_bounds", None) or {}
+    covered_ranges = {n: (max(a, part[n][0]), min(b, part[n][1])) if n in (part or {}) else (a, b) for n, (a, b) in ranged.items()}
     for slot in graph.slots:  # a stated range that the cover would not vary, an initial level for one
         lo, hi = stated.get(slot.symbol, (0.0, 0.0))
         clock = slot.role == "CONTROL_PARAM" and lo < hi and lo == contract.initial_state[slot.slot_idx] and math.isclose(hi - lo, span)
@@ -445,7 +447,7 @@ def evaluate_claim(graph: Any, contract: Any, families: Mapping[str, Any] | None
             return FlowAnswer("ENVIRONMENT_UNDECIDED")  # a witness must lie where the claim is stated
         return answer
 
-    cover = cover_domain(bounded, ranged, sign, refused=STRUCTURAL)
+    cover = cover_domain(bounded, covered_ranges, sign, refused=STRUCTURAL)
     leaves = [leaf for leaf in cover.leaves if math.isfinite(leaf[1]) or math.isfinite(leaf[2])]
     if cover.status == "OPPOSITE":
         leaves = leaves[-1:]
@@ -457,7 +459,7 @@ def evaluate_claim(graph: Any, contract: Any, families: Mapping[str, Any] | None
     if leaves and cover.status != "UNDECIDED":
         ends = min(leaf[1] for leaf in leaves), max(leaf[2] for leaf in leaves)
         record["margin"] = [v if math.isfinite(v) else None for v in ends]  # unbounded where an event never happens
-    return {**record, "domain": {n: list(b) for n, b in ranged.items()}, "boxes": len(cover.leaves), "calls": cover.calls,
+    return {**record, "domain": {n: list(b) for n, b in covered_ranges.items()}, "boxes": len(cover.leaves), "calls": cover.calls,
             "digest": blake3.blake3(json.dumps(cover.leaves).encode()).hexdigest()}
 
 

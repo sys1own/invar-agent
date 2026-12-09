@@ -271,6 +271,7 @@ class ExecutionEvidence:
     boundary_tolerance: float | None = None
     boundary_parameter: str | None = None
     fixed_values: Mapping[str, float] | None = None
+    valid_domain_prover: Callable[[Mapping[str, tuple[float, float]]], bool] | None = None
     compared_run_id: str | None = None
 
 
@@ -320,7 +321,7 @@ def evaluate_execution(blueprint, graph, evidence, *, executable_digest, vault, 
         primary = primary.model_copy(update={"fidelity": fidelity, "boundary": boundary})
         if boundary is not None and boundary.passed and not is_equality_boundary(graph):
             from .default_verification import certified_valid_domain
-            primary = primary.model_copy(update={"valid_domain":certified_valid_domain(graph,boundary)})
+            primary = primary.model_copy(update={"valid_domain":certified_valid_domain(graph,boundary,evidence.valid_domain_prover)})
         significance = m.certify_archetype_significance(graph.archetype, primary, baseline, evidence.identifiability, graph)
         if significance.passed and proof is None:
             if boundary is not None and boundary.passed: verdict = m.EpistemicVerdict.VERIFIED_BOUNDARY_DISCOVERY

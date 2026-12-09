@@ -102,6 +102,41 @@ def test_boundary_rejects_changed_input_or_unbound_margin(executed_point, reason
     assert result.failure_reason == reason
 
 
+def _boundary_graph():
+    return graph("x >= 0.5", mode="BOUNDARY", domain={"x": [0, 1]}, roles={"x": "CONTROL_PARAM"})
+
+
+@pytest.mark.parametrize(("spread", "refusal", "reason"), [
+    (5e-7, None, None),  # the proven margin sits inside `margin ± epsilon_total`
+    (1e-3, None, "ENCLOSURE_WIDER_THAN_BUDGET"),  # the budget would claim more than the engine proved
+    (0.0, "ENCLOSURE_NONSMOOTH_SWITCH", "ENCLOSURE_NONSMOOTH_SWITCH"),  # no enclosure: no boundary is certified
+])
+def test_a_boundary_margin_counts_only_where_its_enclosure_is_inside_the_budget(spread, refusal, reason):
+    def runner(p):
+        margin = p["x"]-0.5
+        return f.WitnessEvaluation(signed_margin=margin, epsilon_total=1e-6, enclosure=(margin-spread, margin+spread),
+                                   enclosure_refusal=refusal)
+    result = f.certify_phase_boundary(_boundary_graph(), runner, 1e-3, fidelity=fidelity())
+    assert result.failure_reason == reason and result.passed == (reason is None)
+
+
+def test_a_valid_domain_over_a_flow_is_what_the_cover_proves_and_nothing_wider():
+    from invar_agent.research.default_verification import UnsupportedVerification, certified_valid_domain
+    g = _boundary_graph()
+    boundary = f.certify_phase_boundary(g, lambda p: f.WitnessEvaluation(signed_margin=p["x"]-0.5, epsilon_total=1e-6), 1e-3, fidelity=fidelity())
+    assert boundary.passed
+    calls = []
+    def proves(box):  # the claim holds from 0.7 up, and nowhere else
+        calls.append(box["x"])
+        return box["x"][0] >= 0.7
+    g = g.model_copy(update={"mechanism_parameters": ("x",)})
+    domain = certified_valid_domain(g, boundary, proves)
+    assert domain["x"][1] == 1.0 and 0.7 <= domain["x"][0] < 0.7 + 1e-3 and len(calls) > 2
+    assert certified_valid_domain(g, boundary, lambda box: True)["x"] == (boundary.valid_witness_theta["x"], 1.0)
+    with pytest.raises(UnsupportedVerification, match="VALID_DOMAIN_NOT_PROVEN"):
+        certified_valid_domain(g, boundary, lambda box: False)
+
+
 def cds(g, verdict=m.EpistemicVerdict.VERIFIED_DISCOVERY):
     return u.CanonicalSignatureEngine().compute_cds(g, {"equation_form": "residual"}, verdict)
 

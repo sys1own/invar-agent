@@ -118,3 +118,57 @@ def test_a_constant_that_only_the_query_reads_is_kept_in_the_model(tmp_path: Pat
     rate = state.meaningfulness_certificate.falsification_certificate.counterexample_theta["g"]
     assert math.log(2.0) / rate > 2.0
     assert "floor_level" in {slot.symbol for slot in state.ihcg.slots}
+
+
+def _bisect(function, level: float, low: float, high: float) -> float:
+    for _ in range(80):
+        middle = 0.5 * (low + high)
+        low, high = (middle, high) if (function(middle) > level) == (function(low) > level) else (low, middle)
+    return low
+
+
+def _filling_case(level: float):
+    """A level fed at a constant inflow s and drained at fractional rate k: a monotone family unlike the decay above."""
+    document = doc(
+        "UNIVERSAL", "ENGINEERING_CTRL", "Filling level.",
+        [sym("t", "independent", "min", "0"), sym("h", "state", "1", "0", "0", "5"), sym("s", "constant", "1/min", "1"),
+         sym("k", "parameter", "1/min", "0.5", "0.2", "0.9")],
+        [eq("eq_h", "ode", "d(h)/dt", "s - k*h")],
+        items=[claim("c1", "HYPOTHESIS_CLAIM", f"h_q >= {level}", f"the final level is at least {level}", "boundary_threshold", "window")],
+        functionals=[_functional("h_q", "final", "h") | {"window_low": "", "window_high": ""}],
+        ledger=[asm("a1", "k", "nominal rate", "prompt")], indep="t", lo="0", hi="5",
+    )
+    prompt = ("A level h starts at 0 and is fed at the constant inflow s = 1 per minute and drained at fractional rate k "
+              f"per minute for 5 minutes, k from 0.2 to 0.9. Verify that the final level is at least {level}.")
+    return prompt, document
+
+
+@pytest.mark.serial
+@pytest.mark.parametrize("name", ["decay_final", "decay_integral", "filling_final"])
+def test_an_asserted_boundary_on_a_flow_is_certified_with_its_valid_domain(name: str, tmp_path: Path) -> None:
+    if name == "filling_final":
+        level, prompt_document = 1.7, _filling_case(1.7)
+        truth = _bisect(lambda k: (1.0 - math.exp(-5.0 * k)) / k, level, 0.2, 0.9)
+        side = 0  # the claim holds below the boundary
+    else:
+        op, level = ("final", 1.7) if name == "decay_final" else ("integral", 23.0)
+        function = (lambda g: 8.0 * math.exp(-5.0 * g)) if op == "final" else _area
+        prompt_document = _case(f"the {op} of u is at most {level}", f"u_q <= {level}", op, quantifier="boundary_threshold")
+        truth, side = _bisect(function, level, 0.2, 0.9), 1  # the claim holds above it
+    state = _run(*prompt_document, tmp_path)
+    certificate = state.meaningfulness_certificate
+    assert state.status == "VERIFIED_BOUNDARY_DISCOVERY", (state.reason_code, certificate.failure_reason)
+    assert all(meaningfulness_gates(certificate).values()) and verify_certificate_receipt(certificate)
+    boundary = certificate.boundary_certificate
+    ends = sorted((boundary.valid_witness_theta[boundary.boundary_parameter], boundary.falsified_witness_theta[boundary.boundary_parameter]))
+    assert ends[0] <= truth <= ends[1]  # the proven bracket holds the root of the closed form
+    safe = certificate.certified_valid_domain[boundary.boundary_parameter]
+    assert (truth <= safe[0]) if side else (safe[1] <= truth)  # nothing outside the root is called valid
+    assert certificate.domain_compression_bits > 0
+
+
+@pytest.mark.serial
+def test_a_boundary_that_never_flips_in_the_range_is_refused_with_its_reason(tmp_path: Path) -> None:
+    state = _run(*_case("the final value of u is at most 7", "u_q <= 7", "final", quantifier="boundary_threshold"), tmp_path)
+    assert state.status == "INCONCLUSIVE_UNVERIFIED"  # 8*exp(-5g) stays under 7 on all of [0.2, 0.9]
+    assert "OPPOSING_CERTIFIED_WITNESSES_REQUIRED" in state.meaningfulness_certificate.failure_reason

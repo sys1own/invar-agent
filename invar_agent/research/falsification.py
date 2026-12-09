@@ -34,6 +34,8 @@ BoundaryDiscoveryCertificate = BoundaryCertificate
 class WitnessEvaluation(m.HypothesisEvalResult):
     margin_expression: str | None = None
     executed_point: dict[str, float] | None = None
+    enclosure: tuple[float, float] | None = None  # the margin the validated flow proves at the executed point
+    enclosure_refusal: str | None = None  # why an ODE run has none: no boundary of it is certified then
 
 
 @dataclass(frozen=True)
@@ -491,6 +493,7 @@ def certify_phase_boundary(ihcg: IhcgGraph, sandbox_runner: Callable[[Mapping[st
     outputs = {eq.state_symbol for eq in ihcg.equations.values() if eq.kind == "ODE_RHS"}
     outputs.update(s.symbol for s in ihcg.slots if s.role in {"DERIVED_OBSERVABLE", "CONSERVATION_AUX"}
                    and s.symbol in ihcg.equations)
+    outputs.update(getattr(ihcg, "queries", None) or {})  # a sealed query is read off the run, not set to it
     terminal_forcing = (
         {name: float(Fraction(value)) for name, value in ihcg.forcing_schedule.segments[-1].values.items()}
         if ihcg.forcing_schedule is not None else {}
@@ -516,7 +519,14 @@ def certify_phase_boundary(ihcg: IhcgGraph, sandbox_runner: Callable[[Mapping[st
         expression = _bound_expression(ihcg, result.margin_expression)
         value = m._iv(expression, box)
         if not value.lo-fidelity.epsilon_total <= result.signed_margin <= value.hi+fidelity.epsilon_total: raise _Unresolved("EXECUTABLE_MARGIN_MISMATCH")
-        return value.lo-fidelity.epsilon_total, value.hi+fidelity.epsilon_total
+        if result.enclosure_refusal: raise _Unresolved(result.enclosure_refusal)
+        lower, upper = value.lo-fidelity.epsilon_total, value.hi+fidelity.epsilon_total
+        if result.enclosure is not None:  # `margin ± epsilon_total` is a bound here only where it holds the proven one
+            reach = fidelity.epsilon_total + 1e-12*max(1.0, abs(result.signed_margin))
+            if result.enclosure[0] < result.signed_margin-reach or result.enclosure[1] > result.signed_margin+reach:
+                raise _Unresolved("ENCLOSURE_WIDER_THAN_BUDGET")
+            lower, upper = min(lower, result.enclosure[0]), max(upper, result.enclosure[1])
+        return lower, upper
     lower, upper = (0.0, 0.0), (0.0, 0.0)
     try:
         if reason: raise _Unresolved(reason)

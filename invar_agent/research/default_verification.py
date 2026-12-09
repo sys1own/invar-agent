@@ -356,8 +356,9 @@ def _certify_invariant_cancellations(graph,code,slots):
     return tuple(invariants)
 
 
-def certified_valid_domain(graph, boundary):
-    """Prove a positive-volume box, not a sampled interpolation of a boundary."""
+def certified_valid_domain(graph, boundary, prover=None):
+    """Prove a positive-volume box, not a sampled interpolation of a boundary. An ODE has no model
+    constraint for Z3 to use, so its `prover` answers whether a validated cover shows the claim on a box."""
     varying = [s for s in graph.mechanism_parameters if graph.omega[s][0] < graph.omega[s][1]]
     if len(varying) != 1: raise UnsupportedVerification("VALID_DOMAIN_PARAMETER_UNRESOLVED")
     parameter = varying[0]; box = dict(graph.omega)
@@ -366,22 +367,22 @@ def certified_valid_domain(graph, boundary):
     model_eqs = list(_model_constraints(graph).values())
     env_expr = m._and(graph.environmental_assumptions)
     claim = m._and([o.expression for o in graph.obligations if o.obligation_class == "HYPOTHESIS_TARGET"])
-    sat_expr, sat_box = m._eliminate_explicit_model_eqs(box, model_eqs, env_expr, claim)
-    if m.solve_query(sat_expr, sat_box, witness=True).status != "SAT":
-        raise UnsupportedVerification("VALID_DOMAIN_EMPTY_OR_UNKNOWN")
-    viol_expr, viol_box = m._eliminate_explicit_model_eqs(box, model_eqs, env_expr, f"not ({claim})")
-    if m.solve_query(viol_expr, viol_box).status != "UNSAT":
+    def holds(candidate):
+        if prover is not None: return prover(candidate)
+        viol, viol_box = m._eliminate_explicit_model_eqs(candidate, model_eqs, env_expr, f"not ({claim})")
+        return m.solve_query(viol, viol_box).status == "UNSAT"
+    if prover is None:  # the witness of a validated cover was shown at a point of the box already
+        sat_expr, sat_box = m._eliminate_explicit_model_eqs(box, model_eqs, env_expr, claim)
+        if m.solve_query(sat_expr, sat_box, witness=True).status != "SAT":
+            raise UnsupportedVerification("VALID_DOMAIN_EMPTY_OR_UNKNOWN")
+    if not holds(box):
         endpoint = graph.omega[parameter][1 if good > bad else 0]
         uncertain, certified = good, endpoint
-        point_box = {**box,parameter:(endpoint,endpoint)}
-        pt_viol, pt_box = m._eliminate_explicit_model_eqs(point_box, model_eqs, env_expr, f"not ({claim})")
-        if m.solve_query(pt_viol, pt_box).status != "UNSAT":
+        if not holds({**box,parameter:(endpoint,endpoint)}):
             raise UnsupportedVerification("VALID_DOMAIN_NOT_PROVEN")
         for _ in range(16):
             middle = (uncertain+certified)/2
-            candidate = {**box,parameter:(middle,endpoint) if good > bad else (endpoint,middle)}
-            c_viol, c_box = m._eliminate_explicit_model_eqs(candidate, model_eqs, env_expr, f"not ({claim})")
-            if m.solve_query(c_viol, c_box).status == "UNSAT": certified = middle
+            if holds({**box,parameter:(middle,endpoint) if good > bad else (endpoint,middle)}): certified = middle
             else: uncertain = middle
         box[parameter] = (certified,endpoint) if good > bad else (endpoint,certified)
     m.domain_compression_bits(graph.omega, box)
@@ -1202,15 +1203,24 @@ class DefaultVerificationRunner:
                     query = m._and([*graph.environmental_assumptions,*_model_constraints(graph).values(),f"not ({claim})"])
                     if m.solve_query(query,graph.omega).status != "UNSAT":
                         raise UnsupportedVerification("UNIVERSAL_DOMAIN_UNVERIFIED")
+        families, probe, ranged, declined = getattr(state, "state_families", None), None, {}, None
+        if kernel.odes:  # a margin is shown to the boundary certifier only with its validated enclosure
+            try: probe, ranged = claim_probe(graph, kernel.contract, families, kernel.margin)
+            except (ValueError, KeyError, SyntaxError, ZeroDivisionError) as exc: declined = getattr(exc, "code", "ENCLOSURE_INPUT_UNSUPPORTED")
         def boundary_runner(theta):
             forcing = set(graph.forcing_schedule.symbols) if graph.forcing_schedule is not None else set()
             executed,_ = kernel.run({p:theta[p] for p in kernel.controls if p not in forcing})
+            enclosure, refusal = None, declined
+            if probe is not None:
+                answer = probe({n:(float(theta[n]),)*2 for n in ranged if n in theta})
+                enclosure, refusal = ((answer.lo, answer.hi), None) if answer.status == ENCLOSED else (None, answer.status)
             return WitnessEvaluation(signed_margin=_point_value(ast.unparse(kernel.raw_margin),executed),
-                epsilon_total=fidelity.epsilon_total, executed_point=executed)
+                epsilon_total=fidelity.epsilon_total, executed_point=executed, enclosure=enclosure, enclosure_refusal=refusal)
+        prover = (lambda part: evaluate_claim(graph, kernel.contract, families, kernel.margin, part)["status"] == "PROVED_ON_DOMAIN") if kernel.odes else None
         varying = [p for p in graph.mechanism_parameters if graph.omega[p][0] < graph.omega[p][1]]
         return ExecutionEvidence(executable_digest=code_hash(code),formal_uast=kernel.formal,purity=purity,identifiability=active,
             evaluation=evaluation,fidelity=fidelity,comparison=comparison,theta_star=point,
             compared_run_id=compared_run_id,
             margin_spec=MarginSpec(expression=ast.unparse(kernel.margin)),boundary_runner=boundary_runner,
             boundary_parameter=varying[0] if len(varying)==1 else None,
-            boundary_tolerance=max(1e-6,100*fidelity.epsilon_total),fixed_values=point)
+            boundary_tolerance=max(1e-6,100*fidelity.epsilon_total),fixed_values=point,valid_domain_prover=prover)
