@@ -318,7 +318,7 @@ def lower_to_sciir(
         dt_val = (h_hi_f - h_lo_f) / n_steps if h_hi_f > h_lo_f else 1.0 / n_steps
         # A recurrence that never uses the step is counted in whole steps: one per unit of its index.
         span = h_hi_f - h_lo_f
-        if not any(re.search(r"dt_step", e.rhs) for e in blueprint.equations) and span == int(span) and 1 <= span <= 4096:
+        if not any("dt_step" in re.findall(r"[A-Za-z_]\w*", e.rhs) for e in blueprint.equations) and span == int(span) and 1 <= span <= 4096:
             dt_val = 1.0
         blueprint = blueprint.model_copy(
             update={

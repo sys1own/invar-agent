@@ -266,6 +266,7 @@ def test_ensemble_statistics_of_a_stochastic_model_are_estimates_with_error_boun
     assert found["E_S"].lo <= exact_mean <= found["E_S"].hi and found["E_S"].epsilon_total > 0
     assert found["P_low"].lo <= exact_prob <= found["P_low"].hi and 0.0 <= found["P_low"].lo
     assert "not bounded" in found["E_S"].expression
+    assert "dt_step=0.00390625" in found["E_S"].expression  # 256 steps over the year, not one
 
 
 def test_an_event_that_already_holds_at_the_start_is_not_reported_as_a_time_of_zero(tmp_path: Path) -> None:

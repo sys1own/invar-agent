@@ -116,7 +116,8 @@ class _TraceRunner:
         lo, hi = estimate.estimate - estimate.halfwidth, estimate.estimate + estimate.halfwidth
         if agg == "PROB":
             lo, hi = max(0.0, lo), min(1.0, hi)
-        step = f", sampling step dt_step={self.initial[self.slots['dt_step']]:g}" if "dt_step" in self.slots else ""
+        size = self.constants.get("dt_step", self.initial[self.slots["dt_step"]] if "dt_step" in self.slots else None)
+        step = f", sampling step dt_step={size:.8g}" if size is not None else ""
         return ComputedQuantity(
             name=query["output"], unit=unit, value=estimate.estimate, lo=lo, hi=hi, epsilon_total=estimate.halfwidth,
             expression=(f"{agg.lower()}({query['body']}) at the end of the horizon: statistical estimate from {2 * pairs} "
