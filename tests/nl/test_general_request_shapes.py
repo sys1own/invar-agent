@@ -214,7 +214,8 @@ def test_a_value_defined_only_at_an_instant_is_the_point_functional() -> None:
     assert [(f.id, f.op, f.window_low, f.window_high) for f in compiled.blueprint.functionals] == [("h_6", "point", "6", "6")]
 
 
-def test_a_parameter_given_several_values_becomes_one_independent_case_per_value() -> None:
+@pytest.mark.parametrize("role", ["OPERATING_DOMAIN", "SIMULATION_CONFIG"])
+def test_a_parameter_given_several_values_becomes_one_independent_case_per_value(role) -> None:
     prompt = "For dh/dt = 0.7 - c h with h(0) = 1 m, tabulate the level after 10 hours for c = 0.1, 0.2 and 0.3 per hour."
     parameter = sym("c", "parameter", "1/h", "0.1", "0.1", "0.3")
     parameter["discrete_values"] = ["0.1", "0.2", "0.3"]
@@ -222,7 +223,7 @@ def test_a_parameter_given_several_values_becomes_one_independent_case_per_value
         "COMPUTE", "PHYSICS_THERMO", "Level for three decay rates.",
         [sym("t", "independent", "h", "0", "0", "10"), sym("h", "state", "m", "1"), parameter, sym("q", "constant", "m/h", "0.7")],
         [eq("eq_h", "ode", "d(h)/dt", "q - c * h")],
-        items=[claim("op_c", "OPERATING_DOMAIN", "c in {0.1, 0.2, 0.3}", "for c = 0.1, 0.2 and 0.3 per hour"),
+        items=[claim("op_c", role, "c in {0.1, 0.2, 0.3}", "for c = 0.1, 0.2 and 0.3 per hour"),
                claim("rq", "REQUESTED_QUANTITY", "h_final", "tabulate the level after 10 hours")],
         functionals=[dict(id="h_final", op="final", target="h", window_low="", window_high="")],
         ledger=[], indep="t", lo="0", hi="10",

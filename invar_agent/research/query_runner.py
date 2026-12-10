@@ -334,6 +334,11 @@ def _query_quantities(runner: _TraceRunner, sci: Mapping[str, Any], queries: lis
         if query.get("aggregator", "NONE") != "NONE":
             out.append(runner.ensemble(query, units.get(query["output"], "1")))
             continue
+        if sci.get("archetype") == "MONTE_CARLO" and (query["op"] != "final" or any(
+                s["name"] in query["body"] and s.get("role") == "STATE" for s in sci.get("symbols", []))):
+            # One execution of a sampled model is one whole path, so a trace of it has no time axis and a state of it is one draw.
+            raise QueryEvaluationError("SAMPLED_MODEL_NEEDS_ENSEMBLE_STATISTIC",
+                                       f"{query['output']!r} reads a single sampled path; ask for mean, variance, std or prob of it")
         try:
             value, lo, hi, method = _checked_value(runner, query, proof)
         except QueryEvaluationError as exc:
@@ -400,6 +405,9 @@ def seal_claimless_run(state: Any, planner_result: Mapping[str, Any], bridge: An
         if runner is not None:
             computed, audits = _query_quantities(runner, sci, queries, search["level_set"]["query_output"] if search else None)
             quantities += computed
+        elif sci.get("archetype") == "MONTE_CARLO" and not steady:
+            raise QueryEvaluationError("SAMPLED_MODEL_NEEDS_ENSEMBLE_STATISTIC",
+                                       "a sampled model reports a statistic over paths: ask for mean, variance, std or prob")
         elif not steady and sci.get("archetype") != "FIXED_POINT":  # a fixed-point kernel trace holds residuals, not values
             quantities += _telemetry_quantities(state)
         if boundary and found is None:

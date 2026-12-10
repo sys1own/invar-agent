@@ -93,8 +93,12 @@ def _expand_one(bp: IntentBlueprint, param: IntentSymbol) -> IntentBlueprint | N
         return None
     functionals = {f.id for f in bp.functionals if _names(f.target) & dependent}
     dependent |= functionals
+    def lists_the_cases(item) -> bool:  # `c in {0.1, 0.2}` written as configuration says what the cases are
+        return item.role == "SIMULATION_CONFIG" and bool(re.fullmatch(rf"\s*{re.escape(param.name)}\s+in\s*\{{[^{{}}]*\}}\s*", item.predicate_expr))
+
     for item in bp.intent_items:
-        if _names(item.predicate_expr) & dependent and item.role not in ("REQUESTED_QUANTITY", "OPERATING_DOMAIN", "DEFINITIONAL_IDENTITY"):
+        if (_names(item.predicate_expr) & dependent and not lists_the_cases(item)
+                and item.role not in ("REQUESTED_QUANTITY", "OPERATING_DOMAIN", "DEFINITIONAL_IDENTITY")):
             return None  # a claim or configuration about the copies is not one claim any more
     if not any(item.role == "REQUESTED_QUANTITY" and _names(item.predicate_expr) & dependent for item in bp.intent_items):
         return None  # nothing asked depends on it: the values are only a stated range
@@ -131,7 +135,7 @@ def _expand_one(bp: IntentBlueprint, param: IntentSymbol) -> IntentBlueprint | N
         for item in bp.intent_items:
             if not _names(item.predicate_expr) & dependent:
                 continue
-            if item.role == "OPERATING_DOMAIN":  # `c in {0.1, 0.2}` becomes the case it describes
+            if item.role == "OPERATING_DOMAIN" or lists_the_cases(item):  # `c in {0.1, 0.2}` becomes the case it describes
                 items.append(item.model_copy(update={"id": f"{item.id}_{tag}", "predicate_expr": f"{names[param.name]} == {value}"})
                              if param.name in _names(item.predicate_expr) else item.model_copy(update={"id": f"{item.id}_{tag}", "predicate_expr": _rename(item.predicate_expr, names)}))
             else:

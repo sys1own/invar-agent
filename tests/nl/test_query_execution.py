@@ -289,3 +289,16 @@ def test_a_recurrence_that_never_uses_the_step_is_run_for_exactly_its_horizon(tm
     state = _run(prompt, document, tmp_path)
     (found,) = state.meaningfulness_certificate.quantities
     assert found.lo <= 0.5633 <= found.hi  # P(|S_200| <= 10) for a simple random walk; 256 steps would give about 0.47
+
+
+def test_a_single_sampled_path_is_not_reported_as_a_result(tmp_path: Path) -> None:
+    prompt = "A walk S[n+1] = S[n] + 2 * step(0.5 - rand_uniform01(seed, n)) - 1 starts at 0 and takes 20 steps. What is the final position?"
+    document = doc(
+        "COMPUTE", "ECON_COMPLEX", "Random walk.",
+        [sym("n", "independent", "1", "0", "0", "20"), sym("S", "state", "1", "0")],
+        [eq("eq_S", "discrete_recurrence", "S[n+1]", "S[n] + 2 * step(0.5 - rand_uniform01(seed, n)) - 1")],
+        items=[claim("q1", "REQUESTED_QUANTITY", "S_end", "the final position")],
+        functionals=[_functional("S_end", "final", "S")], ledger=[], indep="n", lo="0", hi="20",
+    )
+    state = _run(prompt, document, tmp_path)
+    assert state.status == "INCONCLUSIVE_UNVERIFIED" and state.reason_code == "SAMPLED_MODEL_NEEDS_ENSEMBLE_STATISTIC"
