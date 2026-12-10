@@ -36,10 +36,29 @@ def _lhs_target(eq: IntentEquation) -> str:
     return derivative.group(1) if derivative else eq.lhs.strip()
 
 
-def expand_multivalued_parameters(bp: IntentBlueprint) -> tuple[IntentBlueprint, tuple[str, ...]]:
+_NUMBER = re.compile(r"(?<![\w.])[+\-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?")
+
+
+def _written_in(prompt: str, values: list[str]) -> bool:
+    """Whether the request itself lists every one of these values (a range the model invented is not a sweep)."""
+    written = set()
+    for token in _NUMBER.findall(prompt):
+        try:
+            written.add(Fraction(token))
+        except (ValueError, ZeroDivisionError):
+            continue
+    try:
+        return all(Fraction(v) in written or Fraction(v) * 100 in written for v in values)
+    except (ValueError, ZeroDivisionError):
+        return False
+
+
+def expand_multivalued_parameters(bp: IntentBlueprint, prompt: str | None = None) -> tuple[IntentBlueprint, tuple[str, ...]]:
     """Return the blueprint with each multi-valued parameter expanded (a no-op when nothing qualifies)."""
     notes: list[str] = []
     for param in [s for s in bp.symbols if s.role == "parameter" and len(s.discrete_values) >= 2]:
+        if prompt is not None and not _written_in(prompt, [v.strip() for v in param.discrete_values]):
+            continue
         expanded = _expand_one(bp, param)
         if expanded is not None:
             bp = expanded

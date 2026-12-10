@@ -146,6 +146,74 @@ def test_a_requested_free_input_is_not_run_forward_at_its_default() -> None:
     assert solved.ok, solved.diagnostics
 
 
+def test_a_ledger_note_about_an_object_that_does_not_exist_is_dropped_not_fatal() -> None:
+    prompt = "For dh/dt = 0.7 - 0.2 h with h(0) = 1 m, what is the level after 10 hours?"
+    document = doc(
+        "COMPUTE", "PHYSICS_THERMO", "Level after ten hours.",
+        [sym("t", "independent", "h", "0", "0", "10"), sym("h", "state", "m", "1"), sym("q", "constant", "m/h", "0.7"), sym("c", "constant", "1/h", "0.2")],
+        [eq("eq_h", "ode", "d(h)/dt", "q - c * h"), eq("eq_flag", "algebraic_explicit", "flag", "h > 1")],
+        items=[claim("rq", "REQUESTED_QUANTITY", "h_final", "what is the level after 10 hours")],
+        functionals=[dict(id="h_final", op="final", target="h", window_low="", window_high="")],
+        ledger=[asm("asm_gone", "eq_flag", "A note about a comparison that is not an equation.", "none")],
+        indep="t", lo="0", hi="10",
+    )
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert compiled.ok, compiled.diagnostics
+    assert not [a for a in compiled.blueprint.assumptions_ledger if a.id == "asm_gone"]
+
+
+@pytest.mark.parametrize("written", ["integral(h, t, 0, 10)", "integral(h(t), t, 0, 10)"])
+def test_an_integral_written_as_an_equation_is_the_integral_functional(written) -> None:
+    prompt = "For dh/dt = 0.7 - 0.2 h with h(0) = 1 m, what is the time integral of the level over 10 hours?"
+    document = doc(
+        "COMPUTE", "PHYSICS_THERMO", "Area under the level curve.",
+        [sym("t", "independent", "h", "0", "0", "10"), sym("h", "state", "m", "1"), sym("q", "constant", "m/h", "0.7"),
+         sym("c", "constant", "1/h", "0.2"), sym("area", "output_metric", "m*h", "")],
+        [eq("eq_h", "ode", "d(h)/dt", "q - c * h"), eq("eq_area", "algebraic_explicit", "area", written)],
+        items=[claim("rq", "REQUESTED_QUANTITY", "area", "the time integral of the level over 10 hours")],
+        functionals=[], ledger=[], indep="t", lo="0", hi="10",
+    )
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert compiled.ok, compiled.diagnostics
+    area = [f for f in compiled.blueprint.functionals if f.id == "area"]
+    assert [(f.op, f.target, f.window_low, f.window_high) for f in area] == [("integral", "h", "0", "10")]
+    assert not [s for s in compiled.blueprint.symbols if s.name == "area"]
+
+
+def test_an_unused_derived_closed_form_beside_the_odes_is_dropped_but_a_used_one_stays() -> None:
+    prompt = "For dh/dt = 0.7 - 0.2 h with h(0) = 1 m, what is the largest level in 10 hours?"
+    base = dict(
+        symbols=[sym("t", "independent", "h", "0", "0", "10"), sym("h", "state", "m", "1"), sym("q", "constant", "m/h", "0.7"),
+                 sym("c", "constant", "1/h", "0.2"), sym("h_inf", "output_metric", "m", "")],
+        items=[claim("rq", "REQUESTED_QUANTITY", "h_max", "what is the largest level in 10 hours")],
+        functionals=[dict(id="h_max", op="max", target="h", window_low="0", window_high="10")],
+    )
+    odes = [eq("eq_h", "ode", "d(h)/dt", "q - c * h"), eq("eq_inf", "algebraic_explicit", "h_inf", "q / c", "derived")]
+    document = doc("COMPUTE", "PHYSICS_THERMO", "Largest level.", base["symbols"], odes, items=base["items"],
+                   functionals=base["functionals"], ledger=[], indep="t", lo="0", hi="10")
+    dropped = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert dropped.ok, dropped.diagnostics
+    assert "h_inf" not in {s.name for s in dropped.blueprint.symbols}
+    document["intent_items"].append(claim("rq2", "REQUESTED_QUANTITY", "h_inf", "the level it settles to"))
+    kept = compile_blueprint(document, mode="research", user_prompt=prompt + " What level does it settle to?")
+    assert "h_inf" in {s.name for s in kept.blueprint.symbols}
+
+
+def test_a_value_defined_only_at_an_instant_is_the_point_functional() -> None:
+    prompt = "For dh/dt = 0.7 - 0.2 h with h(0) = 1 m, what is the level at 6 hours?"
+    document = doc(
+        "COMPUTE", "PHYSICS_THERMO", "Level at six hours.",
+        [sym("t", "independent", "h", "0", "0", "10"), sym("h", "state", "m", "1"), sym("q", "constant", "m/h", "0.7"),
+         sym("c", "constant", "1/h", "0.2"), sym("h_6", "output_metric", "m", "")],
+        [eq("eq_h", "ode", "d(h)/dt", "q - c * h"), eq("eq_h6", "algebraic_explicit", "h_6", "h", regime="t == 6")],
+        items=[claim("rq", "REQUESTED_QUANTITY", "h_6", "what is the level at 6 hours")],
+        functionals=[], ledger=[], indep="t", lo="0", hi="10",
+    )
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert compiled.ok, compiled.diagnostics
+    assert [(f.id, f.op, f.window_low, f.window_high) for f in compiled.blueprint.functionals] == [("h_6", "point", "6", "6")]
+
+
 def test_a_parameter_given_several_values_becomes_one_independent_case_per_value() -> None:
     prompt = "For dh/dt = 0.7 - c h with h(0) = 1 m, tabulate the level after 10 hours for c = 0.1, 0.2 and 0.3 per hour."
     parameter = sym("c", "parameter", "1/h", "0.1", "0.1", "0.3")
@@ -505,3 +573,59 @@ def test_a_search_for_a_declared_placeholder_runs_and_horizon_end_definitions_ar
     assert record["status"] == "BOUNDARY_CERTIFIED"
     low, high = record["bracket"]
     assert low <= math.log(3.0) / 8.0 <= high and high - low < 2e-6
+
+
+def test_units_of_bare_number_coefficients_are_solved_from_the_equation() -> None:
+    prompt = "The population x (thousands per hectare) obeys dx/dt = 0.55 x (1 - x/9) - 2.5 x^2/(1.21 + x^2), x(0) = 1. Find the equilibria."
+    document = doc(
+        "COMPUTE", "ECOLOGY_EPIDEM", "Equilibria of a logistic model with a saturating loss.",
+        [sym("t", "independent", "day", "0", "0", "100"), sym("x", "state", "thousands per hectare", "1"),
+         sym("r", "constant", "1/day", "0.55"), sym("K", "constant", "1", "9"),
+         sym("a", "constant", "1/day", "2.5"), sym("b", "constant", "1", "1.21")],
+        [eq("eq_x", "ode", "d(x)/dt", "r * x * (1 - x / K) - a * x^2 / (b + x^2)")],
+        items=[claim("rq", "REQUESTED_QUANTITY", "x_eq", "Find the equilibria")],
+        functionals=[], ledger=[], indep="t", lo="0", hi="100",
+    )
+    document["analyses"] = [dict(id="an_eq", kind="equilibrium", states=["x"], parameter="", output="x_eq")]
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert compiled.ok, compiled.diagnostics
+    units = {s.name: s.unit for s in compiled.blueprint.symbols}
+    assert parse_unit(units["K"]).dim == parse_unit("thousands per hectare").dim
+    assert parse_unit(units["a"]).dim == parse_unit("thousands per hectare / day").dim
+    assert parse_unit(units["b"]).dim == parse_unit("(thousands per hectare)^2").dim
+    assert any(note.startswith("inferred_unit:") for note in compiled.advisories)
+
+
+def test_a_unit_the_request_states_is_never_replaced_by_an_inferred_one() -> None:
+    prompt = "The level h obeys dh/dt = 0.7 - 0.2 h with 0.2 per hour, h(0) = 1 m."
+    document = doc(
+        "COMPUTE", "PHYSICS_THERMO", "Level.",
+        [sym("t", "independent", "h", "0", "0", "10"), sym("h", "state", "m", "1"),
+         sym("q", "constant", "m", "0.7"), sym("c", "constant", "1/h", "0.2")],
+        [eq("eq_h", "ode", "d(h)/dt", "q - c * h")],
+        items=[claim("rq", "REQUESTED_QUANTITY", "h_final", "level")],
+        functionals=[dict(id="h_final", op="final", target="h", window_low="", window_high="")],
+        ledger=[], indep="t", lo="0", hi="10",
+    )
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert compiled.ok, compiled.diagnostics
+    units = {s.name: s.unit for s in compiled.blueprint.symbols}
+    assert units["c"] == "1/h" and parse_unit(units["q"]).dim == parse_unit("m/h").dim
+    assert [n.split("=")[0] for n in compiled.advisories if n.startswith("inferred_unit:")] == ["inferred_unit:q"]
+
+
+def test_values_the_model_invented_for_a_parameter_are_not_a_sweep() -> None:
+    prompt = "For dh/dt = 0.7 - c h with h(0) = 1 m and c = 0.2 per hour, what is the level after 10 hours?"
+    parameter = sym("c", "parameter", "1/h", "0.2", "0.1", "0.3")
+    parameter["discrete_values"] = ["0.1", "0.2", "0.3"]
+    document = doc(
+        "COMPUTE", "PHYSICS_THERMO", "Level after ten hours.",
+        [sym("t", "independent", "h", "0", "0", "10"), sym("h", "state", "m", "1"), parameter, sym("q", "constant", "m/h", "0.7")],
+        [eq("eq_h", "ode", "d(h)/dt", "q - c * h")],
+        items=[claim("rq", "REQUESTED_QUANTITY", "h_final", "what is the level after 10 hours")],
+        functionals=[dict(id="h_final", op="final", target="h", window_low="", window_high="")],
+        ledger=[], indep="t", lo="0", hi="10",
+    )
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert [f.id for f in compiled.blueprint.functionals] == ["h_final"]
+    assert not any(note.startswith("scenario_expansion:") for note in compiled.advisories)

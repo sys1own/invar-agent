@@ -908,8 +908,9 @@ def normalize_blueprint(
             equations = [e for e in equations if e.lhs.strip() != s.name]
             ledger_notes.append(f"literal_definition_is_constant:{s.name}")
 
-    # `X_end = f  [t == horizon end]` defines nothing at other times: it is the final value of f.
-    for e in [e for e in equations if _is_horizon_end(e.regime_condition, blueprint)]:
+    # `X_end = f  [t == horizon end]` defines nothing at other times: it is the final value of f, and
+    # `X_6h = f  [t == 6]` is its value at that instant.
+    for e in [e for e in equations if _instant_of(e.regime_condition, blueprint) is not None]:
         name = e.lhs.strip()
         used = " ".join(f"{o.rhs} {o.regime_condition}" for o in equations if o is not e)
         if (e.form != "algebraic_explicit" or [o.lhs.strip() for o in equations].count(name) != 1
@@ -919,8 +920,49 @@ def normalize_blueprint(
         equations = [o for o in equations if o is not e]
         symbols = [s for s in symbols if s.name != name]
         if name not in {f.id for f in functionals}:
-            functionals.append(IntentFunctional(id=name, op="final", target=e.rhs.strip(), window_low="", window_high=""))
-        ledger_notes.append(f"horizon_end_definition_is_final_value:{name}")
+            op, at = _instant_of(e.regime_condition, blueprint)  # type: ignore[misc]
+            functionals.append(IntentFunctional(id=name, op=op, target=e.rhs.strip(), window_low=at, window_high=at))
+        ledger_notes.append(f"horizon_instant_definition_is_functional:{name}")
+
+    # `AUC = integral(C, t, 0, 24)` written as an equation is the time integral of C: a functional, not a definition
+    # the model can evaluate pointwise.
+    for e in list(equations):
+        name = e.lhs.strip()
+        parts = _integral_call_parts(e.rhs, blueprint.independent_var.strip())
+        used = " ".join(f"{o.rhs} {o.regime_condition}" for o in equations if o is not e)
+        if (parts is None or e.form != "algebraic_explicit" or e.regime_condition.strip()
+                or [o.lhs.strip() for o in equations].count(name) != 1
+                or not any(s.name == name and s.role in ("auxiliary", "output_metric") for s in symbols)
+                or re.search(rf"\b{re.escape(name)}\b", used)):
+            continue
+        body, low, high = parts
+        equations = [o for o in equations if o is not e]
+        symbols = [s for s in symbols if s.name != name]
+        if name not in {f.id for f in functionals}:
+            functionals.append(IntentFunctional(id=name, op="integral", target=body, window_low=low, window_high=high))
+        ledger_notes.append(f"integral_definition_is_functional:{name}")
+
+    # A closed form the model added for a quantity nothing asks for or uses (an analytic cross-check beside the ODEs)
+    # computes nothing the request needs, and when it is wrong it blocks the whole compile.
+    for e in [] if blueprint.builder_overlay.enabled else list(equations):  # a Builder's derived outputs are its product
+        name = e.lhs.strip()
+        if (e.provenance == "user_explicit" or e.form != "algebraic_explicit" or e.regime_condition.strip()
+                or [o.lhs.strip() for o in equations].count(name) != 1
+                or not any(s.name == name and s.role in ("auxiliary", "output_metric") for s in symbols)):
+            continue
+        elsewhere = " ".join(
+            [f"{o.lhs} {o.rhs} {o.regime_condition} {o.solve_for}" for o in equations if o is not e]
+            + [i.predicate_expr for i in new_items]
+            + [f"{f.id} {f.target}" for f in functionals]
+            + [a.model_dump_json() for a in analyses_out]
+            + [x.model_dump_json() for x in (*blueprint.families, *blueprint.conservation_pools)]
+        )
+        if re.search(rf"\b{re.escape(name)}\b", elsewhere):
+            continue
+        equations = [o for o in equations if o is not e]
+        symbols = [s for s in symbols if s.name != name]
+        assumptions = [a for a in assumptions if a.symbol_or_eq_ref not in (name, e.id)]
+        ledger_notes.append(f"dropped_unused_derived_definition:{name}")
 
     # A smallest/largest-value search whose output names the sought value itself runs on the condition
     # quoted inside that request, else on the only condition of the whole request.
@@ -1220,6 +1262,26 @@ def normalize_blueprint(
         question_kind_out = "UNIVERSAL"
         ledger_notes.append("promoted_compute_to_universal:hypothesis_claim")
 
+    # A ledger note about an object that no longer exists (dropped, renamed or never written) documents nothing the
+    # compiler uses; keeping it only fails the structure check, so it is removed and reported.
+    ref_targets = (
+        {s.name for s in symbols}
+        | {e.id for e in equations}
+        | {f.id for f in functionals}
+        | {i.id for i in new_items}
+        | {a.id for a in analyses_out}
+        | {f.id for f in blueprint.families}
+        | {p.id for p in blueprint.conservation_pools}
+        | {x.id for x in overlay.leaf_extensions}
+        | {x.name for x in overlay.leaf_outputs}
+        | {"root"}
+    )
+    live_assumptions = [a for a in assumptions if a.symbol_or_eq_ref in ref_targets]
+    for a in assumptions:
+        if a.symbol_or_eq_ref not in ref_targets:
+            ledger_notes.append(f"dropped_dangling_assumption:{a.id}")
+    assumptions = live_assumptions
+
     updated = blueprint.model_copy(
         update={
             "question_kind": question_kind_out,
@@ -1239,6 +1301,30 @@ def normalize_blueprint(
         temporal_functional_bindings=temporal_bindings,
         ledger_notes=tuple(ledger_notes),
     )
+
+
+def _integral_call_parts(rhs: str, independent_var: str) -> tuple[str, str, str] | None:
+    """`integral(body, t, low, high)` as (body, low, high) when it is the whole right-hand side, else None."""
+    text = rhs.strip()
+    m = re.fullmatch(r"integral\s*\((.*)\)", text, flags=re.S)
+    if m is None:
+        return None
+    args, depth, start = [], 0, 0
+    inner = m.group(1)
+    for i, ch in enumerate(inner):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            args.append(inner[start:i].strip())
+            start = i + 1
+    args.append(inner[start:].strip())
+    if len(args) != 4 or args[1] != independent_var or depth != 0:
+        return None
+    # `C(t)` has usually been rewritten as `C*(t)` by the implicit-product step above
+    body = re.sub(rf"\b([A-Za-z_]\w*)\s*(?:\*\s*)?\(\s*{re.escape(independent_var)}\s*\)", r"\1", args[0])
+    return body, args[2], args[3]
 
 
 def _fix_leading_slash_unit(unit: str) -> str:
@@ -1265,12 +1351,18 @@ def _covers_horizon(guard: str, blueprint: IntentBlueprint) -> bool:
     return True
 
 
-def _is_horizon_end(guard: str, blueprint: IntentBlueprint) -> bool:
+def _instant_of(guard: str, blueprint: IntentBlueprint) -> tuple[str, str] | None:
+    """`t == c` inside the horizon as ("final", "") at its end or ("point", c) elsewhere; None for any other guard."""
     m = re.fullmatch(r"(\w+)\s*==\s*(\d+(?:\.\d+)?)", guard.strip())
     try:
-        return m is not None and m.group(1) == blueprint.independent_var.strip() and float(m.group(2)) == float(blueprint.horizon_high)
+        if m is None or m.group(1) != blueprint.independent_var.strip():
+            return None
+        at = float(m.group(2))
+        if at == float(blueprint.horizon_high):
+            return "final", ""
+        return ("point", m.group(2)) if float(blueprint.horizon_low) <= at < float(blueprint.horizon_high) else None
     except ValueError:
-        return False
+        return None
 
 
 def pre_normalize_raw_blueprint(raw: dict[str, Any]) -> dict[str, Any]:

@@ -5,7 +5,7 @@ never raises uncaught exceptions.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from pydantic import ValidationError
@@ -23,6 +23,7 @@ from invar_agent.nl.model_shape import declare_independent_variable, undeclared_
 from invar_agent.nl.normalize import NormalizationResult, normalize_blueprint
 from invar_agent.nl.scenarios import expand_multivalued_parameters
 from invar_agent.nl.structure import analyze_structure
+from invar_agent.nl.unit_inference import infer_coefficient_units
 from invar_agent.nl.time_reading import check_time_readings
 
 
@@ -56,6 +57,7 @@ def compile_blueprint(
     user_prompt: str,
     locked_symbols: frozenset[str] = frozenset(),
     assume_feasible: bool = False,
+    units_inferred: bool = False,
 ) -> CompileResult:
     """Run Line 1 -> Passes 1/3/4/5 -> Line 2 + Claim Lock -> Pass 2/6/7 deterministically.
 
@@ -162,7 +164,7 @@ def compile_blueprint(
         # A parameter the user gave several values is several cases of one model: evaluate each, not the first.
         scenario_notes: tuple[str, ...] = ()
         if mode == "research":
-            bp, scenario_notes = expand_multivalued_parameters(bp)
+            bp, scenario_notes = expand_multivalued_parameters(bp, user_prompt)
 
         # Line 1: Deterministic normalization
         norm = normalize_blueprint(bp, user_prompt=user_prompt)
@@ -197,6 +199,16 @@ def compile_blueprint(
                 temporal_bindings=norm.temporal_functional_bindings,
                 ledger_notes=norm.ledger_notes,
             )
+            if not lowered.ok and not units_inferred and any(d.error_code == "E_DIMENSIONAL_MISMATCH" for d in lowered.diagnostics):
+                # Coefficients the request wrote as bare numbers have the units its equations imply.
+                inferred = infer_coefficient_units(bp, user_prompt)
+                if inferred is not None:
+                    retry = compile_blueprint(
+                        inferred[0], mode=mode, user_prompt=user_prompt, locked_symbols=locked_symbols,
+                        assume_feasible=assume_feasible, units_inferred=True,
+                    )
+                    if retry.ok:
+                        return replace(retry, advisories=(*advisories, *inferred[1], *retry.advisories))
             if not lowered.ok:
                 return CompileResult(
                     ok=False,

@@ -60,7 +60,7 @@ _PEAK = r"\b(?:peaks?|maximum|maxima|maximal|max|highest|largest|greatest|oversh
 _TROUGH = r"\b(?:minimum|minima|minimal|lowest|smallest|trough|nadir|min(?=\s+(?:value\s+)?of\b)(?<!\d\smin))\b"  # `3 min` is a time
 _LIMIT_NOUN = r"\s+(?:\w+\s+)?(?:allowed|permitted|permissible|acceptable|required|tolerated|safe\b|limit|threshold|specification)|\s+of\s+[-+]?\.?\d"
 _ABSOLUTE = re.compile(r"\b(?:amplitude|magnitude|absolute)\b|\|\s*\w+\s*\|", re.I)
-_INTEGRAL = re.compile(r"\bintegral\s+of\b|\barea\s+under\b|\btime[- ]integral\b", re.I)
+_INTEGRAL = re.compile(r"\bintegral\s+of\b|\barea\s+under\b|\btime[- ]integral\b|\bintegrated\s+(?:over|from|between|along)\b", re.I)
 _PERIOD = re.compile(r"\b(?:oscillation|cycle)\s+period\b|\bperiod\s+of\s+(?!\d)|\b(?:the|its)\s+period\b", re.I)
 _FIRST = re.compile(r"\b(?:first\s+time|time\s+(?:at|by)\s+which|at\s+what\s+time|how\s+long|time\s+(?:it\s+takes\s+)?to|when"
                     r"|(?:event|hitting|arrival|crossing)[- ]time|time\b[^.;,]{0,40}?\b(?:reach|cross|fall|drop|rise|exceed)\w*)\b", re.I)
