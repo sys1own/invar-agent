@@ -86,8 +86,9 @@ def test_state_family_16_node_dirichlet_heat_rod_and_budget():
     assert exp["slots"][15]["role"] == "CONSTANT" and exp["slots"][15]["initial_or_default"] == 20.0
     assert len(exp["equations"]) == 14
 
-    # Budget cap MAX_VARIABLES = 32
-    too_big = fam.model_copy(update={"shape": [33]})
+    # The budget cap is MAX_VERIFIER_VARIABLES nodes
+    from invar_agent.ir.state_family import MAX_VERIFIER_VARIABLES
+    too_big = fam.model_copy(update={"shape": [MAX_VERIFIER_VARIABLES + 1]})
     with pytest.raises(ValueError, match="STATE_FAMILY_EXCEEDS_VERIFIER_BUDGET"):
         expand_state_family(too_big, length_values={"L": 1.0})
 

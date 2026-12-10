@@ -404,7 +404,7 @@ class ResearchStateMachine:
         from .epistemic import incomplete_certificate
         from .query_runner import attach_run_evidence, seal_claimless_run
         from .report import render_meaningfulness_certificate
-        from .reporter import generate_comprehensive_research_report
+        from .reporter import generate_comprehensive_research_report, lead_with_certified_findings
         from .vault import ResearchVaultManager
 
         state.preserved_vs_enforced.update(self._runtime_purity)
@@ -440,7 +440,9 @@ class ResearchStateMachine:
             )
         except Exception as exc:  # noqa: BLE001
             state.report = f"(report synthesis failed: {str(exc)[:200]})"
-        state.report += "\n\n" + render_meaningfulness_certificate(state.meaningfulness_certificate, state.preserved_vs_enforced, pr.get("equilibrium_analytics"))
+        state.report = lead_with_certified_findings(
+            state.report, render_meaningfulness_certificate(state.meaningfulness_certificate, state.preserved_vs_enforced, pr.get("equilibrium_analytics")),
+            bool(getattr(state.meaningfulness_certificate, "quantities", ())))
 
         report_path: Optional[Path] = None
         try:

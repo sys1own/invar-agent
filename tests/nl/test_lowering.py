@@ -6,6 +6,7 @@ from typing import get_args
 
 from hypothesis import given, settings, strategies as st
 
+from invar_agent.ir.state_family import MAX_VERIFIER_VARIABLES
 from invar_agent.nl import compile_blueprint
 from invar_agent.nl.contracts import ErrorCode, blueprint_from_wire
 from invar_agent.nl.fidelity import compute_claim_lock
@@ -156,7 +157,7 @@ def test_every_error_code_reachable_through_compile_blueprint() -> None:
     trigger(pod_bp, prompt=TRACE2_PROMPT)
     # E_STATE_FAMILY_BUDGET
     fb_bp = doc("COMPUTE", "PHYSICS_THERMO", "s", [sym("t", "independent", "s", "0"), sym("L", "constant", "m", "1"), sym("u", "state", "1", "0")], [], indep="t", lo="0", hi="1")
-    fb_bp["families"] = [dict(id="f1", state_name="u", rhs_expr="lap(u)", axes=[dict(length_symbol="L", coordinate_symbol="x", grid_points=40, bc_low_kind="dirichlet", bc_low_value="0", bc_high_kind="dirichlet", bc_high_value="0")])]
+    fb_bp["families"] = [dict(id="f1", state_name="u", rhs_expr="lap(u)", axes=[dict(length_symbol="L", coordinate_symbol="x", grid_points=MAX_VERIFIER_VARIABLES + 8, bc_low_kind="dirichlet", bc_low_value="0", bc_high_kind="dirichlet", bc_high_value="0")])]
     trigger(fb_bp)
     # E_DOMAIN_UNBOUND: half-open domains are deterministic Line 1 hygiene and are
     # normalized before structural validation; they therefore cannot still surface

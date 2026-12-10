@@ -547,6 +547,28 @@ def normalize_blueprint(
         ledger_notes.append(f"mapped_family_functional:{fn.id}->{target}")
     functionals = mapped_functionals
 
+    # "Until X reaches c" is the first time X has crossed c from where it starts; an equality is never true on a grid.
+    start_values = {s.name: _float_or_none(s.value_expr) for s in symbols}
+    for index, fn in enumerate(functionals):
+        m_eq = re.fullmatch(r"\s*([A-Za-z_]\w*)\s*==\s*([A-Za-z_]\w*|[-+]?\d+(?:\.\d*)?(?:[eE][-+]?\d+)?)\s*", fn.target) if fn.op == "first_time" else None
+        if m_eq is None or not any(s.name == m_eq.group(1) and s.role == "state" for s in symbols):
+            continue
+        begin, level = start_values.get(m_eq.group(1)), _float_or_none(m_eq.group(2)) if _float_or_none(m_eq.group(2)) is not None else start_values.get(m_eq.group(2))
+        if begin is None or level is None or begin == level:
+            continue
+        functionals[index] = fn.model_copy(update={"target": f"{m_eq.group(1)} {'<=' if begin > level else '>='} {m_eq.group(2)}"})
+        ledger_notes.append(f"event_equality_is_crossing:{fn.id}")
+
+    # With an equilibrium-type analysis the equilibrium condition is the analysis' own work: a residual that only restates
+    # the right-hand side of an ODE ("0 = f(x)") would give the model a trajectory and a root problem at once.
+    if any(a.kind in ("equilibrium", "stability", "eigenvalues", "jacobian") for a in blueprint.analyses):
+        squash = lambda text: re.sub(r"\s+", "", text)  # noqa: E731
+        ode_rhs = {squash(e.rhs) for e in equations if e.form == "ode"}
+        restating = [e for e in equations if e.form == "implicit_residual" and squash(e.lhs) == "0" and squash(e.rhs) in ode_rhs]
+        if restating:
+            equations = [e for e in equations if e not in restating]
+            ledger_notes.extend(f"equilibrium_residual_restates_ode:{e.id}" for e in restating)
+
     # Expand comma-separated assumptions_ledger refs (e.g. "T_env, k") losslessly
     expanded_assumptions: list[IntentAssumption] = []
     seen_asm_ids: set[str] = set()
@@ -909,12 +931,15 @@ def normalize_blueprint(
         if an.kind not in ("min_satisfying", "max_satisfying") or an.output in declared - placeholder:
             continue
         declared -= placeholder
-        asks = [i for i in new_items if i.role == "REQUESTED_QUANTITY" and i.predicate_expr.strip() == an.output]
+        # The sought value is asked either by the output's own name or as the swept parameter itself.
+        asks = [i for i in new_items if i.role == "REQUESTED_QUANTITY" and i.predicate_expr.strip() in (an.output, an.parameter)]
         levels = [(i, m.group(1)) for i in new_items if i.role in ("HYPOTHESIS_CLAIM", "REQUESTED_QUANTITY") and i.source_quote
                   and (m := re.match(r"\s*([A-Za-z]\w*)\s*(?:<=|>=|<|>)", i.predicate_expr)) and m.group(1) in declared]
         quoted = [pair for pair in levels if any(pair[0].source_quote in a.source_quote for a in asks)]
-        # With no separate ask for the output, only a condition already marked as the sought boundary qualifies.
-        levels = quoted or levels if asks else [p for p in levels if (p[0].role, p[0].quantifier) == ("REQUESTED_QUANTITY", "boundary_threshold")]
+        marked = [p for p in levels if (p[0].role, p[0].quantifier) == ("REQUESTED_QUANTITY", "boundary_threshold")]
+        # Several conditions need a quote or a marking to tell which one bounds the search; the only condition of
+        # the whole request is the one that does.
+        levels = quoted or levels if asks else marked or levels
         if len(levels) != 1:
             continue
         level, target = levels[0]

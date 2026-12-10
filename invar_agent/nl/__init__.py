@@ -21,6 +21,7 @@ from invar_agent.nl.fidelity import FidelityResult, check_fidelity
 from invar_agent.nl.lower_sciir import ResearchLoweringResult, lower_to_sciir
 from invar_agent.nl.model_shape import declare_independent_variable, undeclared_independent_variable
 from invar_agent.nl.normalize import NormalizationResult, normalize_blueprint
+from invar_agent.nl.scenarios import expand_multivalued_parameters
 from invar_agent.nl.structure import analyze_structure
 from invar_agent.nl.time_reading import check_time_readings
 
@@ -158,10 +159,15 @@ def compile_blueprint(
             promoted_advisories.extend(bp.clarification_needed)
             bp = bp.model_copy(update={"feasibility_verdict": "OPTIMAL_DIRECT"})
 
+        # A parameter the user gave several values is several cases of one model: evaluate each, not the first.
+        scenario_notes: tuple[str, ...] = ()
+        if mode == "research":
+            bp, scenario_notes = expand_multivalued_parameters(bp)
+
         # Line 1: Deterministic normalization
         norm = normalize_blueprint(bp, user_prompt=user_prompt)
         bp = norm.blueprint
-        advisories = list(promoted_advisories) + list(norm.advisories)
+        advisories = list(promoted_advisories) + list(scenario_notes) + list(norm.advisories)
 
         # Passes 1/3/4/5 and Line 2 are independent semantic audits.  Evaluate both
         # before returning so one repair slice shows the complete diagnostic set rather

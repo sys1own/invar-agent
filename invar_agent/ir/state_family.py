@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
-MAX_VERIFIER_VARIABLES = 32
+MAX_VERIFIER_VARIABLES = 64
 
 
 class _Strict(BaseModel):

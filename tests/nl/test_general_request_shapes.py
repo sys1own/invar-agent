@@ -31,7 +31,8 @@ def _plan(prompt: str, document: dict):
     return asyncio.run(plan_with_nl_frontend(prompt, nl_caller=caller))
 
 
-@pytest.mark.parametrize("label", ["individuals", "cells", "persons/day", "organisms/m^2"])
+@pytest.mark.parametrize("label", ["individuals", "cells", "persons/day", "organisms/m^2", "rabbits", "thousands/ha",
+                                   "foxes/rabbit", "currency/month", "density"])
 def test_count_nouns_are_dimensionless_units(label) -> None:
     head = parse_unit(label.split("/")[0])
     assert head.dim == DIM_ZERO and head.scale == 1
@@ -91,6 +92,91 @@ def test_search_whose_output_names_the_sought_value_runs_on_the_quoted_condition
     ir = compiled.sealed_sciir.ir
     assert (ir.level_set.parameter, ir.level_set.query_output) == ("r", "z_end")
     assert not [o for o in ir.obligations if o.quantifier == "BOUNDARY"]
+
+
+@pytest.mark.parametrize("through_constant", [False, True])
+def test_search_asked_as_the_parameter_with_one_condition_binds_that_condition(through_constant: bool) -> None:
+    """The ask names the swept parameter and the output is an undeclared name: the only condition is the search level."""
+    prompt = _PREAMBLE + "Find the smallest r for which the final level of z stays at or below 1."
+    level = "z_end <= z_cap" if through_constant else "z_end <= 1"
+    document = _document(
+        [claim("c1", "HYPOTHESIS_CLAIM", level, "the final level of z stays at or below 1", "forall_domain"),
+         claim("q1", "REQUESTED_QUANTITY", "r", "Find the smallest r")],
+        [_functional("z_end", "final", "z")],
+        [{"id": "an_1", "kind": "min_satisfying", "states": [], "parameter": "r", "output": "r_least"}],
+        kind="MIXED",
+    )
+    if through_constant:
+        document["symbols"].append(sym("z_cap", "constant", "", "1"))
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert compiled.ok, compiled.diagnostics
+    level_set = compiled.sealed_sciir.ir.level_set
+    assert (level_set.parameter, level_set.query_output, level_set.threshold) == ("r", "z_end", 1.0)
+
+
+@pytest.mark.parametrize("rhs, rejected", [("sin(theta * pi / 180)", True), ("sin(theta)", False), ("theta * 2", False)])
+def test_a_symbol_in_a_scaled_unit_is_never_converted_a_second_time_by_hand(rhs: str, rejected: bool) -> None:
+    prompt = "An angle theta = 30 deg is given. Report the sine of theta."
+    document = doc(
+        "COMPUTE", "PHYSICS_THERMO", "Sine of an angle.",
+        [sym("theta", "constant", "deg", "30"), sym("s", "output_metric", "1", "")],
+        [eq("eq_s", "algebraic_explicit", "s", rhs)],
+        items=[claim("q1", "REQUESTED_QUANTITY", "s", "Report the sine of theta")],
+        functionals=[], ledger=[], indep="", lo="", hi="",
+    )
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    codes = {d.error_code for d in compiled.diagnostics}
+    assert ("E_DIMENSIONAL_MISMATCH" in codes) is rejected, compiled.diagnostics
+
+
+def test_a_requested_free_input_is_not_run_forward_at_its_default() -> None:
+    prompt = "Hold y = a*a. At what a does y equal 4?"
+    document = doc(
+        "COMPUTE", "PHYSICS_THERMO", "Inverse of a square.",
+        [sym("a", "parameter", "1", "", "0", "10"), sym("y", "output_metric", "1", "")],
+        [eq("eq_y", "algebraic_explicit", "y", "a * a")],
+        items=[claim("q1", "REQUESTED_QUANTITY", "a", "At what a does y equal 4")],
+        functionals=[], ledger=[], indep="", lo="", hi="",
+    )
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert [d.offending_id for d in compiled.diagnostics if d.error_code == "E_UNDERDETERMINED_SYSTEM"] == ["q1"]
+    document["equations"] = [eq("eq_y", "implicit_residual", "0", "a * a - 4", solve="a")]
+    document["symbols"][0]["role"] = "auxiliary"
+    solved = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert solved.ok, solved.diagnostics
+
+
+def test_a_parameter_given_several_values_becomes_one_independent_case_per_value() -> None:
+    prompt = "For dh/dt = 0.7 - c h with h(0) = 1 m, tabulate the level after 10 hours for c = 0.1, 0.2 and 0.3 per hour."
+    parameter = sym("c", "parameter", "1/h", "0.1", "0.1", "0.3")
+    parameter["discrete_values"] = ["0.1", "0.2", "0.3"]
+    document = doc(
+        "COMPUTE", "PHYSICS_THERMO", "Level for three decay rates.",
+        [sym("t", "independent", "h", "0", "0", "10"), sym("h", "state", "m", "1"), parameter, sym("q", "constant", "m/h", "0.7")],
+        [eq("eq_h", "ode", "d(h)/dt", "q - c * h")],
+        items=[claim("op_c", "OPERATING_DOMAIN", "c in {0.1, 0.2, 0.3}", "for c = 0.1, 0.2 and 0.3 per hour"),
+               claim("rq", "REQUESTED_QUANTITY", "h_final", "tabulate the level after 10 hours")],
+        functionals=[dict(id="h_final", op="final", target="h", window_low="", window_high="")],
+        ledger=[], indep="t", lo="0", hi="10",
+    )
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    assert compiled.ok, compiled.diagnostics
+    assert [f.id for f in compiled.blueprint.functionals] == ["h_final_c0p1", "h_final_c0p2", "h_final_c0p3"]
+    values = {s.name: s.value_expr for s in compiled.blueprint.symbols if s.name.startswith("c_")}
+    assert values == {"c_c0p1": "0.1", "c_c0p2": "0.2", "c_c0p3": "0.3"}
+    assert any(note.startswith("scenario_expansion:c=") for note in compiled.advisories)
+
+
+@pytest.mark.parametrize("written, present, found", [("60 kJ/mol", {"60000"}, True), ("2 hours", {"7200"}, True), ("2 hours", {"5"}, False)])
+def test_a_literal_with_a_unit_is_kept_when_its_value_in_the_coherent_unit_is_present(written, present, found) -> None:
+    from fractions import Fraction
+
+    from invar_agent.nl.fidelity import _value_in_coherent_unit_present
+
+    prompt = f"with {written} and more"
+    start = prompt.index(written)
+    number = written.split()[0]
+    assert _value_in_coherent_unit_present(prompt, start + len(number), Fraction(number), {Fraction(p) for p in present}) is found
 
 
 def test_questions_about_invented_values_stand_when_the_user_gave_no_numbers() -> None:
@@ -301,6 +387,27 @@ def test_requirements_of_an_order_the_model_refuses_are_checked_for_contradictio
     assert (result.status == "UNSAT") is impossible, result
     if impossible:
         assert len(result.core_items) == 2
+
+
+@pytest.mark.parametrize("scope, impossible", [("window", False), ("always", True)])
+def test_statements_about_different_parts_of_the_time_axis_do_not_contradict_each_other(scope, impossible) -> None:
+    prompt = "A tank is fed at 2 kg/m^3 for the first 30 minutes and with clean water after that. What is the peak?"
+    document = doc(
+        "COMPUTE", "ENGINEERING_CTRL", "Tank fed in two stages.",
+        [sym("t", "independent", "min", "0", "0", "120"), sym("C", "state", "kg/m^3", "0"), sym("peak", "output_metric", "kg/m^3", "")],
+        [eq("eq_C", "ode", "d(C)/dt", "0.1 * (c_in - C)")],
+        items=[
+            claim("c1", "OPERATING_DOMAIN", "c_in == 2", "fed at 2 kg/m^3 for the first 30 minutes", "none", scope, "kg/m^3"),
+            claim("c2", "OPERATING_DOMAIN", "c_in == 0", "clean water after that", "none", scope, "kg/m^3"),
+        ],
+        functionals=[], ledger=[], indep="t", lo="0", hi="120",
+    )
+    compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
+    blueprint = compiled.blueprint
+    if blueprint is None:  # compilation may stop on the undeclared signal; the feasibility check reads the wire form
+        from invar_agent.nl.contracts import blueprint_from_wire
+        blueprint = blueprint_from_wire(document, mode="research")
+    assert (check_blueprint_feasibility_smt(blueprint, prompt).status == "UNSAT") is impossible
 
 
 def test_names_differing_only_in_case_may_denote_quantities_of_different_dimension() -> None:

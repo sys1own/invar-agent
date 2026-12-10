@@ -246,7 +246,10 @@ def lower_to_builder_payload(
         lhs_sym = eq.solve_for.strip() if eq.form == "implicit_residual" else plhs.target
         sp_expr = ast_to_sympy(val.ast)
         rhs_str = str(sp_expr)
-        rhs_latex = sp.latex(sp_expr)
+        # The emitters re-read this text with the ASCII/LaTeX equation parser. sympy's LaTeX writes multi-letter names
+        # and subscripts (`height^{3}`, `T_{c out}`, `\pi d_{sym}`) that no LaTeX reader recovers, so the equation is
+        # kept in the plain form the parser reads exactly.
+        rhs_latex = rhs_str
         if eq.form == "ode":
             iv = blueprint.independent_var or "t"
             canon_latex = f"\\frac{{d{lhs_sym}}}{{d{iv}}} = {rhs_latex}"

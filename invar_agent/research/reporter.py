@@ -376,3 +376,22 @@ def generate_comprehensive_research_report(
                  + ("certified " if is_certified else "sandbox ")
                  + "telemetry; no values are extrapolated._")
     return "\n".join(lines)
+
+
+_FINDINGS_HEADING = re.compile(r"^## 1\. Executive Summary & (?:Verified|Observed) Numerical Findings(?: \(Unverified\))?$", re.M)
+
+
+def lead_with_certified_findings(report: str, certificate_md: str, has_quantities: bool) -> str:
+    """Certified quantities come first; the fixed-step sandbox table is raw telemetry and is labelled as such.
+
+    The sandbox table lists whatever the last fixed-step run ended on (a default input, a state at the wrong time),
+    so printed ahead of the certified values it reads as the answer. Without certified quantities nothing moves.
+    """
+    match = _FINDINGS_HEADING.search(report)
+    if not has_quantities or match is None:
+        return report + "\n\n" + certificate_md
+    certified = certificate_md.replace("## Computation Certificate (Compute-Only)", "## 1. Executive Summary & Certified Numerical Findings", 1)
+    if certified == certificate_md:
+        return report + "\n\n" + certificate_md
+    telemetry = "## Sandbox telemetry (fixed-step run; raw values, not the certified result)"
+    return report[:match.start()] + certified + "\n\n" + telemetry + report[match.end():]

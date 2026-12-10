@@ -224,6 +224,7 @@ _UNITS: dict[str, _UnitDef] = {
     "atm": _u(_d(M=1, L=-1, T=-2), Fraction(101325), False),
     "Wh": _u(_d(M=1, L=2, T=-2), Fraction(3600), True),
     "kWh": _u(_d(M=1, L=2, T=-2), Fraction(3600000), False),
+    "ha": _u(_d(L=2), Fraction(10000), False), "hectare": _u(_d(L=2), Fraction(10000), False), "hectares": _u(_d(L=2), Fraction(10000), False),
     "Msun": _u(_d(M=1), Fraction(198847, 10**5) * Fraction(10**30), False),
     "M_sun": _u(_d(M=1), Fraction(198847, 10**5) * Fraction(10**30), False),
     "degC": _u(_d(Th=1), Fraction(1), False, offset=Fraction(27315, 100), kind="affine"),
@@ -236,7 +237,13 @@ _UNITS: dict[str, _UnitDef] = {
     "ddegF": _u(_d(Th=1), Fraction(5, 9), False, kind="linear"),
     **{n: _u(DIM_ZERO, Fraction(1), False) for n in (
         "count", "counts", "individual", "individuals", "person", "persons", "people", "cell", "cells",
-        "organism", "organisms", "animal", "animals")},
+        "organism", "organisms", "animal", "animals",
+        # Counted things, money and magnitudes written as words are labels of a dimensionless number: the user's
+        # numbers stay as written ("thousands per hectare" is x in thousands, not x * 1000).
+        "thousand", "thousands", "million", "millions", "billion", "billions", "density",
+        "rabbit", "rabbits", "fox", "foxes", "prey", "predator", "predators", "species", "plant", "plants",
+        "patient", "patients", "host", "hosts", "infected", "susceptible", "customer", "customers",
+        "item", "items", "unit", "units", "currency", "dollar", "dollars", "euro", "euros", "USD", "EUR", "GBP")},
     # Generic units of nondimensionalised concept models; coherent with SI, so conversions stay exact.
     "time": _u(_d(T=1), Fraction(1), False), "length": _u(_d(L=1), Fraction(1), False),
     "area": _u(_d(L=2), Fraction(1), False), "volume": _u(_d(L=3), Fraction(1), False),

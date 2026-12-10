@@ -450,6 +450,7 @@ def _extract_blueprint_candidates(blueprint: Any, prompt_nfc: str) -> Tuple[List
             raw_sym_nodes[s.name] = NodeUnit(dim=DIM_ZERO, scale=Fraction(1), wildcard=True)
             skipped.append(f"sym_unit:{s.name}")
 
+    time_varying = {s.name: getattr(s, "role", "") in {"input_signal", "state"} for s in getattr(blueprint, "symbols", ()) or ()}
     has_dynamical = any(getattr(eq, "form", "") in {"ode", "discrete_recurrence", "fixed_point_map"} for eq in (getattr(blueprint, "equations", ()) or ())) or bool(getattr(blueprint, "families", ()) or ())
     qkind = str(getattr(blueprint, "question_kind", "") or "")
     refusing = str(getattr(blueprint, "feasibility_verdict", "") or "") == "REFUSED_IMPOSSIBLE"
@@ -476,6 +477,13 @@ def _extract_blueprint_candidates(blueprint: Any, prompt_nfc: str) -> Tuple[List
             body = ast.parse(_normalize_surface_expr(expr_str), mode="eval").body
         except SyntaxError:
             skipped.append(f"item_parse:{item.id}"); continue
+        # In a model that runs in time, a signal or state takes different values at different times ("2 for the first
+        # 30 minutes, 0 after"): equalities on it are not simultaneous constraints and cannot contradict each other.
+        # Likewise a statement made about part of the time axis only ("window", "eventually", "at_end").
+        if getattr(blueprint, "independent_var", "") and (
+                getattr(item, "time_scope", "none") in {"window", "eventually", "at_end"}
+                or any(isinstance(n, ast.Name) and time_varying.get(n.id) for n in ast.walk(body))):
+            skipped.append(f"time_varying_item:{item.id}"); continue
         grounded_item_syms.update(n.id for n in ast.walk(body) if isinstance(n, ast.Name))
         atoms = _atomize_ast(body)
         for idx, atom in enumerate(atoms):

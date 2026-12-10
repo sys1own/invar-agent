@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 
+from invar_agent.ir.state_family import MAX_VERIFIER_VARIABLES
 from invar_agent.nl.contracts import blueprint_from_wire
 from invar_agent.nl.structure import analyze_structure
 from tests.fixtures.nl.golden_blueprints import TRACE1, TRACE2, TRACE3A, TRACE3B, doc, eq, sym
@@ -113,7 +114,7 @@ def test_alias_collision_dangling_and_family_budget() -> None:
             id="fam_u",
             state_name="u",
             rhs_expr="lap(u)",
-            axes=[dict(length_symbol="L", coordinate_symbol="x", grid_points=40,
+            axes=[dict(length_symbol="L", coordinate_symbol="x", grid_points=MAX_VERIFIER_VARIABLES + 8,
                        bc_low_kind="dirichlet", bc_low_value="0", bc_high_kind="dirichlet", bc_high_value="0")],
         )
     ]

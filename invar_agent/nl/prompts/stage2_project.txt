@@ -49,6 +49,10 @@ GRAMMAR AND CONSTRUCTS (the compiler accepts exactly these)
   parameters; for first_time it is a predicate. Field readings are u[3], u[first], u[last] or
   u@0.5 (u@x;y on several axes). window_low and window_high bound the time window and are "" for
   the whole horizon; op point puts the time in window_low.
+- A request for the time or duration until a quantity reaches a level, with no horizon stated, still needs
+  horizon_high: choose a time by which the event certainly happens (for a first-order approach at least ten
+  time constants, for oscillation several periods) and never leave it empty. State the level as an inequality
+  in the direction the quantity approaches it (X <= c when falling), never X == c.
 - Never write an expression on an equation lhs. Ids use letters, digits and underscore.
 - Never name a symbol e, pi, d, state, dt or a function name; write e_rough, d_pipe, and so on.
 - A number added to or subtracted from a quantity that has a unit is not left bare inside an

@@ -939,6 +939,9 @@ def lower_to_sciir(
             if isinstance(p_ast, Cmp) and p_ast.op in ("lt", "le", "gt", "ge") and an.output in p_syms:
                 l_txt, r_txt, cmp_str = render_for_sciir(p_ast.lhs), render_for_sciir(p_ast.rhs), _CMP_OP_STR[p_ast.op]
                 tau_txt, op_final = (r_txt, cmp_str) if l_txt == an.output else (l_txt, flip_cmp[cmp_str])
+                # A level written through a named constant (`h_final >= h_target`) is that constant's value.
+                named = {s.name: s.value_expr.strip() for s in blueprint.symbols if s.role == "constant" and s.value_expr.strip()}
+                tau_txt = re.sub(r"[A-Za-z_]\w*", lambda m_: f"({named[m_.group(0)]})" if m_.group(0) in named else m_.group(0), tau_txt)
                 tau_f, _ = _eval_numeric_field(tau_txt, frozenset(), item.id)
                 if tau_f is not None:
                     level_set_spec = LevelSetSpec(parameter=an.parameter, query_output=an.output, comparator=op_final, threshold=float(tau_f), want=want)  # type: ignore[arg-type]

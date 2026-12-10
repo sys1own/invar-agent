@@ -359,6 +359,57 @@ def _constant_value(text: str) -> Fraction | float | None:
     return exact if exact is not None else eval_constant_float(parsed.ast)
 
 
+def _double_unit_conversions(blueprint: IntentBlueprint) -> list[DiagnosticItem]:
+    """A symbol declared in a scaled dimensionless unit (deg, %, ppm) is converted by the compiler: an equation that
+    also multiplies it by that unit's own factor (`theta * pi / 180`) converts twice and is wrong by that factor."""
+    out: list[DiagnosticItem] = []
+    scaled: dict[str, Fraction] = {}
+    for s in blueprint.symbols:
+        try:
+            up = parse_unit(s.unit)
+        except UnitError:
+            continue
+        scale = Fraction(str(up.scale))
+        if s.unit.strip() and all(e == 0 for e in up.dim) and scale not in (0, 1):
+            scaled[s.name] = scale
+    for e in blueprint.equations:
+        names = {n for n in scaled if n in e.rhs}
+        if not names:
+            continue
+        try:
+            tree = ast.parse(e.rhs.replace("^", "**"), mode="eval")
+        except SyntaxError:
+            continue
+        def flatten(node: ast.AST, power: int, acc: dict[str, Any]) -> None:
+            if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Div)):
+                flatten(node.left, power, acc)
+                flatten(node.right, power if isinstance(node.op, ast.Mult) else -power, acc)
+            elif isinstance(node, ast.Name) and node.id in scaled:
+                acc["names"].append(node.id)
+            elif not any(isinstance(n, ast.Name) and n.id != "pi" for n in ast.walk(node)):
+                value = _constant_value(ast.unparse(node))
+                if value is not None and float(value) != 0:
+                    acc["factor"] *= float(value) ** power
+
+        for node in ast.walk(tree):  # every product or quotient chain, whatever encloses it
+            if not (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Div))):
+                continue
+            acc: dict[str, Any] = {"names": [], "factor": 1.0}
+            flatten(node, 1, acc)
+            for name in acc["names"]:
+                unit_factor = float(scaled[name])
+                if acc["factor"] != 1.0 and any(math.isclose(acc["factor"], f, rel_tol=1e-9) for f in (unit_factor, 1 / unit_factor)):
+                    out.append(DiagnosticItem(
+                        error_code="E_DIMENSIONAL_MISMATCH", offending_collection="equations", offending_id=e.id,
+                        math_explanation=f"{name!r} is declared in {next(s.unit for s in blueprint.symbols if s.name == name)!r} and is "
+                        f"converted automatically; also multiplying it by that unit's factor ({acc['factor']:.6g}) converts twice. "
+                        "Use the symbol as it is, or declare it in the unit the formula needs.",
+                        valid_options=["remove the manual conversion factor", "declare the symbol in the unit the formula needs"],
+                    ))
+                    return out
+    return out
+
+
 def _pole_ranges(blueprint: IntentBlueprint) -> list[DiagnosticItem]:
     """A range the user did not state must not put a divisor parameter on its pole; nothing is shrunk here."""
     divisors: dict[str, str] = {}
@@ -956,6 +1007,28 @@ def analyze_structure(
                     valid_options=[],
                 )
             )
+    # A quantity that is asked for must be computed. A free input asked for by name ("at what angle...") is run
+    # forward at its default instead, which reads as an answer; the question is an inverse problem and needs an unknown.
+    diags.extend(_double_unit_conversions(blueprint))
+    if mode == "research":
+        computed = set(groups) | {f.id for f in blueprint.functionals} | {a.output for a in blueprint.analyses}
+        computed |= {a.parameter for a in blueprint.analyses} | {e.solve_for for e in blueprint.equations if e.solve_for}
+        for item in blueprint.intent_items:
+            ask = item.predicate_expr.strip()
+            asked = next((s for s in blueprint.symbols if s.name == ask), None)
+            if item.role == "REQUESTED_QUANTITY" and asked is not None and asked.role == "parameter" and not asked.value_expr.strip() \
+                    and ask not in computed:
+                diags.append(
+                    DiagnosticItem(
+                        error_code="E_UNDERDETERMINED_SYSTEM",
+                        offending_collection="intent_items",
+                        offending_id=item.id,
+                        math_explanation=f"Requested quantity {ask!r} is a free input that nothing computes. Make it the unknown of the "
+                        f"condition it must satisfy: an implicit_residual equation with solve_for {ask!r} (role unknown, with its "
+                        "bracket as domain), or a min_satisfying / max_satisfying analysis.",
+                        valid_options=["implicit_residual equation with solve_for", "min_satisfying or max_satisfying analysis"],
+                    )
+                )
     for gid, tgt, _ in eq_group_list:
         if gid not in match_r:
             diags.append(

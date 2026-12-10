@@ -137,6 +137,28 @@ def _check_comparator_polarity(item: IntentClaim) -> bool:
     return True
 
 
+_FOLLOWING_UNIT_RE = re.compile(r"\s*([A-Za-z°µμΩ][A-Za-z°µμΩ0-9_]*(?:\^-?\d+|\*\*-?\d+)?(?:\s*/\s*[A-Za-z°µμΩ][A-Za-z°µμΩ0-9_]*(?:\^-?\d+)?)*)")
+
+
+def _value_in_coherent_unit_present(prompt: str, end: int, value: Fraction, numbers: set[Fraction]) -> bool:
+    """Whether `value` times the scale of the unit written right after it appears among the blueprint's numbers."""
+    from invar_agent.ir.units import UnitError, parse_unit
+
+    m = _FOLLOWING_UNIT_RE.match(prompt, end)
+    if m is None:
+        return False
+    token = m.group(1)
+    for candidate in (token, token.split("/")[0].strip()):
+        try:
+            scale = Fraction(str(parse_unit(candidate).scale))
+        except (UnitError, ValueError, ZeroDivisionError):
+            continue
+        scaled = value * scale
+        if any(abs(float(n) - float(scaled)) <= 1e-9 * max(abs(float(scaled)), 1e-300) for n in numbers):
+            return True
+    return False
+
+
 def _covered_spans(prompt: str, bp: IntentBlueprint) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     # Spans of non-hypothesis item quotes
@@ -192,6 +214,26 @@ def _requested_quantity_covers(prompt: str, bp: IntentBlueprint, clause, numbers
             text = " ".join([targets[fid], *(values.get(n, "") for n in _IDENT_RE.findall(targets[fid]))])
             if numbers & {_to_fraction(m.group(0)) for m in _NUMBER.finditer(text)}:
                 return True
+    return False
+
+
+def _equilibrium_domain_covers(prompt: str, bp: IntentBlueprint, clause) -> bool:
+    """`Find every equilibrium with x, y >= 0`: the bound restricts which equilibria are asked for, it asserts nothing.
+
+    It counts as the request's own only when an equilibrium-type analysis over exactly the bounded states exists and a
+    requested quantity quotes the sentence that carries the bound.
+    """
+    states = {st for a in bp.analyses if a.kind in ("equilibrium", "stability", "eigenvalues", "jacobian") for st in a.states}
+    if not states:
+        return False
+    named = {n for n in _IDENT_RE.findall(clause.quote) if any(s.name == n for s in bp.symbols)}
+    if not named or not named <= states:
+        return False
+    for item in bp.intent_items:
+        quote = unicodedata.normalize("NFC", item.source_quote or "")
+        start = prompt.find(quote) if quote else -1
+        if item.role == "REQUESTED_QUANTITY" and start >= 0 and _span_overlaps_any(clause.start, clause.end, [(start, start + len(quote))]):
+            return True
     return False
 
 
@@ -362,6 +404,9 @@ def check_fidelity(
             conv = _UNIT_CONVERSION_RE.match(prompt, m.end())
             if conv is not None and (_to_fraction(conv.group(1)) in bp_nums):
                 continue
+            # `60 kJ/mol` or `2 hours` is realised by its value in the unit's coherent form (60000, 7200).
+            if _value_in_coherent_unit_present(prompt, m.end(), frac, bp_nums):
+                continue
             # Also ignore standalone index `0` in `A(0)` or `2-pool`
             if raw_num in ("0", "1", "2") and "(" in prompt[max(0, m.start() - 3):m.end() + 2]:
                 continue
@@ -422,19 +467,22 @@ def check_fidelity(
     # Check 5: Anti-gaming — uncovered testable clauses in Research mode
     if mode == "research":
         ls_outs = {a.output for a in blueprint.analyses if a.kind in ("min_satisfying", "max_satisfying")}
+        # A level may be written through a named constant (`h_final >= h_target`, h_target = 3.5): its value counts.
+        constant_values = {s.name: s.value_expr for s in blueprint.symbols if s.role == "constant" and s.value_expr.strip()}
         ls_thresholds = {
             _to_fraction(nm.group(0))
             for it in blueprint.intent_items
             if it.quantifier == "boundary_threshold" and it.role in ("HYPOTHESIS_CLAIM", "REQUESTED_QUANTITY")
             and any(re.search(rf"\b{re.escape(out)}\b", it.predicate_expr) for out in ls_outs)
-            for nm in _NUMBER.finditer(it.predicate_expr)
+            for nm in _NUMBER.finditer(" ".join([it.predicate_expr, *(constant_values.get(n, "") for n in _IDENT_RE.findall(it.predicate_expr))]))
         } - {None}
         for cl in testable_clauses:
             cl_nums = {_to_fraction(nm.group(0)) for nm in _NUMBER.finditer(cl.quote)} - {None}
             covered_ls = bool(ls_thresholds and (cl_nums & ls_thresholds))
             covered_regime = bool(cl_nums and guard_nums and cl_nums <= guard_nums)
             covered_event = _requested_quantity_covers(prompt, blueprint, cl, cl_nums)
-            if not (_span_overlaps_any(cl.start, cl.end, bound_hypothesis_spans) or covered_ls or covered_regime or covered_event):
+            covered_set = _equilibrium_domain_covers(prompt, blueprint, cl)
+            if not (_span_overlaps_any(cl.start, cl.end, bound_hypothesis_spans) or covered_ls or covered_regime or covered_event or covered_set):
                 diags.append(
                     DiagnosticItem(
                         error_code="E_GAMED_CLAIM_DEMOTION",
