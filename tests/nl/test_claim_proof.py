@@ -102,3 +102,62 @@ def test_an_existential_claim_that_holds_at_the_stated_point_is_proved_there(tmp
     certificate = state.meaningfulness_certificate
     assert certificate.quantifier == "EXISTS" and certificate.margin_lo > 0 and verify_claim_proof_certificate(certificate)
     assert "For some value" in state.report
+
+
+@pytest.mark.parametrize("wording,low,high", [
+    ("w = 0.4 per second +/- 50%", "0.2", "0.6"),
+    ("w = 0.4 per second, 50% higher or lower", "0.2", "0.6"),
+    ("w = 0.4 per second and it varies between 0.1 and 1", "0.1", "1"),
+    ("w = 0.4 per second, in the range 0.1 to 1", "0.1", "1"),
+    ("w = 0.4 per second, uncertain by a factor of 2", "0.2", "0.8"),
+])
+def test_a_range_the_request_states_is_never_proved_at_the_nominal_value_alone(wording: str, low: str, high: str, tmp_path: Path) -> None:
+    prompt, document = _rotation("for every w the final x_q is below 0.5", "x_q < 0.5", wording=wording)  # true at w = 0.4, false at the top of every range
+    document["symbols"][3].update(domain_low=low, domain_high=high)
+    state = _run(prompt, document, tmp_path)
+    assert state.status == "VERIFIED_FALSIFICATION", (state.status, state.reason_code)
+
+
+def test_a_range_in_another_sentence_that_no_axis_realizes_refuses_the_proof() -> None:
+    state = _state(blueprint=SimpleNamespace(research_prompt="A decay with k = 0.5 per day. The rate may be anywhere between 0.4 and 0.6 per day. Show P is below 10."))
+    state.ihcg.obligations = []
+    state.claim_evaluation = {**_PROVED, "domain": {}}
+    assert refusal_reason(state, {}).startswith("STATED_RANGE_NOT_COVERED")
+    state.claim_evaluation = {**_PROVED, "domain": {"k": [0.4, 0.6]}}
+    assert refusal_reason(state, {}) is None
+    state.blueprint = SimpleNamespace(research_prompt="A decay with k = 0.5 per day over 5 to 10 days. Show P is between 5 and 10.")
+    state.ihcg.obligations = [SimpleNamespace(expression="P >= 5 and P <= 10")]  # a range the claim states is the claim, not a domain
+    state.claim_evaluation = {**_PROVED, "domain": {}}
+    assert refusal_reason(state, {}) is None
+
+
+def test_a_proof_lists_an_assumed_initial_value_and_a_law_the_request_never_wrote(tmp_path: Path) -> None:
+    prompt, document = _rotation("the final x_q is below 0.5", "x_q < 0.5", ranged=False)
+    document["symbols"][1]["provenance"] = "assumed_default"
+    document["equations"][0]["provenance"] = "derived"
+    state = _run(prompt, document, tmp_path)
+    assert state.status == "PROVED_ON_DOMAIN", state.reason_code
+    conditions = " | ".join(state.meaningfulness_certificate.conditions)
+    assert "initial value x = 1" in conditions and "law d(x)/dt = w*y" in conditions
+
+
+def test_a_value_labelled_stated_that_the_request_never_wrote_is_a_condition() -> None:
+    from invar_agent.research.claim_proof import _axes
+    intent = {"symbols": [{"name": "k", "role": "parameter", "value_expr": "0.45", "provenance": "user_explicit"}]}
+    axes, conditions = _axes({"domain": {}}, intent, "A decay with k = 0.5 per day.")
+    assert [a.provenance for a in axes] == ["assumed"] and any("k = 0.45" in c for c in conditions)
+    axes, conditions = _axes({"domain": {}}, intent, "A decay with k = 0.45 per day.")
+    assert [a.provenance for a in axes] == ["stated"] and not conditions
+    axes, _ = _axes({"domain": {}}, {"symbols": [{**intent["symbols"][0], "value_expr": "0.05"}]}, "A decay at 5 percent per day.")
+    assert [a.provenance for a in axes] == ["stated"]
+
+
+def test_a_proof_certificate_is_bound_to_the_module_and_the_blueprint_it_was_proved_for(tmp_path: Path) -> None:
+    from invar_agent.research.epistemic import validate_certificate_artifacts
+    state = _run(*_rotation("the final x_q is below 0.5", "x_q < 0.5", ranged=False), tmp_path)
+    assert state.status == "PROVED_ON_DOMAIN", state.reason_code
+    raw = state.meaningfulness_certificate.model_dump(mode="json")
+    blueprint = state.blueprint.model_dump(mode="json")
+    assert validate_certificate_artifacts(raw, state.blueprint.unified_module_code, blueprint).epistemic_verdict == "PROVED_ON_DOMAIN"
+    with pytest.raises(ValueError, match="executable digest mismatch"):
+        validate_certificate_artifacts(raw, state.blueprint.unified_module_code + "\n# edited", blueprint)

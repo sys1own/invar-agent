@@ -699,6 +699,11 @@ def _stated_value_document(prompt_domain: tuple[str, str]):
     ("A reservoir gains 5000 per day and loses 8 percent of its volume per day; it starts at 20000. Show V stays below 70000.", ("0.05", "0.1"), False),
     ("A reservoir gains 5000 per day and loses between 5 and 10 percent per day; it starts at 20000. Show V stays below 70000.", ("0.05", "0.1"), True),
     ("A reservoir gains 5000 per day and loses 8 percent per day, for any loss rate in range; starts at 20000. Show V stays below 70000.", ("0", "1"), True),
+    # A number or a range word elsewhere in the request says nothing about the symbol the model gave an invented range.
+    ("A reservoir gains 5000 per day with a loss constant k of 0.08 per day. Note V(0) is the starting volume of 20000. Show V stays below 70000.", ("0", "1"), False),
+    ("A reservoir gains 5000 per day with a loss constant k of 0.08 per day, starting at 20000. Doses are 100% of the label. Show V stays below 70000.", ("0", "1"), False),
+    ("A reservoir gains 5000 per day with a loss constant k of 0.08 per day, starting at 20000. Show that for every time V stays below 70000.", ("0", "1"), False),
+    ("A reservoir gains 5000 per day with a loss constant k of 0.08 per day, which varies by site; starts at 20000. Show V stays below 70000.", ("0", "1"), True),
 ])
 def test_a_range_the_request_never_gave_is_not_the_domain_of_a_value_it_did(prompt, bounds, kept) -> None:
     from invar_agent.nl.normalize import normalize_blueprint
@@ -711,3 +716,29 @@ def test_a_range_the_request_never_gave_is_not_the_domain_of_a_value_it_did(prom
     out = normalize_blueprint(blueprint, user_prompt=prompt)
     k = next(s for s in out.blueprint.symbols if s.name == "k")
     assert bool(k.domain_low or k.domain_high) is kept
+
+
+def test_a_rate_written_with_its_sign_is_a_value_the_request_gave() -> None:
+    from invar_agent.nl.contracts import IntentBlueprint
+    from invar_agent.nl.normalize import normalize_blueprint
+    document = _stated_value_document(("0", "1"))
+    document["symbols"][2]["value_expr"] = "0.2"
+    document.setdefault("builder_overlay", {"calibration_targets": [], "dataset_bindings": [], "enabled": False, "input_ports": [],
+                                            "leaf_extensions": [], "leaf_outputs": [], "output_ports": [], "profiles": [],
+                                            "sweep_parameters": [], "target_languages": []})
+    prompt = "A sample decays as dP/dt = -0.2 P per day starting from P(0) = 100. Show that P is below 40 at day 5."
+    k = next(s for s in normalize_blueprint(IntentBlueprint.model_validate(document), user_prompt=prompt).blueprint.symbols if s.name == "k")
+    assert not (k.domain_low or k.domain_high)  # [0, 1] is the model's own range: 100 / 100 and P(0) are not bounds the request gave
+
+
+def test_an_initial_value_written_as_a_name_of_its_own_is_declared_with_the_state_value() -> None:
+    from invar_agent.nl.contracts import IntentBlueprint
+    from invar_agent.nl.normalize import normalize_blueprint
+    document = _stated_value_document(("", ""))
+    document["functionals"] = [dict(id="V_ratio", op="final", target="V/V0", window_low="", window_high="")]
+    document.setdefault("builder_overlay", {"calibration_targets": [], "dataset_bindings": [], "enabled": False, "input_ports": [],
+                                            "leaf_extensions": [], "leaf_outputs": [], "output_ports": [], "profiles": [],
+                                            "sweep_parameters": [], "target_languages": []})
+    out = normalize_blueprint(IntentBlueprint.model_validate(document), user_prompt="A reservoir gains 5000 per day, starts at 20000. What fraction remains?")
+    v0 = next(s for s in out.blueprint.symbols if s.name == "V0")
+    assert v0.role == "constant" and v0.value_expr == "20000" and "declared_initial_value:V0" in out.ledger_notes

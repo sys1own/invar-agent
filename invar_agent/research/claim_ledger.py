@@ -170,6 +170,54 @@ def _is_window(text: str, end: int, dim: Any, clock_dims: set) -> bool:
     return any(unit) and unit != dim and unit in clock_dims | {_TIME_DIM}
 
 
+_SENTENCE_TAIL_RE = re.compile(r"[^.;?!\n]*(?:\.\d[^.;?!\n]*)*")
+_SPREAD_PM_RE = re.compile(rf"(?:\+\s*/\s*-|\+-|±|plus\s+or\s+minus)\s*({_NUM_RE})\s*(%|percent)?", re.I)
+_SPREAD_PCT_RE = re.compile(rf"({_NUM_RE})\s*(?:%|percent)\s*(?:higher|lower|more|less|up|down|above|below|either\s+way)", re.I)
+_SPREAD_FACTOR_RE = re.compile(rf"factor\s+of\s+({_NUM_RE})", re.I)
+_SPREAD_PAIR_RE = re.compile(
+    rf"(?:\[\s*({_NUM_RE})\s*,\s*({_NUM_RE})\s*\]|(?:between\s+)?({_NUM_RE})\s+(?:and|to)\s+({_NUM_RE}))", re.I)
+_SPREAD_CUE_RE = re.compile(r"\b(?:vari(?:es|ed)|vary|rang(?:es|ing|e)|anywhere|somewhere|between|uncertain|spans?|lies|stays|within)\b", re.I)
+
+
+def _stated_spreads(text: str) -> dict[str, tuple[float, float]]:
+    """A value written with a spread in the same sentence (`k = 0.5 +/- 20%`, `k = 0.5 ... ranges over [0.1, 0.9]`, `k = 0.5,
+    uncertain by a factor of 5`) is an interval, not a pin. The nominal value must lie inside a stated pair, which keeps
+    a time span ("over 5 to 10 days") from being read as the range of a parameter."""
+    found: dict[str, tuple[float, float]] = {}
+    assigns = list(_PINNED_ASSIGN_RE.finditer(text))
+    for index, match in enumerate(assigns):
+        name = match.group(1)
+        try:
+            value = float(match.group(2))
+        except ValueError:
+            continue
+        # The spread belongs to the nearest assignment before it, so the clause ends where the next assignment starts.
+        stop = assigns[index + 1].start() if index + 1 < len(assigns) else len(text)
+        tail = _SENTENCE_TAIL_RE.match(text, match.end()).group(0)[:max(0, stop - match.end())]
+        bounds: tuple[float, float] | None = None
+        pm = _SPREAD_PM_RE.search(tail)
+        pct = _SPREAD_PCT_RE.search(tail)
+        factor = _SPREAD_FACTOR_RE.search(tail)
+        if pm:
+            half = float(pm.group(1)) * (abs(value) / 100.0 if pm.group(2) else 1.0)
+            bounds = (value - half, value + half)
+        elif pct:
+            half = abs(value) * float(pct.group(1)) / 100.0
+            bounds = (value - half, value + half)
+        elif factor and float(factor.group(1)) > 1.0:
+            f = float(factor.group(1))
+            bounds = (min(value / f, value * f), max(value / f, value * f))
+        elif _SPREAD_CUE_RE.search(tail):
+            for pair in _SPREAD_PAIR_RE.finditer(tail):
+                lo, hi = (float(x) for x in ((pair.group(1), pair.group(2)) if pair.group(1) else (pair.group(3), pair.group(4))))
+                if lo < hi and lo <= value <= hi:
+                    bounds = (lo, hi)
+                    break
+        if bounds and bounds[0] < bounds[1]:
+            found.setdefault(name, bounds)
+    return found
+
+
 def extract_claim_ledger(prompt: str, symbols: Iterable[Any] = ()) -> ClaimLedger:
     """Deterministically extract span-anchored literals, intervals, comparators, and SI durations.
 
@@ -195,6 +243,9 @@ def extract_claim_ledger(prompt: str, symbols: Iterable[Any] = ()) -> ClaimLedge
             continue
         if math.isfinite(lo) and math.isfinite(hi) and lo < hi:
             ledger.intervals.setdefault(name, (lo, hi))
+
+    for name, bounds in _stated_spreads(text).items():
+        ledger.intervals.setdefault(name, bounds)
 
     for m in _CHAINED_RANGE_RE.finditer(text):
         lo, hi = float(m[1]), float(m[5])

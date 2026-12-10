@@ -270,6 +270,26 @@ def compute_claim_lock(blueprint: IntentBlueprint) -> str:
     return domain_commit_raw(DOMAIN_CLAIM_LOCK, canon.encode("utf-8"))
 
 
+_UNIVERSAL_CUE = re.compile(r"\bfor\s+(?:every|all|each|any)\b|\bwhatever\b|\bregardless\b|\bno\s+matter\b", re.I)
+_EXISTENTIAL_CUE = re.compile(r"\bfor\s+some\b|\bthere\s+(?:exists?|is|are)\b|\bat\s+least\s+one\b|\bis\s+there\b|\bdoes\s+there\b", re.I)
+
+
+def _quantifier_conflict(prompt: str, quote: str, quantifier: str) -> str:
+    """The sentence of a claim says "for every" or "for some" and the model's quantifier says the opposite, or ''."""
+    start = prompt.find(quote)
+    if start < 0 or quantifier not in ("forall_domain", "exists_domain"):
+        return ""
+    left = max((m.end() for m in re.finditer(r"(?<!\d)[.;?!\n]|[.;?!](?!\d)", prompt[:start])), default=0)
+    right = re.search(r"(?<!\d)[.;?!\n]|[.;?!](?!\d)", prompt[start + len(quote):])
+    sentence = prompt[left:start + len(quote) + (right.start() if right else len(prompt))]
+    universal, existential = bool(_UNIVERSAL_CUE.search(sentence)), bool(_EXISTENTIAL_CUE.search(sentence))
+    if universal and not existential and quantifier == "exists_domain":
+        return f"The sentence {sentence.strip()!r} claims the result for every value, but quantifier is exists_domain (a single witness)."
+    if existential and not universal and quantifier == "forall_domain":
+        return f"The sentence {sentence.strip()!r} claims the result for some value, but quantifier is forall_domain (every value)."
+    return ""
+
+
 def check_fidelity(
     blueprint: IntentBlueprint,
     *,
@@ -324,6 +344,20 @@ def check_fidelity(
                         offending_id=item.id,
                         math_explanation=f"Hypothesis claim {item.id!r} source_quote is not a verbatim substring of the user prompt.",
                         valid_options=[],
+                    )
+                )
+                updated_items.append(item)
+                continue
+
+            conflict = _quantifier_conflict(prompt, quote, item.quantifier)
+            if conflict:
+                diags.append(
+                    DiagnosticItem(
+                        error_code="E_PREDICATE_DRIFT",
+                        offending_collection="intent_items",
+                        offending_id=item.id,
+                        math_explanation=conflict,
+                        valid_options=["forall_domain", "exists_domain"],
                     )
                 )
                 updated_items.append(item)

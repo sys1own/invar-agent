@@ -165,6 +165,15 @@ _RANGE_WORDS = re.compile(
     r"bounds?|bounded|interval|worst|best|optimi[sz]e)\b", re.IGNORECASE)
 
 
+def _written_numbers(text: str) -> set[float]:
+    """The numbers a passage states as values: an index such as `P(0)` is a label, and a number is also its fraction only as a percentage."""
+    text = re.sub(r"[A-Za-z_]\w*\(\s*[-+]?\d+\s*\)", " ", text)
+    number = r"(?<![A-Za-z_\d.])[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
+    found = {float(m.group(1)) for m in re.finditer(rf"({number})", text)}
+    found |= {float(m.group(1)) / 100.0 for m in re.finditer(rf"({number})\s*(?:%|percent)", text)}
+    return found | {abs(n) for n in found}  # `dP/dt = -0.2 P` states the rate 0.2
+
+
 def _number_in(text: str, numbers: set[float]) -> bool:
     """Whether a bound the model wrote is a number the request gave (or its percent form)."""
     try:
@@ -243,6 +252,20 @@ def normalize_blueprint(
     assumptions = list(blueprint.assumptions_ledger)
     existing_asm_ids = {a.id for a in assumptions}
 
+    # An initial value written as a name of its own (`P0`, `P_0`, `P_init`) in an expression is the state's starting value:
+    # declare it with that value rather than leave a symbol no equation defines.
+    declared_early = {s.name for s in symbols}
+    scanned = [e.rhs for e in equations] + [f.target for f in blueprint.functionals] + [i.predicate_expr for i in blueprint.intent_items]
+    used_names = {n for text in scanned for n in _IDENT_SCAN_RE.findall(text)}
+    for state in [s for s in symbols if s.role == "state" and s.value_expr.strip()]:
+        for alias in sorted(used_names - declared_early):
+            if re.fullmatch(rf"{re.escape(state.name)}_?(?:0|init|initial|start)", alias):
+                symbols.append(IntentSymbol(
+                    name=alias, role="constant", unit=state.unit, value_expr=state.value_expr, domain_low="", domain_high="",
+                    positivity=state.positivity, discrete_values=[], provenance=state.provenance,
+                    description=f"Initial value of {state.name}"))
+                declared_early.add(alias)
+                ledger_notes.append(f"declared_initial_value:{alias}")
     # 2. Constant auto-binding (Section 5.1: ONLY unambiguous NL_AUTOBIND_CONSTANTS)
     declared_names = {s.name for s in symbols}
     referenced_names: set[str] = set()
@@ -1320,9 +1343,7 @@ def normalize_blueprint(
             pinned[found.group(1)] = float(found.group(2))
     # A request that gives a value and says nothing of ranges or sweeps has no domain for it: bounds the model adds that
     # appear nowhere in the request are its own, and a claim over them is refuted where nobody asked.
-    sweeps = _RANGE_WORDS.search(user_prompt or "") is not None
-    prompt_numbers = {float(n) for n in re.findall(r"(?<![A-Za-z_\d.])[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", user_prompt or "")}
-    prompt_numbers |= {n / 100 for n in prompt_numbers}
+    sentences = [x for x in re.split(r"(?<!\d)[.;?!"+chr(10)+r"]|[.;?!](?!\d)", user_prompt or "") if x.strip()]
     named = {name for item in new_items if item.role in ("OPERATING_DOMAIN", "SIMULATION_CONFIG")
              for name in re.findall(r"[A-Za-z_]\w*", item.predicate_expr)}
     for index, s in enumerate(symbols):
@@ -1332,6 +1353,11 @@ def normalize_blueprint(
             continue
         if s.role not in ("parameter", "constant") or not (s.domain_low.strip() or s.domain_high.strip()):
             continue
+        # Only what the request says about this symbol counts: a range word or a number elsewhere in the request
+        # (`P(0)`, `100%`, "each dose") says nothing about the bounds the model chose for it.
+        about = [x for x in sentences if re.search(rf"(?<![A-Za-z_\d]){re.escape(s.name)}(?![A-Za-z_\d])", x)] or sentences
+        sweeps = any(_RANGE_WORDS.search(x) for x in about)
+        prompt_numbers = _written_numbers(" ".join(about))
         invented = (not sweeps and s.provenance == "user_explicit" and s.name not in named and _number_in(s.value_expr, prompt_numbers)
                     and not any(_number_in(b, prompt_numbers) for b in (s.domain_low, s.domain_high)))
         if pinned.get(s.name) == value or invented:

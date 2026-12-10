@@ -342,3 +342,18 @@ def test_a_true_end_value_claim_is_not_falsified_by_the_peak_over_time(tmp_path:
     state = asyncio.run(go())
     print(state.status, state.reason_code)
     assert state.status != "VERIFIED_FALSIFICATION", state.report
+
+
+@pytest.mark.parametrize("sentence", [
+    "Check that p two minutes in is below 0.4.",
+    "Check that p midway through the run is below 0.4.",
+    "Check that p is below 0.4 halfway.",
+])
+def test_a_point_time_written_as_a_position_in_the_run_is_not_the_end_value(sentence: str) -> None:
+    assert _CODE in _codes(sentence, scope="at_end")
+
+
+@pytest.mark.parametrize("op, window, flagged", [("max", ("", ""), True), ("max", ("0", "8"), True), ("max", ("2", "8"), False)])
+def test_a_start_time_the_sentence_gives_is_a_window_the_quantity_must_honour(op: str, window: tuple[str, str], flagged: bool) -> None:
+    codes = _codes("Check that the largest p from minute 2 onward is below 0.4.", op=op, window=window, scope="always")
+    assert (_CODE in codes) is flagged, codes

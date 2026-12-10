@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import math
+
+import pytest
 from pathlib import Path
 
 from invar_agent.research.claims import verify_claim_proof_certificate
@@ -74,3 +76,18 @@ def test_a_true_pinned_claim_is_proved_without_being_called_a_discovery(tmp_path
     assert certificate.epistemic_verdict.value == "PROVED_ON_DOMAIN" and verify_claim_proof_certificate(certificate)
     assert certificate.margin_lo <= 0.5 - math.cos(3.6) <= certificate.margin_hi + 1e-12
     assert "Claim Proved on the Stated Domain" in state.report and "makes no claim of novelty or of a mechanism" in state.report
+
+
+@pytest.mark.parametrize("statement, quantifier, flagged", [
+    ("for every w the final x_q is below 1.5", "exists_domain", True),
+    ("for some w the final x_q is below 0.5", "forall_domain", True),
+    ("for every w the final x_q is below 1.5", "forall_domain", False),
+    ("for some w the final x_q is below 0.5", "exists_domain", False),
+    ("the final x_q is below 1.5", "forall_domain", False),
+])
+def test_the_quantifier_must_say_what_the_quoted_sentence_says(statement: str, quantifier: str, flagged: bool) -> None:
+    from invar_agent.nl import compile_blueprint
+    prompt, document = _rotation(statement, "x_q < 1.5")
+    document["intent_items"][0]["quantifier"] = quantifier
+    codes = [d.error_code for d in compile_blueprint(document, mode="research", user_prompt=prompt).diagnostics]
+    assert ("E_PREDICATE_DRIFT" in codes) is flagged, codes

@@ -22,7 +22,7 @@ _UNIT = r"(?:milliseconds?|ms|seconds?|secs?|s|minutes?|mins?|hours?|hrs?|h|days
 
 def _time(i: int = 0) -> str:
     """A time: `t = 3`, `day 10`, `6 hours`, `the full 6 h`. Valid only with a marker (k) or a unit (u)."""
-    return (rf"(?:the\s+(?:full\s+|whole\s+|entire\s+)?|exactly\s+)?(?P<k{i}>(?:t|time)\s*=\s*|(?:time|day|hour|week|month|year|step)\s+)?"
+    return (rf"(?:the\s+(?:full\s+|whole\s+|entire\s+)?|exactly\s+)?(?P<k{i}>(?:t|time)\s*=\s*|(?:time|day|hour|minute|second|week|month|year|step)\s+)?"
             rf"(?<![\w.])(?P<v{i}>{_NUM})(?:[\s-]*(?P<u{i}>{_UNIT}))?")
 
 
@@ -43,6 +43,8 @@ _PHRASES: tuple[tuple[str, str], ...] = (
             r"|\bends?\s+(?:up|at|below|above|under|over|with)\b|\bsteady[- ]state\b|\blong[- ]run\b|\bat\s+equilibrium\b"),
     ("at", rf"\b(?P<w>after|beyond|at|on)\s+{_time()}"),
     ("at", rf"{_time()}[\s-]+(?:later|mark|value|level|reading|after)\b"),
+    ("at", rf"{_time()}[\s-]+in\b(?!\s+(?:the|a|an|each|every)\b)"),  # "two seconds in"
+    ("mid", r"\b(?:midway|half-?way|mid-?(?:run|simulation|course)|(?:at\s+)?the\s+(?:midpoint|middle)\s+of\s+the\s+(?:run|simulation|horizon)|at\s+the\s+midpoint)\b"),
 )
 _EVERY_TIME = r"(?:for|at)\s+(?:all|every|each)\s+(?:t|times?|instants?|moments?)"
 _STRONG = re.compile(rf"\b(?:throughout|during|ever|eventually|sometimes?|at\s+least\s+once|all\s+along|{_EVERY_TIME}"
@@ -140,6 +142,9 @@ def _read(text: str, model: _Model) -> _Reading:
                 out.deadlines.append(model.hi if kind == "byend" else model.time(m, 0))
             elif kind == "end":
                 out.points.append((model.hi, False))
+            elif kind == "mid":
+                if model.lo is not None and model.hi is not None:
+                    out.points.append(((model.lo + model.hi) / 2.0, False))
             elif (value := model.time(m, 0)) != model.lo:  # a value at the start is a definition
                 out.points.append((value, (groups.get("w") or "").lower() in ("after", "beyond")))
             return " " * len(m[0])
@@ -238,11 +243,24 @@ def _quantities(item: IntentClaim, model: _Model, functionals: dict[str, IntentF
                 yield _Quantity(fn.id, "value" if fn.op in ("final", "point") else fn.op, lo, hi, direction)
 
 
+_WINDOW_START = re.compile(
+    r"\b(?:from|after|since|beyond|following)\s+(?:(?:minute|day|hour|second|week|month|year|t|time)s?\s*=?\s*)?(\d+(?:\.\d+)?)"
+    rf"(?:\s*{_UNIT}|\s+onwards?\b|\s+on\b)", re.I)
+
+
+def _starts_a_window(text: str, model: _Model) -> bool:
+    """Whether the sentence names a start time inside the run ("from minute 2 onward") that the quantity does not honour."""
+    return any(not _same(float(m.group(1)), model.lo) and not _same(float(m.group(1)), model.hi)
+               for m in _WINDOW_START.finditer(text))
+
+
 def _window_fits(q: _Quantity, windows: list, text: str, model: _Model) -> bool:
     def full(a: float | None, b: float | None) -> bool:
         return _same(a, model.lo) and _same(b, model.hi)
     if windows:
         return any(full(a, b) if full(q.lo, q.hi) else _same(q.lo, a) and _same(q.hi, b) for a, b in windows)
+    if full(q.lo, q.hi) and _starts_a_window(text, model):
+        return False  # the sentence limits the claim to a part of the run that the model's full-run quantity does not
     written = {_number(x) for x in _NUMBER.findall(text)}
     return all(v in written for v, edge in ((q.lo, model.lo), (q.hi, model.hi)) if not _same(v, edge))
 

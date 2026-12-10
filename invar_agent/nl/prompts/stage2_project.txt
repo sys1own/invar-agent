@@ -112,3 +112,11 @@ STOCHASTIC MODELS
   min_satisfying or max_satisfying, parameter set to the swept parameter and output to a functional
   or observable id; state the bound as an intent item with quantifier boundary_threshold. Never
   encode "min" or "argmin" in a predicate.
+- The swept parameter of such a search is a declared parameter with a finite domain_low < domain_high. When the
+  request states no range for it, declare a wide range that surely contains the answer, with provenance
+  assumed_default and an assumption entry that names the range; never leave the parameter without a range.
+- A question that asks for a quantity ("what is the probability that ...?", "what is the expected value?") is a
+  REQUESTED_QUANTITY, never a HYPOTHESIS_CLAIM, and the quantity is a functional (mean(f), prob(predicate), a
+  reduction), never a symbol without a defining equation.
+- comb, binom, factorial and sum notation such as sum_{k=a}^{b} are not in the expression grammar. A binomial or
+  other discrete probability is simulated as an ensemble statistic (prob(predicate)) or written as explicit terms.

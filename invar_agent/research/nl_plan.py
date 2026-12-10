@@ -53,7 +53,7 @@ def _smt_refusal_outcome(
     }
 
 
-async def plan_with_nl_frontend(
+async def _plan_once(
     question: str,
     *,
     nl_caller: NLCaller,
@@ -205,3 +205,76 @@ async def plan_with_nl_frontend(
         }])
 
     return finalized
+
+
+MAX_FORMALIZATIONS = 3
+# A failure the request itself causes does not improve on a fresh formalization.
+_NOT_RESTARTABLE_CODES = frozenset({"RESOLUTION_UNRESOLVED", "TAUTOLOGICAL_TARGET"})
+_RESTARTABLE_TYPES = frozenset({"NLFrontendUnresolvedError", "NLPreflightFailedError"})
+
+
+def _restartable(attempts: Any) -> bool:
+    for item in attempts:
+        if item.get("error_type") not in _RESTARTABLE_TYPES:
+            return False
+        codes = {str(d.get("code") or d.get("error_code") or "") for d in item.get("diagnostics") or []}
+        if codes & _NOT_RESTARTABLE_CODES or any(c in str(item.get("error", "")) for c in _NOT_RESTARTABLE_CODES):
+            return False
+    return bool(attempts)
+
+
+_NL = chr(10)
+
+
+def _restart_note(attempts: Any, number: int, total: int) -> str:
+    reasons = "; ".join(str(item.get("error", ""))[:240] for item in list(attempts)[:2])
+    return (f"Independent attempt {number} of {total}. The previous formalization of this request did not compile: {reasons}" + _NL
+            + "Write a fresh formalization rather than patching the old one: declare every symbol the equations use, give every "
+            "searched parameter its bracket from the request, state a question as a requested quantity, and use only supported syntax.")
+
+
+async def plan_with_nl_frontend(
+    question: str,
+    *,
+    nl_caller: NLCaller,
+    literature: str = "",
+    extra_context: str = "",
+    progress_cb: Optional[Callable[[str, dict[str, Any]], Any]] = None,
+    assume_feasible: bool = False,
+    parse_blueprint_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    max_formalizations: int = MAX_FORMALIZATIONS,
+) -> dict[str, Any]:
+    """`_plan_once`, restarted from the original request when the front end could not compile a formalization.
+
+    Every formalization passes the same sealed gates, so a restart adds chances and never relaxes a check. The first
+    failure is not repaired again: a second draft is independent, informed only by what failed."""
+    note = ""
+    for number in range(1, max(1, max_formalizations) + 1):
+        try:
+            result = await _plan_once(
+                question, nl_caller=nl_caller, literature=literature,
+                extra_context=(extra_context + _NL + _NL + note).strip(),
+                progress_cb=progress_cb, assume_feasible=assume_feasible, parse_blueprint_fn=parse_blueprint_fn)
+        except FormalizationError as exc:
+            attempts = exc.validation_attempts
+            if number >= max_formalizations or not _restartable(attempts):
+                if number == 1:
+                    raise
+                for item in attempts:
+                    item["formalizations"] = number
+                    item["error"] = f"{item['error']} (after {number} independent formalizations)"
+                raise FormalizationError(attempts) from exc
+            note = _restart_note(attempts, number + 1, max_formalizations)
+            if progress_cb is not None:
+                try:
+                    res = progress_cb("nl_restart", {"stage": "PLAN", "formalization": number + 1, "of": max_formalizations})
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    pass
+            continue
+        report = result.get("nl_report") if isinstance(result, dict) else None
+        if isinstance(report, dict):
+            report["formalizations"] = number
+        return result
+    raise AssertionError("unreachable")

@@ -146,6 +146,28 @@ def _classify_unresolved_reason(diagnostics: tuple[DiagnosticItem, ...]) -> Inco
     return InconclusiveReasonCode.NL_FRONTEND_UNRESOLVED
 
 
+_NEEDS_BRACKET = re.compile(r"requires parameter '([^']+)' with domain_low < domain_high")
+_UNKNOWN_UNIT = re.compile(r"Unknown unit symbol '([^']+)'")
+
+
+def _missing_item_questions(diagnostics: tuple[DiagnosticItem, ...]) -> tuple[str, ...]:
+    """Questions for diagnostics that name a value the request never supplied; empty unless every diagnostic is such a one.
+
+    A search without a range to search and a unit the registry does not know are gaps in the request or the registry,
+    not mistakes the model can repair by rewriting, so the user is asked rather than shown a compiler error."""
+    questions: list[str] = []
+    for d in diagnostics:
+        bracket = _NEEDS_BRACKET.search(d.math_explanation) if d.error_code == "E_UNDERDETERMINED_SYSTEM" else None
+        unit = _UNKNOWN_UNIT.search(d.math_explanation) if d.error_code == "E_UNIT_UNKNOWN" else None
+        if bracket:
+            questions.append(f"Over what range of {bracket.group(1)} should the search run? Give a lower and an upper value.")
+        elif unit:
+            questions.append(f"The unit '{unit.group(1)}' is not one I know. Which quantity does it measure, and what is it in SI units?")
+        else:
+            return ()
+    return tuple(dict.fromkeys(questions))[:3]
+
+
 def _asks_for_user_data(blueprint: IntentBlueprint, questions: list[str]) -> bool:
     """True when a question names a quantity the user referred to but never gave a number for."""
     missing = {
@@ -430,6 +452,22 @@ async def run_frontend(
                     compile_repair_count=compile_repair_count,
                     early_verdict="NEEDS_CLARIFICATION",
                     clarification_questions=own_questions,
+                    diagnostics=cres.diagnostics,
+                    advisories=cres.advisories,
+                    claim_drift_log=tuple(drift_log),
+                    stage1_markdown=derivation,
+                    tier_used=tier_used,
+                    recovery_steps=tuple(recovery_steps),
+                )
+            asks = _missing_item_questions(cres.diagnostics)
+            if asks:
+                return FrontendResult(
+                    ok=True,
+                    mode=mode,
+                    compile_result=cres,
+                    compile_repair_count=compile_repair_count,
+                    early_verdict="NEEDS_CLARIFICATION",
+                    clarification_questions=asks,
                     diagnostics=cres.diagnostics,
                     advisories=cres.advisories,
                     claim_drift_log=tuple(drift_log),

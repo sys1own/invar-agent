@@ -116,6 +116,14 @@ def parse_run_certificate(raw):
 
 def validate_certificate_artifacts(raw, module_code, blueprint):
     certificate = parse_run_certificate(raw)
+    from .claims import ClaimProofCertificate
+    if isinstance(certificate, ClaimProofCertificate):
+        from .accretion import code_hash
+        if code_hash(module_code) != certificate.uast_digest: raise ValueError("certificate executable digest mismatch")
+        from ..schemas.research import ResearchBlueprint
+        graph = compile_blueprint_ihcg(ResearchBlueprint.model_validate(blueprint), stage=1)
+        if graph is None or graph.h_ihcg != certificate.ihcg_digest: raise ValueError("certificate IHCG source binding mismatch")
+        return certificate
     if not isinstance(certificate, m.MeaningfulnessCertificate): return certificate
     from .accretion import code_hash
     if code_hash(module_code) != certificate.uast_digest: raise ValueError("certificate executable digest mismatch")
