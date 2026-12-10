@@ -1296,6 +1296,22 @@ def normalize_blueprint(
             ledger_notes.append(f"dropped_dangling_assumption:{a.id}")
     assumptions = live_assumptions
 
+    # A value the request pins (`k == 0.08`) is the whole domain of that parameter: a range the model wrote beside it
+    # would let a claim over the domain be refuted at values nobody asked about.
+    pinned: dict[str, float] = {}
+    for item in new_items:
+        found = re.fullmatch(r"\s*([A-Za-z_]\w*)\s*==?\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*", item.predicate_expr)
+        if item.role == "OPERATING_DOMAIN" and item.provenance == "user_explicit" and found:
+            pinned[found.group(1)] = float(found.group(2))
+    for index, s in enumerate(symbols):
+        try:
+            value = float(s.value_expr)
+        except ValueError:
+            continue
+        if (s.role in ("parameter", "constant") and pinned.get(s.name) == value and (s.domain_low.strip() or s.domain_high.strip())):
+            symbols[index] = s.model_copy(update={"domain_low": "", "domain_high": ""})
+            ledger_notes.append(f"domain_pinned_by_request:{s.name}")
+
     updated = blueprint.model_copy(
         update={
             "question_kind": question_kind_out,

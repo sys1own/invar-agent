@@ -661,3 +661,21 @@ def test_the_symbol_an_equation_is_solved_for_is_an_unknown_not_an_input() -> No
     assert [(s.role, s.value_expr) for s in invented.blueprint.symbols if s.name == "a"] == [("auxiliary", "")]
     stated = compile_blueprint(model("parameter", "0"), mode="research", user_prompt="a starts at 0. At what angle does sin(2 a) equal 0.5?")
     assert any(d.offending_id == "eq_a" and d.error_code == "E_CONTRACT_VIOLATION" for d in stated.diagnostics), stated.diagnostics
+
+
+def test_a_value_the_request_pins_is_the_whole_domain_of_the_parameter() -> None:
+    prompt = "A tank starts at 20 and loses 8 percent of its volume per day. Show that the volume stays below 25."
+    def model(rate):
+        return doc(
+            "UNIVERSAL", "ENGINEERING_CTRL", "Draining tank.",
+            [sym("t", "independent", "d", "0", "0", "30"), sym("V", "state", "1", "20"), rate],
+            [eq("eq_V", "ode", "d(V)/dt", "-k * V")],
+            items=[claim("c1", "HYPOTHESIS_CLAIM", "V_max < 25", "the volume stays below 25", "forall_domain", "none", "1"),
+                   claim("o1", "OPERATING_DOMAIN", "k == 0.08", "loses 8 percent of its volume per day")],
+            functionals=[dict(id="V_max", op="max", target="V", window_low="", window_high="")], ledger=[], indep="t", lo="0", hi="30")
+    widened = compile_blueprint(model(sym("k", "parameter", "1/d", "0.08", "0", "1")), mode="research", user_prompt=prompt)
+    assert widened.ok, widened.diagnostics
+    k = next(s for s in widened.blueprint.symbols if s.name == "k")
+    assert (k.domain_low, k.domain_high) == ("", "")
+    ranged = compile_blueprint(model(sym("k", "parameter", "1/d", "0.05", "0", "1")), mode="research", user_prompt=prompt)
+    assert next(s for s in ranged.blueprint.symbols if s.name == "k").domain_high == "1"  # a different value is not a pin

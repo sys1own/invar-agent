@@ -266,3 +266,26 @@ def test_ensemble_statistics_of_a_stochastic_model_are_estimates_with_error_boun
     assert found["E_S"].lo <= exact_mean <= found["E_S"].hi and found["E_S"].epsilon_total > 0
     assert found["P_low"].lo <= exact_prob <= found["P_low"].hi and 0.0 <= found["P_low"].lo
     assert "not bounded" in found["E_S"].expression
+
+
+def test_an_event_that_already_holds_at_the_start_is_not_reported_as_a_time_of_zero(tmp_path: Path) -> None:
+    prompt = _PREAMBLE + "Report when z equals 6."
+    document = _document(
+        [claim("q1", "REQUESTED_QUANTITY", "t_hit", "when z equals 6")], [_functional("t_hit", "first_time", "z == 6")],
+    )
+    state = _run(prompt, document, tmp_path)
+    assert state.status == "INCONCLUSIVE_UNVERIFIED" and state.reason_code == "EVENT_HOLDS_AT_START"
+
+
+def test_a_recurrence_that_never_uses_the_step_is_run_for_exactly_its_horizon(tmp_path: Path) -> None:
+    prompt = "A symmetric random walk takes 200 steps of plus or minus one. What is the probability that the final position lies between -10 and 10?"
+    document = doc(
+        "COMPUTE", "ECON_COMPLEX", "Random walk.",
+        [sym("n", "independent", "1", "0", "0", "200"), sym("S", "state", "1", "0")],
+        [eq("eq_S", "discrete_recurrence", "S[n+1]", "S[n] + 2 * step(0.5 - rand_uniform01(seed, n)) - 1")],
+        items=[claim("q1", "REQUESTED_QUANTITY", "P_in", "probability that the final position lies between -10 and 10")],
+        functionals=[_functional("P_in", "final", "prob(abs(S) <= 10)")], ledger=[], indep="n", lo="0", hi="200",
+    )
+    state = _run(prompt, document, tmp_path)
+    (found,) = state.meaningfulness_certificate.quantities
+    assert found.lo <= 0.5633 <= found.hi  # P(|S_200| <= 10) for a simple random walk; 256 steps would give about 0.47

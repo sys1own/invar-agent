@@ -341,6 +341,9 @@ def _query_quantities(runner: _TraceRunner, sci: Mapping[str, Any], queries: lis
                 raise
             audits[query["output"]] = {**proof.audit(), "unreported": exc.code}
             continue
+        if query["op"] == "first_time" and not str(query.get("t_start") or "").strip() and value <= runner.t0 + 1e-12:
+            # "The first time it is true" is no answer when it is true at the start; a cycle is asked for as a period.
+            raise QueryEvaluationError("EVENT_HOLDS_AT_START", f"{query['body']!r} already holds at the initial time, so its first time is the start")
         out.append(ComputedQuantity(
             name=query["output"], expression=f"{query['op']}({query['body']})", unit=units.get(query["output"], "1"),
             value=value, lo=lo, hi=hi, epsilon_total=max(value - lo, hi - value), method=method,
