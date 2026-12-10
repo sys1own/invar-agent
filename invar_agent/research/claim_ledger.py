@@ -17,7 +17,10 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+from invar_agent.ir.units import parse_unit
 
 
 TIME_UNIT_TO_SECONDS: Dict[str, float] = {
@@ -102,6 +105,13 @@ _PROSE_INTERVAL_RE = re.compile(
     rf"from\s+({_NUM_RE})\s+to\s+({_NUM_RE}))\b"
 )
 
+# The unit written after a range, compound ones included (`m/s`, `m per s`, `mol m^-3`).
+_UNIT_ATOM = r"[A-Za-z°µμ]+(?:\^?-?\d+|⁻?[¹²³])?"
+_TRAILING_UNIT_RE = re.compile(
+    rf"[ \t]*({_UNIT_ATOM}(?:(?:\s*[/*·]\s*|\s+per\s+){_UNIT_ATOM}|\s+[A-Za-z]+\^-\d+)*)"
+)
+_TIME_DIM = parse_unit("s").dim
+
 _CHAINED_RANGE_RE = re.compile(rf"({_NUM_RE})\s*(<=|<)\s*([A-Za-z][A-Za-z0-9_]{{0,24}})\s*(<=|<)\s*({_NUM_RE})")
 
 _PINNED_ASSIGN_RE = re.compile(
@@ -148,8 +158,25 @@ def _convert_rate_or_unit(value: float, rate_unit: Optional[str], unit: Optional
     return (value, unit or "")
 
 
-def extract_claim_ledger(prompt: str) -> ClaimLedger:
-    """Deterministically extract span-anchored literals, intervals, comparators, and SI durations."""
+def _is_window(text: str, end: int, dim: Any, clock_dims: set) -> bool:
+    """A range of a `dim` quantity written in a duration or independent-variable unit says where to look."""
+    match = _TRAILING_UNIT_RE.match(text, end)
+    if dim is None or not match or match[1].split()[0] in ("am", "as"):  # words that also spell attounits
+        return False
+    try:
+        unit = parse_unit(match[1]).dim
+    except (ValueError, ArithmeticError):
+        return False
+    return any(unit) and unit != dim and unit in clock_dims | {_TIME_DIM}
+
+
+def extract_claim_ledger(prompt: str, symbols: Iterable[Any] = ()) -> ClaimLedger:
+    """Deterministically extract span-anchored literals, intervals, comparators, and SI durations.
+
+    `symbols` are the model's declarations; without them no prose range can be told from a window.
+    """
+    declared = {s.name: (tuple(Fraction(n, d) for n, d in s.dimension.exponents), s.role) for s in symbols}
+    clock_dims = {dim for dim, role in declared.values() if role == "INDEPENDENT_VAR"}
     text = str(prompt or "")
     ledger = ClaimLedger(prompt=text)
 
@@ -164,6 +191,8 @@ def extract_claim_ledger(prompt: str) -> ClaimLedger:
     for match in _PROSE_INTERVAL_RE.finditer(text):
         name, lower, upper, from_value, to_value = match.groups()
         lo, hi = float(lower or from_value), float(upper or to_value)
+        if _is_window(text, match.end(), declared.get(name, (None,))[0], clock_dims):
+            continue
         if math.isfinite(lo) and math.isfinite(hi) and lo < hi:
             ledger.intervals.setdefault(name, (lo, hi))
 
