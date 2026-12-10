@@ -95,10 +95,20 @@ class NonTrivialityAudit(m.StrictModel):
     shbt_open_boundary_closure: bool = False
 
 
-def _rref_basis(tags, order):
-    matrix = [[Fraction(tags[s]["si_dim"][i]) for s in order] for i in range(7)]
+def _si_references(tags):
+    """SI base units covering what no positive quantity does (same rule as the native reduction)."""
+    return json.loads(m._json(_native.py_si_unit_references(m._json(_scale_fractional_si_dims([{"symbols": tags}])[0]["symbols"]))))
+
+
+def _rref_basis(tags, order, references):
+    # Columns: positive quantities, SI unit references (value one), then the possibly-zero rest.
+    columns = [(j, tags[s]["si_dim"]) for j, s in enumerate(order)]
+    units = [(None, [int(i == k) for i in range(7)]) for k in references]
+    columns = ([c for c in columns if tags[order[c[0]]]["positive"]] + units
+               + [c for c in columns if not tags[order[c[0]]]["positive"]])
+    matrix = [[Fraction(c[1][i]) for c in columns] for i in range(7)]
     pivots, row = [], 0
-    for column in range(len(order)):
+    for column in range(len(columns)):
         pivot = next((i for i in range(row, 7) if matrix[i][column]), None)
         if pivot is None: continue
         matrix[row], matrix[pivot] = matrix[pivot], matrix[row]
@@ -108,14 +118,15 @@ def _rref_basis(tags, order):
                 scale = matrix[i][column]; matrix[i] = [a-scale*b for a, b in zip(matrix[i], matrix[row])]
         pivots.append(column); row += 1
         if row == 7: break
-    free, basis = [i for i in range(len(order)) if i not in pivots], []
-    for column in free:
-        vector = [Fraction(0)]*len(order); vector[column] = Fraction(1)
+    free, basis = [], []
+    for column in (i for i in range(len(columns)) if i not in pivots):
+        vector = [Fraction(0)]*len(columns); vector[column] = Fraction(1)
         for i, pivot in enumerate(pivots): vector[pivot] = -matrix[i][column]
         scale = math.lcm(*(v.denominator for v in vector))
-        integers = [int(v*scale) for v in vector]; divisor = math.gcd(*integers)
-        basis.append([v//divisor for v in integers])
-    return pivots, free, basis
+        real = {columns[i][0]: int(v*scale) for i, v in enumerate(vector) if columns[i][0] is not None}
+        divisor = math.gcd(*real.values())
+        free.append(columns[column][0]); basis.append([real[j]//divisor for j in range(len(order))])
+    return [columns[p][0] for p in pivots if columns[p][0] is not None], free, basis
 
 
 def _fraction_bounds_power(pair, power):
@@ -379,13 +390,13 @@ class CanonicalSignatureEngine:
             count *= math.factorial(len(active_cell))
             cell_perms.append((active_cell, inert_cell))
         if count > 64: raise CanonicalizationError("canonical domain symmetry budget exhausted")
-        best = None
+        best, references = None, _si_references(tags)
         for parts in itertools.product(*((p + inert for p in itertools.permutations(active)) for active, inert in cell_perms)):
             if time.monotonic() >= deadline: raise CanonicalizationError("canonical coordinate budget exhausted")
             order = [s for part in parts for s in part]
-            pivots, free, basis = _rref_basis(tags, order)
+            pivots, free, basis = _rref_basis(tags, order, references)
             if any(not tags[order[p]]["positive"] for p in pivots): raise CanonicalizationError("positive repeating quantities required")
-            replacements = {}
+            replacements, coordinates = {}, {}
             for j, symbol in enumerate(order):
                 if j in free:
                     index = free.index(j); degree = basis[index][j]
@@ -393,13 +404,14 @@ class CanonicalSignatureEngine:
                     value = f"pi{index}" if degree == 1 else f"pi{index}**(1/{degree})"
                 else: value = "1"
                 p, q = tags[symbol]["unit_scale"]; replacements[symbol] = m._parse(f"({value})*({q}/{p})")
+                coordinates[symbol] = ast.unparse(m._parse(f"({value})*(1/1)"))  # names a coordinate in any unit
             class Substitute(ast.NodeTransformer):
                 def visit_Name(self, n): return copy.deepcopy(replacements[n.id]) if n.id in replacements else n
             normalized_model = tuple(sorted(_normalized_residual(Substitute().visit(m._parse(expr)), False) for expr in residuals))
-            evolution = tuple(sorted([(ast.unparse(Substitute().visit(m._parse(e.state_symbol))),
+            evolution = tuple(sorted([(coordinates.get(e.state_symbol, e.state_symbol),
                 ("" if e.kind == "ODE_RHS" else e.kind+":")+_normalized_residual(Substitute().visit(m._parse(e.expression)), True))
                 for e in ihcg.equations.values() if e.kind != "ALGEBRAIC"]+
-                [(ast.unparse(Substitute().visit(m._parse(s.symbol))),"stochastic:"+s.stochastic_role) for s in ihcg.slots if s.stochastic_role]+
+                [(coordinates.get(s.symbol, s.symbol),"stochastic:"+s.stochastic_role) for s in ihcg.slots if s.stochastic_role]+
                 [(ast.unparse(Substitute().visit(m._parse(name))), f"query:{q['op']}:{q['t_start']}:{q['t_end']}:"  # what a query symbol means
                   + ast.unparse(Substitute().visit(m._parse(q["body"])))) for name, q in (ihcg.queries or {}).items()]))
             def predicate(node):
@@ -420,7 +432,8 @@ class CanonicalSignatureEngine:
             normalized_claims = tuple(sorted(predicate(m._parse(expr)) for expr in claims))
             normalized_governing = tuple(sorted(predicate(m._parse(expr)) for expr in governing))
             environment = tuple(sorted(predicate(m._parse(expr)) for expr in assumptions if expr != "True"))
-            chart = m._json({"model": normalized_model, "basis": basis, "tags": [{k: v for k, v in tags[s].items() if k not in {"unit_scale", "domain"}} for s in order]})
+            chart = m._json({"model": normalized_model, "basis": basis, "tags": [{k: v for k, v in tags[s].items() if k not in {"unit_scale", "domain"}} for s in order],
+                             **({"si_references": references} if references else {})})
             domain = _pi_domain(ihcg, tags, order, pivots, free, basis, chart, environment)
             key = (normalized_model, evolution, normalized_governing, normalized_claims, domain.model_dump_json())
             if _duplicate_comparison and (best is None or key <= best[0]):
@@ -536,6 +549,11 @@ def check_intra_vault_uniqueness(candidate_cds: CdsTriplet, ihcg: m.IhcgGraph, v
             admissions.append(VaultUniquenessAudit(passed=True, vault_class="NOVEL_INDEPENDENT", related_run_id=f"@research:{entry.run_id}")); continue
         relation = _relations(candidate_cds.pi_domain, old.pi_domain)
         if relation is None: unresolved = True; continue
+        # With no repeating quantity for some dimension, a changed claim over changed bounds may be
+        # the same result at another physical scale, which the signature cannot identify.
+        if (not same_claim and candidate_cds.pi_domain.source_bounds != old.pi_domain.source_bounds
+                and "si_references" in json.loads(candidate_cds.pi_domain.coordinate_system)):
+            unresolved = True; continue
         subset, overlap, extension = relation
         if same_claim and overlap and verdict == m.EpistemicVerdict.VERIFIED_FALSIFICATION and entry.verdict in {m.EpistemicVerdict.VERIFIED_DISCOVERY, m.EpistemicVerdict.VERIFIED_BOUNDARY_DISCOVERY}:
             admissions.append(VaultUniquenessAudit(passed=True, vault_class="VALID_REFUTATION_OF_PRIOR", related_run_id=f"@research:{entry.run_id}", lineage_edge="refutes")); continue

@@ -1,6 +1,7 @@
 //! Exact SI dimensional reduction of equation residuals (each expression = 0).
 //! Repeating quantities must be declared positive on the model domain; no
 //! cancellation across a potentially zero dimensional reference is assumed.
+//! A dimension that no positive quantity covers is referenced to its SI unit.
 
 use crate::csel_egraph::{
     canonicalize_dimensionless_system, AlphaCanonicalResult, CanonicalSymbol, CselLanguage,
@@ -700,6 +701,40 @@ fn compress(labels: BTreeMap<String, String>) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// SI base units (indices into M,L,T,I,Theta,N,J) that complete the positive quantities to the rank
+/// of the system. A dimension carried only by possibly-zero quantities has no repeating quantity to
+/// divide by; one coherent SI unit is positive by definition, so those coordinates stay in SI.
+/// The choice depends only on the spans involved, never on names, symbol order or coordinate units.
+pub(crate) fn si_references(symbols: &BTreeMap<String, CanonicalSymbol>) -> Result<Vec<usize>> {
+    let row = |t: &CanonicalSymbol| {
+        t.si_dim
+            .iter()
+            .map(|&x| Rational::new(x as i128, 1))
+            .collect::<Result<Vec<_>>>()
+    };
+    let span = symbols
+        .values()
+        .filter(|t| t.positive)
+        .map(row)
+        .collect::<Result<Vec<_>>>()?;
+    let (reduced, pivots) = rref(span, 7)?;
+    let mut uncovered = [false; 7];
+    for t in symbols.values() {
+        let mut rest = row(t)?;
+        for (covered, &p) in reduced.iter().zip(&pivots) {
+            let k = rest[p];
+            for j in 0..7 {
+                rest[j] = rest[j].sub(k.mul(covered[j])?)?;
+            }
+        }
+        for j in 0..7 {
+            uncovered[j] |= rest[j] != Rational::ZERO;
+        }
+    }
+    // Remainders vanish on the positive pivots, so units on their support are independent of them.
+    Ok((0..7).filter(|&i| uncovered[i]).collect())
+}
+
 pub(crate) fn canonical_system(
     eqs: &[TaggedCselEq],
     max_branches: usize,
@@ -829,25 +864,53 @@ pub(crate) fn canonical_system(
             })
             .collect();
     }
+    let references = si_references(&symbols)?;
     let eval_order = |order: &[String]| -> Result<String> {
-        let n = order.len();
+        // Columns: positive quantities (listed first in every order), SI unit references, the rest.
+        let mut columns: Vec<(Option<usize>, [i8; 7])> = order
+            .iter()
+            .enumerate()
+            .map(|(j, s)| (Some(j), symbols[s].si_dim))
+            .collect();
+        let lead = order.iter().filter(|s| symbols[*s].positive).count();
+        for (k, &i) in references.iter().enumerate() {
+            let mut unit = [0; 7];
+            unit[i] = 1;
+            columns.insert(lead + k, (None, unit));
+        }
+        let n = columns.len();
         let dimensions = (0..7)
             .map(|i| {
-                order
+                columns
                     .iter()
-                    .map(|s| Rational::new(symbols[s].si_dim[i] as i128, 1))
+                    .map(|c| Rational::new(c.1[i] as i128, 1))
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
         let (matrix, pivots) = rref(dimensions, n)?;
-        if pivots.iter().any(|&p| !symbols[&order[p]].positive) {
-            return Err(
-                "dimensional reduction requires positive repeating quantities covering the SI rank"
-                    .into(),
-            );
+        if pivots
+            .iter()
+            .any(|&p| columns[p].0.map_or(false, |j| !symbols[&order[j]].positive))
+        {
+            return Err("dimensional reduction pivoted on a possibly zero quantity".into());
         }
-        let basis = integer_nullspace(&matrix, &pivots, n)?;
-        let free: Vec<_> = (0..n).filter(|j| !pivots.contains(j)).collect();
+        // An SI unit reference has the value one: drop its exponent and keep the rest primitive.
+        let basis = integer_nullspace(&matrix, &pivots, n)?
+            .into_iter()
+            .map(|v| {
+                let kept: Vec<Rational> = v
+                    .into_iter()
+                    .zip(&columns)
+                    .filter_map(|(x, c)| c.0.map(|_| x))
+                    .collect();
+                let divisor = Rational::new(kept.iter().fold(0, |g, x| gcd(g, x.n.abs())), 1)?;
+                kept.into_iter().map(|x| x.div(divisor)).collect()
+            })
+            .collect::<Result<Vec<Vec<Rational>>>>()?;
+        let free: Vec<usize> = (0..n)
+            .filter(|j| !pivots.contains(j))
+            .filter_map(|j| columns[j].0)
+            .collect();
         let mut variables = BTreeMap::new();
         let mut pi_symbols = BTreeMap::new();
         for (i, &f) in free.iter().enumerate() {
@@ -1248,6 +1311,39 @@ mod tests {
             expr: format!("(+ {a} (* {k} (* {velocity} (safe_exp (neg (/ {z} {h}))))))"),
             symbols,
         }
+    }
+
+    #[test]
+    fn mass_carried_only_by_possibly_zero_states_stays_in_si_units() {
+        let system = |names: [&str; 3], grams: bool, positive_state: bool| {
+            let [rate, first, second] = names;
+            let tag = |role, si_dim, positive, unit_scale| CanonicalSymbol {
+                role,
+                si_dim,
+                semantic_tag: 0,
+                positive,
+                domain: None,
+                unit_scale,
+            };
+            let mass = [1, 0, 0, 0, 0, 0, 0];
+            let unit = if grams { [1, 1000] } else { [1, 1] };
+            let symbols = BTreeMap::from([
+                (
+                    rate.into(),
+                    tag(WireRole::ControlParam, [0, 0, -1, 0, 0, 0, 0], true, [1, 1]),
+                ),
+                (first.into(), tag(WireRole::DynamicState, mass, positive_state, unit)),
+                (second.into(), tag(WireRole::DynamicState, mass, false, unit)),
+            ]);
+            let eq = TaggedCselEq {
+                expr: format!("(- (* {rate} {first}) (* {rate} {second}))"),
+                symbols,
+            };
+            canonical_system(&[eq], 64).unwrap().canonical_system
+        };
+        let uncovered = system(["k", "a", "b"], false, false);
+        assert_eq!(uncovered, system(["zeta", "q9", "alpha"], true, false));
+        assert_ne!(uncovered, system(["k", "a", "b"], false, true));
     }
 
     #[test]
