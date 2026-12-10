@@ -176,5 +176,8 @@ def test_a_mass_rescaled_replay_is_never_admitted_as_a_new_result():
         slots = [("s", "DYNAMIC_STATE", _dim(mass=1), (0, 18 * mass_scale)), ("g", "CONTROL_PARAM", RATE, (2, 2))]
         return _graph(slots, {"s": "-g*s"}, f"s < {level}")
 
-    assert audit(decay(1, 16), decay(1, 17)).vault_class == "VALID_BOUND_SHARPENING"
+    # With claims kept in SI coordinates (a bare number against a mass, see test_claim_signature_quantities) a
+    # strictly stronger claim cannot be ordered over the Pi box, so the sharpening is not proven: fail-closed.
+    sharper = audit(decay(1, 16), decay(1, 17))
+    assert not sharper.passed and sharper.failure_reason == "PI_DOMAIN_OR_STRICT_STRENGTHENING_UNPROVEN"
     assert not audit(decay(1, 16), decay(2, 34)).passed
