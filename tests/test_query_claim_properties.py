@@ -107,9 +107,13 @@ def test_the_range_of_a_query_follows_from_the_declared_boxes_alone(top, span, r
 
 
 @pytest.mark.parametrize("query", [
-    TrajectoryQuery(output="q", op="period", body="z"),
     TrajectoryQuery(output="q", op="final", body="1 / z"),  # unbounded on the declared state box
 ])
 def test_a_query_without_a_certifiable_meaning_is_refused(query) -> None:
     with pytest.raises((ValueError, ArithmeticError)):
         seal_claim_queries([query], {}, {"z": [0.0, 5.0]}, "", 0.0, 3.0)
+
+
+def test_a_period_is_sealed_with_a_range_of_the_window_width() -> None:
+    sealed = seal_claim_queries([TrajectoryQuery(output="q", op="period", body="z")], {}, {"z": [0.0, 5.0]}, "", 0.0, 3.0)
+    assert sealed["q"]["op"] == "period"

@@ -211,7 +211,8 @@ def test_a_long_relaxation_oscillation_gets_enough_pilot_resolution(tmp_path: Pa
     state = _run(prompt, document, tmp_path)
     assert state.status == "COMPUTED_NO_CLAIM", (state.reason_code, state.last_error)
     (cycle,) = state.meaningfulness_certificate.quantities
-    assert cycle.lo <= 7.8619821 <= cycle.hi, cycle  # scipy reference at 1e-12 tolerance
+    assert cycle.method == "VALIDATED_FLOW" and cycle.lo <= cycle.value <= cycle.hi < cycle.lo + 1e-9, cycle
+    assert abs(cycle.value - 7.8619821) < 1e-7  # scipy reference at 1e-12 tolerance, to the digits it was written
 
 
 @pytest.mark.parametrize("opening, covered", [("Over 9 seconds", True), ("Over 2 seconds", False)])

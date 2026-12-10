@@ -14,7 +14,6 @@ from invar_agent.research.claims import verify_computation_certificate
 from invar_agent.research.epistemic import validate_certificate_artifacts
 from invar_agent.research.meaningfulness import meaningfulness_gates, verify_certificate_receipt
 from invar_agent.research.nl_plan import plan_with_nl_frontend
-from invar_agent.research.plan_errors import FormalizationError
 from invar_agent.research.state_machine import ResearchStateMachine
 from invar_agent.schemas.research import ResearchBlueprint
 from tests.fixtures.nl.golden_blueprints import asm, claim, doc, eq, sym
@@ -221,15 +220,14 @@ def test_a_false_claim_on_an_event_time_is_falsified_where_the_event_comes_late(
     assert all(meaningfulness_gates(certificate).values()) and verify_certificate_receipt(certificate)
 
 
-def test_a_claim_on_a_period_is_still_refused_with_a_typed_code(tmp_path: Path) -> None:
+def test_a_claim_on_the_period_of_a_signal_with_no_cycle_is_refused_with_its_reason(tmp_path: Path) -> None:
     quote = "the period of z is less than 3 s"
     document = _document(
         [claim("c1", "HYPOTHESIS_CLAIM", "z_period < 3", quote, "forall_domain", "none", "s")],
         [_functional("z_period", "period", "z")], kind="UNIVERSAL",
     )
-    with pytest.raises(FormalizationError) as error:
-        _run(_PREAMBLE + f"Claim: {quote}.", document, tmp_path)
-    assert "QUERY_CLAIM_NOT_CERTIFIABLE" in json.dumps(error.value.__dict__, default=str)
+    state = _run(_PREAMBLE + f"Claim: {quote}.", document, tmp_path)  # a draining level never completes a cycle
+    assert state.status == "INCONCLUSIVE_UNVERIFIED" and state.reason_code == "PERIOD_NOT_ESTABLISHED"
 
 
 def test_builder_import_refuses_to_drop_queries_silently() -> None:

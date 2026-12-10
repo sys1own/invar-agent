@@ -167,6 +167,77 @@ pub(super) struct Event {
     positive_at: Option<f64>,
 }
 
+/// What is proven about the margin `g` on a stretch of time.
+#[derive(Clone, Copy, PartialEq)]
+enum Stretch { Negative, Positive, Rising, Falling }
+
+/// Every instant of a window at which the margin `g` changes sign. The window is cut into stretches
+/// that are negative, positive, or open with the sign of the slope proven; an open run bordered by
+/// the two signs holds exactly one crossing of every trajectory, and nothing else of the window
+/// can hold one, so no crossing is missing and none is double.
+pub(super) struct Crossings {
+    /// Direction (+1 upward), earliest and latest instant of each crossing, in time order.
+    pub(super) found: Vec<(f64, f64, f64)>,
+    pub(super) unresolved: Option<&'static str>,
+    last: Option<Stretch>,
+    /// Where the open run in progress began.
+    run: Option<f64>,
+}
+
+impl Crossings {
+    pub(super) fn new() -> Self { Crossings { found: Vec::new(), unresolved: None, last: None, run: None } }
+
+    pub(super) fn step(&mut self, g: &Along, now: Iv, step: Iv) {
+        let mut pending = vec![(0.0, step.hi)];
+        let mut examined = 0;
+        while let Some((a, b)) = pending.pop() {
+            if self.unresolved.is_some() { return; }
+            examined += 1;
+            let start = shifted(now, a);
+            let (range, _) = g.range(a, b);
+            if range.hi < 0.0 { self.take(Stretch::Negative, start); continue; }
+            if range.lo > 0.0 { self.take(Stretch::Positive, start); continue; }
+            let slope = g.slope(Iv { lo: a, hi: b });
+            let (kind, pace) = if slope.lo > 0.0 { (Some(Stretch::Rising), slope.lo) }
+                else if slope.hi < 0.0 { (Some(Stretch::Falling), -slope.hi) } else { (None, 0.0) };
+            let fine = b - a <= FINEST * step.hi || examined >= PIECES;
+            let middle = 0.5 * a + 0.5 * b;
+            match kind {
+                // An open stretch is kept once it is no longer than the time the uncertainty of `g` allows.
+                Some(kind) if fine || b - a <= width(g.at(middle)) / pace => self.take(kind, start),
+                None if fine => self.unresolved = Some("a sign change is not isolated by a monotone stretch"),
+                _ => {
+                    pending.push((middle, b));
+                    pending.push((a, middle));
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, stretch: Stretch, start: Iv) {
+        use Stretch::*;
+        match (self.last, stretch) {
+            (None, Negative | Positive) => {}
+            (Some(before), now) if before == now => {}
+            (Some(Negative), Rising) | (Some(Positive), Falling) => self.run = Some(start.lo),
+            (Some(Rising), Positive) | (Some(Falling), Negative) => {
+                // Between the end of the first sign and the start of the second, which are both proven.
+                let earliest = self.run.take().unwrap_or(start.lo);
+                self.found.push((if stretch == Positive { 1.0 } else { -1.0 }, earliest, start.hi));
+            }
+            _ => { self.unresolved = Some("the signs of the window do not follow one another"); return; }
+        }
+        self.last = Some(stretch);
+    }
+
+    /// The window ends: a crossing still open could be anywhere after its start.
+    pub(super) fn finish(&mut self) {
+        if self.run.is_some() || matches!(self.last, None | Some(Stretch::Rising | Stretch::Falling)) {
+            self.unresolved.get_or_insert("the window ends inside a sign change");
+        }
+    }
+}
+
 pub(super) enum EventOutcome {
     Between(f64, f64),
     Absent,

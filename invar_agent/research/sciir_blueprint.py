@@ -563,7 +563,7 @@ def sciir_to_research_blueprint(
             from invar_agent.ir.diagnostics import Diagnostic, LoweringError
             raise LoweringError([Diagnostic(code="QUERY_CLAIM_NOT_CERTIFIABLE", field="obligations", symbol=min(claim_queries),
                                             message=f"Claims on {sorted(claim_queries)} cannot be certified: {exc}")]) from exc
-        for query in (q for q in claim_queries.values() if q.op != "first_time"):  # an event may never happen
+        for query in (q for q in claim_queries.values() if q.op not in ("first_time", "period")):  # may never happen
             try:  # what follows from ranges the question states bounds the claim; a model-declared range does not
                 seal_claim_queries([query], ihcg_equations, stated := dict(claim_bounds), *horizon)
                 claim_bounds[query.output] = stated[query.output]

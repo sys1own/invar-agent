@@ -39,6 +39,7 @@ pub const STEP_UNDERFLOW: &str = "ENCLOSURE_STEP_UNDERFLOW";
 pub const BUDGET_EXHAUSTED: &str = "ENCLOSURE_BUDGET_EXHAUSTED";
 pub const EVENT_PROVEN_ABSENT: &str = "EVENT_PROVEN_ABSENT";
 pub const EVENT_UNDECIDED: &str = "EVENT_UNDECIDED";
+pub const CROSSINGS_UNRESOLVED: &str = "ENCLOSURE_CROSSINGS_UNRESOLVED";
 
 const LONGEST_CHANGE: f64 = 0.25;
 
@@ -351,6 +352,42 @@ mod tests {
         assert_contains(&root, &[9.0], 1e-10);
         let inverse = run(&["x"], vec![binary("/", number(1.0), symbol("x"))], &[3.0], 8.0);
         assert_contains(&inverse, &[5.0], 1e-10);
+    }
+
+    fn crossings(level: f64, horizon: f64) -> serde_json::Value {
+        let request = format!(r#"{{"states":["x","v"],"rhs":[{{"kind":"symbol","name":"v"}},{{"kind":"unary","op":"-","arg":{{"kind":"symbol","name":"x"}}}}],
+            "initial":["1","0"],"horizon":"{horizon}","queries":[{{"id":"c","op":"crossings","body":{{"kind":"binary","op":"-",
+            "left":{{"kind":"symbol","name":"x"}},"right":{{"kind":"literal","value":{level}}}}}}}]}}"#);
+        serde_json::from_str(&request::enclose_flow_json(&request).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn crossings_of_an_oscillation_are_isolated_in_order() {
+        let report = crossings(0.3, 20.0);
+        let answer = &report["queries"]["c"];
+        assert_eq!(answer["status"], ENCLOSED, "{answer}");
+        let events: Vec<(f64, f64, f64)> = serde_json::from_value(answer["events"].clone()).unwrap();
+        let base = 0.3_f64.acos();
+        let mut exact = Vec::new();
+        for k in 0..4 {
+            let turn = 2.0 * std::f64::consts::PI * k as f64;
+            exact.push((-1.0, turn + base)); // x falls through the level
+            exact.push((1.0, turn + 2.0 * std::f64::consts::PI - base));
+        }
+        exact.retain(|(_, t)| *t < 20.0);
+        assert_eq!(events.len(), exact.len(), "{events:?}");
+        for ((direction, lo, hi), (want, at)) in events.iter().zip(&exact) {
+            assert!(direction == want && *lo <= *at && *at <= *hi && hi - lo < 1e-7, "{direction} [{lo}, {hi}] vs {at}");
+        }
+    }
+
+    #[test]
+    fn a_graze_or_a_start_on_the_level_leaves_the_crossings_unresolved() {
+        for level in [1.0, -1.0] {
+            let answer = &crossings(level, 7.0)["queries"]["c"];
+            assert_eq!(answer["status"], CROSSINGS_UNRESOLVED, "level {level}: {answer}");
+            assert!(answer.get("events").is_none());
+        }
     }
 
     #[test]

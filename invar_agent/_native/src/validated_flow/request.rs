@@ -13,10 +13,10 @@ use pyo3::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::interval::*;
-use super::reduce::{observe, Along, Event, EventOutcome, Peak};
+use super::reduce::{observe, Along, Crossings, Event, EventOutcome, Peak};
 use super::set::StateSet;
 use super::tape::{BuildError, Tape};
-use super::{integrate, Failure, Options, Progress, StepView, BUDGET_EXHAUSTED, DOMAIN_UNPROVEN, ENCLOSED,
+use super::{integrate, Failure, Options, Progress, StepView, BUDGET_EXHAUSTED, CROSSINGS_UNRESOLVED, DOMAIN_UNPROVEN, ENCLOSED,
             EVENT_PROVEN_ABSENT, EVENT_UNDECIDED, STEP_UNDERFLOW, UNSUPPORTED_OPERATOR};
 use crate::adjoint::{next_up_compat, IntervalF64 as Iv};
 use crate::holographic_hin::CselExpr;
@@ -61,14 +61,15 @@ struct Segment {
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Op { Max, Min, PeakAbs, Final, Point, Integral, FirstTime, Period }
+enum Op { Max, Min, PeakAbs, Final, Point, Integral, FirstTime, Crossings, Period }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Query {
     id: String,
     op: Op,
-    /// The reduced expression; for `first_time` the margin whose first positive instant is sought.
+    /// The reduced expression; for `first_time` the margin whose first positive instant is sought, for
+    /// `crossings` the margin whose every change of sign is sought.
     body: CselExpr,
     #[serde(default)]
     t_start: Option<String>,
@@ -120,23 +121,33 @@ struct Answer {
     lower: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
+    /// For `crossings`: direction, earliest and latest instant of each change of sign.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    events: Option<Vec<(f64, f64, f64)>>,
 }
 
 impl Answer {
     fn value(v: Iv) -> Answer {
         if !finite(v) { return Answer::refused(STEP_UNDERFLOW, "enclosure exceeds the binary64 range"); }
-        Answer { status: ENCLOSED, value: Some((v.lo, v.hi)), lower: None, detail: None }
+        Answer { status: ENCLOSED, value: Some((v.lo, v.hi)), lower: None, detail: None, events: None }
     }
 
     fn refused(status: &'static str, detail: &str) -> Answer {
-        Answer { status, value: None, lower: None, detail: Some(detail.to_string()) }
+        Answer { status, value: None, lower: None, detail: Some(detail.to_string()), events: None }
     }
 
     fn event(outcome: EventOutcome) -> Answer {
         match outcome {
             EventOutcome::Between(lo, hi) => Answer::value(Iv { lo, hi }),
-            EventOutcome::Absent => Answer { status: EVENT_PROVEN_ABSENT, value: None, lower: None, detail: None },
-            EventOutcome::Undecided(lower) => Answer { status: EVENT_UNDECIDED, value: None, lower: Some(lower), detail: None },
+            EventOutcome::Absent => Answer { status: EVENT_PROVEN_ABSENT, value: None, lower: None, detail: None, events: None },
+            EventOutcome::Undecided(lower) => Answer { status: EVENT_UNDECIDED, value: None, lower: Some(lower), detail: None, events: None },
+        }
+    }
+
+    fn crossings(found: &Crossings) -> Answer {
+        match found.unresolved {
+            Some(reason) => Answer::refused(CROSSINGS_UNRESOLVED, reason),
+            None => Answer { status: ENCLOSED, value: None, lower: None, detail: None, events: Some(found.found.clone()) },
         }
     }
 
@@ -167,6 +178,7 @@ enum Reduction {
     Instant,
     Peak(Peak),
     Event(Event),
+    Crossings(Crossings),
     /// The accumulator with this index among the integrals.
     Integral(usize),
 }
@@ -208,6 +220,10 @@ impl Task {
                     }
                 }
             }
+            Reduction::Crossings(found) => match self.from < self.to {
+                true => { found.finish(); Answer::crossings(found) }
+                false => Answer::refused(CROSSINGS_UNRESOLVED, "a window of one instant has no crossings"),
+            },
             Reduction::Event(event) => {
                 if self.from < self.to {
                     Answer::event(event.outcome())
@@ -227,6 +243,7 @@ impl Task {
         let wanted = match &self.reduction {
             Reduction::Peak(_) => true,
             Reduction::Event(event) => !event.found(),
+            Reduction::Crossings(found) => found.unresolved.is_none(),
             _ => false,
         };
         if !wanted { return; }
@@ -235,6 +252,7 @@ impl Task {
             Ok(g) => match &mut self.reduction {
                 Reduction::Peak(peak) => peak.step(&g, view.step),
                 Reduction::Event(event) => event.step(&g, view.now, view.step),
+                Reduction::Crossings(found) => found.step(&g, view.now, view.step),
                 _ => {}
             },
         }
@@ -381,10 +399,11 @@ pub(super) fn enclose_flow_json(request_json: &str) -> Result<String, String> {
             Op::PeakAbs => Reduction::Peak(Peak::new(&[1.0, -1.0])),
             Op::FirstTime => Reduction::Event(Event::new(instants[from].interval())),
             Op::Integral => Reduction::Integral(integrands.len()),
+            Op::Crossings => Reduction::Crossings(Crossings::new()),
             Op::Final | Op::Point | Op::Period => Reduction::Instant,
         };
         let refusal = if query.op == Op::Period {
-            Some("period is not implemented".to_string())
+            Some("a period is assembled from the crossings and the extrema of several runs".to_string())
         } else if query.op == Op::Integral {
             match Tape::build(std::slice::from_ref(&query.body), &variables, &with_inputs(0)?, time) {
                 Ok(_) => None,

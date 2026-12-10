@@ -25,6 +25,10 @@ from .meaningfulness import _DomainError, _csel, _iv, _parse, _truth, _variables
 ENCLOSED = "ENCLOSED"
 EVENT_ABSENT = "EVENT_PROVEN_ABSENT"
 _NAMED_CONSTANTS = {"pi": math.pi, "e": math.e}
+_LEVEL = "__period_level__"  # the mid level of a period, a ranged constant of the crossings request
+# The tests of `eval_series_reducer`: the dip that arms a crossing, the spread of the periods and of the cycle amplitudes.
+_ARMING, _JITTER, _DRIFT = 0.1, 0.01, 0.05
+NOT_ESTABLISHED = "PERIOD_NOT_ESTABLISHED"
 _BATCH = 8  # the engine takes at most eight integral queries per call
 _BUDGET_MS = 10_000
 _SEARCH_CALL_MS = 5_000
@@ -58,6 +62,7 @@ class FlowAnswer:
     proven_negative_until: float | None = None  # an undecided event: the margin is negative before this
     order: int = 0
     steps: int = 0
+    events: tuple[tuple[float, float, float], ...] = ()  # crossings: direction, earliest and latest instant
 
     def audit(self) -> dict[str, Any]:
         record = {"engine": "validated_flow", "status": self.status, "order": self.order, "steps": self.steps}
@@ -180,17 +185,72 @@ def build_flow_system(graph: Any, sci: Mapping[str, Any], contract: Any, familie
 
 
 def _call(system: FlowSystem, batch: Sequence[dict[str, Any]]) -> dict[str, FlowAnswer]:
+    native = [q for q in batch if q["op"] != "period"]
+    out = {q["id"]: _period(system, q) for q in batch if q["op"] == "period"}
+    if not native:
+        return out
     try:
-        report = json.loads(_native.py_enclose_flow(json.dumps({**system.request, "queries": list(batch)})))
+        report = json.loads(_native.py_enclose_flow(json.dumps({**system.request, "queries": native})))
     except ValueError as exc:
-        return {q["id"]: FlowAnswer("ENCLOSURE_INPUT_UNSUPPORTED", str(exc)[:200]) for q in batch}
-    out = {}
-    for query in batch:
+        return {**out, **{q["id"]: FlowAnswer("ENCLOSURE_INPUT_UNSUPPORTED", str(exc)[:200]) for q in native}}
+    for query in native:
         answer = report["queries"][query["id"]]
         lo, hi = answer.get("value") or (None, None)
         out[query["id"]] = FlowAnswer(answer["status"], answer.get("detail", ""), lo, hi, answer.get("lower"),
-                                      report["order"], report["steps"])
+                                      report["order"], report["steps"], tuple(tuple(e) for e in answer.get("events") or ()))
     return out
+
+
+def _period(system: FlowSystem, query: Mapping[str, Any]) -> FlowAnswer:
+    """The period of `eval_series_reducer` as a functional of the window, proven on intervals: the mean spacing of
+    the later upward crossings of the mid level. Every test the float reducer applies must hold on the enclosures,
+    and a test that is merely undecided gives `PERIOD_NOT_ESTABLISHED`. Nothing is claimed beyond the window."""
+    window = {k: query[k] for k in ("t_start", "t_end") if k in query}
+    body, request = query["body"], system.request
+    ends = _call(system, [{"id": "top", "op": "max", "body": body, **window}, {"id": "bottom", "op": "min", "body": body, **window}])
+    top, bottom = ends["top"], ends["bottom"]
+    if top.status != ENCLOSED or bottom.status != ENCLOSED:
+        return top if top.status != ENCLOSED else bottom
+    unsettled = lambda why: FlowAnswer(NOT_ESTABLISHED, why, order=top.order, steps=top.steps)
+    amplitude = top.hi - bottom.lo
+    if not top.lo - bottom.hi > 0:
+        return unsettled("the window shows no oscillation")
+    level = (math.nextafter(0.5 * (top.lo + bottom.lo), -math.inf), math.nextafter(0.5 * (top.hi + bottom.hi), math.inf))
+    margin = {"kind": "binary", "op": "-", "left": body, "right": {"kind": "symbol", "name": _LEVEL}}
+    leveled = FlowSystem({**request, "parameters": {**request["parameters"], _LEVEL: [repr(level[0]), repr(level[1])]}},
+                         system.definitions, system.horizon)
+    found = _call(leveled, [{"id": "c", "op": "crossings", "body": margin, **window}])["c"]
+    if found.status != ENCLOSED:
+        return unsettled(found.detail) if found.status == "ENCLOSURE_CROSSINGS_UNRESOLVED" else found
+    ups = [(lo, hi) for direction, lo, hi in found.events if direction > 0]
+    if len(ups) < 3:
+        return unsettled(f"only {len(ups)} upward crossings of the mid level are proven")
+    begin = float(Fraction(window.get("t_start", request["t0"])))
+    windows = [("min", begin, ups[0][0])]  # the dip that arms the first crossing
+    cycles = list(zip(ups, ups[1:]))
+    for (a_lo, a_hi), (b_lo, b_hi) in cycles:  # inner windows lie inside the cycle, outer ones around it
+        windows += [("min", a_hi, b_lo), ("max", a_hi, b_lo), ("min", a_lo, b_hi), ("max", a_lo, b_hi)]
+    bounds = []
+    for start in range(0, len(windows), 16):
+        chunk = windows[start:start + 16]
+        answers = _call(system, [{"id": str(start + i), "op": op, "body": body, "t_start": str(Fraction(a)), "t_end": str(Fraction(b))}
+                                 for i, (op, a, b) in enumerate(chunk)])
+        if any(answers[str(start + i)].status != ENCLOSED for i in range(len(chunk))):
+            return next(a for a in answers.values() if a.status != ENCLOSED)
+        bounds += [answers[str(start + i)] for i in range(len(chunk))]
+    dips = [bounds[0]] + [bounds[1 + 4 * j] for j in range(len(cycles))]
+    if any(dip.hi > level[0] - _ARMING * amplitude for dip in dips):
+        return unsettled("a crossing is not preceded by a proven dip below the arming level")
+    sizes = [(bounds[2 + 4 * j].lo - bounds[1 + 4 * j].hi, bounds[4 + 4 * j].hi - bounds[3 + 4 * j].lo) for j in range(len(cycles))]
+    if (1.0 - _DRIFT) * max(hi for _, hi in sizes) > min(lo for lo, _ in sizes):
+        return unsettled("the cycle amplitudes are not proven to settle")
+    spacing = [(b[0] - a[1], b[1] - a[0]) for a, b in cycles]
+    if max(hi for _, hi in spacing) - min(lo for lo, _ in spacing) > _JITTER * sum(lo for lo, _ in spacing) / len(spacing):
+        return unsettled("the periods are not proven to agree")
+    tail = max(2, (len(spacing) + 1) // 2)  # the settled cycles: the later half
+    first, last = ups[-1 - tail], ups[-1]
+    return FlowAnswer(ENCLOSED, lo=math.nextafter((last[0] - first[1]) / tail, -math.inf),
+                      hi=math.nextafter((last[1] - first[0]) / tail, math.inf), order=found.order, steps=found.steps)
 
 
 def query_for_output(sci: Mapping[str, Any], output: str) -> dict[str, Any]:
@@ -329,10 +389,12 @@ def seal_claim_queries(queries: Any, equations: Mapping[str, Any], domain: dict[
         box[clock] = (t0, t0 + span)
     out = {}
     for query in queries:
-        if query.op == "period" or query.probes or query.aggregator != "NONE":
-            raise ValueError("a period, a spatial probe or an ensemble aggregate cannot be judged yet")
+        if query.probes or query.aggregator != "NONE":
+            raise ValueError("a spatial probe or an ensemble aggregate cannot be judged yet")
         if query.op == "first_time":
             lo, hi = t0, t0 + span
+        elif query.op == "period":  # one cycle at most fits the window it is read in
+            lo, hi = 0.0, float(Fraction(query.t_end or t0 + span) - Fraction(query.t_start or t0))
         else:
             body = _Inline(definitions, (), [_MAX_INLINED_NODES]).visit(_parse(query.body.replace("^", "**")))
             value = _iv(body, box)

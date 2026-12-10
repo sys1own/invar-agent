@@ -97,7 +97,7 @@ def test_discretized_fields_ensembles_and_other_archetypes_are_not_enclosed() ->
         {"op": "period", "body": "z"}, plain])
     assert field.status == probed.status == "ENCLOSURE_MODEL_IS_SEMIDISCRETE"
     assert ensemble.status == "QUERY_ENSEMBLE_NOT_EXECUTABLE"
-    assert periodic.status == "ENCLOSURE_UNSUPPORTED_OPERATOR" and fine.status == ENCLOSED
+    assert periodic.status == "PERIOD_NOT_ESTABLISHED" and fine.status == ENCLOSED  # a decay has no cycle to time
     sampled = _graph([("z", "DYNAMIC_STATE")], {"z": "-z"}, archetype="MONTE_CARLO")
     assert enclose_queries(sampled, {}, contract, {}, [plain])[0].status == "ENCLOSURE_NOT_AN_ODE"
 

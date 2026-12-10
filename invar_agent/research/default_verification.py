@@ -986,7 +986,7 @@ class DefaultVerificationRunner:
                 identifiability=active,evaluation=WitnessEvaluation(signed_margin=0,epsilon_total=0),fidelity=fidelity)
         try: fidelity = kernel.fidelity()
         except UnsupportedVerification as exc:
-            if kernel.odes and str(exc) == "EVENT_NOT_REACHED_IN_HORIZON":  # no value to certify; a deadline may be refuted
+            if kernel.odes and str(exc) in ("EVENT_NOT_REACHED_IN_HORIZON", "PERIOD_NOT_ESTABLISHED"):  # no value to certify
                 state.claim_evaluation = evaluate_claim(graph, kernel.contract, getattr(state, "state_families", None), kernel.margin)
             raise
         point, purity = kernel.run()
