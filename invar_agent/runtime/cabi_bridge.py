@@ -117,6 +117,17 @@ fn.restype = None
 trace_min = list(initial)
 trace_max = list(initial)
 trace_slots = json.loads(sys.argv[6]) if len(sys.argv) > 6 else []
+ensemble = json.loads(sys.argv[7]) if len(sys.argv) > 7 else None
+if ensemble:  # one independent path per seed, each from the initial state
+    finals = []
+    for seed in ensemble["seeds"]:
+        buf = SimulationBuffer(initial, dt)
+        buf.data[ensemble["slot"]] = float(seed)
+        fn(buf, dt)
+        finals.append([float(v) for v in buf.data[:orig_n]])
+    print(json.dumps({"state": finals[-1], "steps": len(finals), "finite": all(math.isfinite(v) for f in finals for v in f),
+                      "diag": buf.diag, "ensemble": finals}))
+    raise SystemExit(0)
 trace_values = []
 first_nonfinite = -1
 t0 = time.perf_counter()
@@ -436,6 +447,17 @@ buf = SimulationBuffer(initial, dt)
 trace_min = list(initial[:orig_n])
 trace_max = list(initial[:orig_n])
 trace_slots = json.loads(sys.argv[6]) if len(sys.argv) > 6 else []
+ensemble = json.loads(sys.argv[7]) if len(sys.argv) > 7 else None
+if ensemble:  # one independent path per seed, each from the initial state
+    finals = []
+    for seed in ensemble["seeds"]:
+        buf = SimulationBuffer(initial, dt)
+        buf.data[ensemble["slot"]] = float(seed)
+        fn(buf, dt)
+        finals.append([float(v) for v in buf.data[:orig_n]])
+    print(json.dumps({"state": finals[-1], "steps": len(finals), "finite": all(math.isfinite(v) for f in finals for v in f),
+                      "diag": buf.diag, "ensemble": finals}))
+    raise SystemExit(0)
 trace_values = []
 first_nonfinite = -1
 start = time.perf_counter()
@@ -822,8 +844,12 @@ class DynamicCABIBridge:
                    timeout_seconds: float = 30.0,
                    max_memory_mb: int = 1024,
                    kernel_mode: str = RK4_ODE,
-                   trace_slots: tuple[int, ...] = ()) -> Dict[str, object]:
+                   trace_slots: tuple[int, ...] = (),
+                   ensemble: Optional[Dict[str, object]] = None) -> Dict[str, object]:
         """Execute the guard-passed Python kernel in an isolated subprocess.
+
+        ``ensemble={"slot": i, "seeds": [...]}`` runs one independent path per seed, each from
+        ``initial_state``, and returns their final states under ``"ensemble"``.
 
         Deterministic fallback for C-ABI compilation failures: runs
         ``simulation_step(buf, dt)`` (or the mapped entry function) for exactly
@@ -856,7 +882,8 @@ class DynamicCABIBridge:
                 proc = subprocess.run(
                     [sys.executable, str(runner), str(kernel_path), func_name,
                      json.dumps([float(v) for v in initial_state]),
-                     str(float(dt)), str(int(steps)), json.dumps(trace_slots)],
+                     str(float(dt)), str(int(steps)), json.dumps(trace_slots),
+                     *([json.dumps(ensemble)] if ensemble else [])],
                     capture_output=True, text=True, timeout=timeout_seconds + 10,
                     preexec_fn=preexec, cwd=str(run_dir))
             except subprocess.TimeoutExpired as exc:
@@ -900,6 +927,7 @@ class DynamicCABIBridge:
             "compile_ms": 0.0,
             "fallback": "python",
             "bundle_hash": key,
+            **({"ensemble": payload["ensemble"]} if "ensemble" in payload else {}),
         }
 
     # -- legacy ctypes helpers (kept for API compatibility) ------------------

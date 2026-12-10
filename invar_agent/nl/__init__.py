@@ -134,6 +134,16 @@ def compile_blueprint(
                 early_verdict="NEEDS_CLARIFICATION",
                 clarification_questions=tuple(bp.clarification_needed[:3]),
             )
+        # A computation whose every number would be invented, for a request that gives none, is a question to the user.
+        given = [s for s in bp.symbols if s.provenance in ("user_explicit", "literature_standard") and s.role != "independent"
+                 and (s.value_expr.strip() or s.domain_low.strip() or s.discrete_values)]
+        if (mode == "research" and bp.feasibility_verdict != "NEEDS_CLARIFICATION" and (user_prompt or "").strip()
+                and bp.question_kind == "COMPUTE" and invented and not given and not any(c.isdigit() for c in user_prompt)):
+            described = ", ".join(f"{s.name} ({s.description.strip() or s.unit})" for s in bp.symbols if s.name in invented)
+            return CompileResult(
+                ok=True, mode=mode, blueprint=bp, early_verdict="NEEDS_CLARIFICATION",
+                clarification_questions=tuple(bp.clarification_needed[:2]) + (f"Which values should be used for {described}?",),
+            )
         if bp.feasibility_verdict == "NEEDS_CLARIFICATION" and not bp.equations and not bp.families:
             return CompileResult(
                 ok=True,

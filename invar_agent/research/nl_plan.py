@@ -184,8 +184,9 @@ async def plan_with_nl_frontend(
 
     analyses_res = await asyncio.to_thread(analyze_equilibria, sealed.ir, cres.analyses)
 
+    preflight_diagnostics: list[dict[str, Any]] = []
     finalized = await finalize_sealed_blueprint(
-        sealed=sealed, sciir_bp_dict=sciir_bp_dict, question=question, feasibility=feas,
+        diagnostics_out=preflight_diagnostics, sealed=sealed, sciir_bp_dict=sciir_bp_dict, question=question, feasibility=feas,
         source="llm_nl_v2", parse_blueprint_fn=parse_fn,
         extra_result={
             "nl_report": nl_report, "intent_blueprint_jcs": cres.blueprint_jcs,
@@ -196,8 +197,10 @@ async def plan_with_nl_frontend(
     if finalized is None:
         raise FormalizationError([{
             "attempt": fe.compile_repair_count + 1, "ok": False, "error_type": "NLPreflightFailedError",
-            "code": "NL_FRONTEND_UNRESOLVED", "error": "NL_FRONTEND_UNRESOLVED: compiled SciIR failed blueprint preflight",
-            "diagnostics": [d.model_dump(mode="json") for d in fe.diagnostics], "nl_report": nl_report,
+            "code": "NL_FRONTEND_UNRESOLVED",
+            "error": "NL_FRONTEND_UNRESOLVED: compiled SciIR failed blueprint preflight"
+                     + "".join(f"; {d.get('code')}: {str(d.get('message', ''))[:160]}" for d in preflight_diagnostics[:3]),
+            "diagnostics": [d.model_dump(mode="json") for d in fe.diagnostics] + preflight_diagnostics, "nl_report": nl_report,
         }])
 
     return finalized

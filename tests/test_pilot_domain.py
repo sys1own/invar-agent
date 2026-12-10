@@ -169,3 +169,12 @@ def test_upg007_pilot_diverged_on_blowup(tmp_path: Path):
 
     with pytest.raises(PilotDomainError, match="PILOT_DIVERGED"):
         propose_domains(code, ir, contract, bridge)
+
+
+def test_a_claimless_root_may_search_an_assumed_box_but_a_claim_may_not(tmp_path):
+    ir = _harmonic_ir().model_copy(update={"archetype": Archetype.FIXED_POINT})
+    contract = SimpleNamespace(dt=0.05, steps=20)
+    res = propose_domains("", ir, contract, DynamicCABIBridge(tmp_path), assume_root_box=True)
+    assert res.omega["x"][0] < res.omega["x"][1]
+    with pytest.raises(PilotDomainError, match="FIXED_POINT_DOMAIN_UNCERTIFIED"):
+        propose_domains("", ir, contract, DynamicCABIBridge(tmp_path), assume_root_box=False)

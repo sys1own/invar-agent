@@ -192,6 +192,15 @@ def render_meaningfulness_certificate(certificate, preserved=None, equilibria=No
                 lines.append(
                     f"| `{q.name}` | {q.value:.6g} | [{q.lo:.6g}, {q.hi:.6g}] | {q.epsilon_total:.3g} | `{q.unit}` | `{q.method}` |"
                 )
+            # An equilibrium's stability and the extent of the search are part of what was found, not a footnote.
+            roots = [q for q in certificate.quantities if q.method == "FIXED_POINT_KRAWCZYK"]
+            if roots:
+                lines += ["", "**Equilibria: stability and scope**", ""]
+                lines += [f"- `{q.name}`: {q.expression}" for q in roots]
+            sampled = [q for q in certificate.quantities if q.method == "MC_EMPIRICAL_BERNSTEIN"]
+            if sampled:
+                lines += ["", "**Statistical estimates (not proofs)**", ""]
+                lines += [f"- `{q.name}`: {q.expression}" for q in sampled]
             audits = getattr(certificate, "fidelity_audits", {})
             for q in certificate.quantities:
                 if q.method == "TRAJECTORY_FUNCTIONAL" and q.name in audits:

@@ -162,6 +162,13 @@ def _parameter_sample_points(
     return pts
 
 
+def assumed_root_box(slot, symbols) -> Tuple[float, float]:
+    """Search box for an unknown with no declared domain: non-negative when it is strictly positive, symmetric otherwise,
+    ten times the largest magnitude among the model's given values (and at least 10)."""
+    scale = max([1.0, *(abs(float(x.initial_or_default)) for x in symbols)])
+    return (0.0 if slot.strictly_positive else -10.0 * scale, 10.0 * scale)
+
+
 def propose_domains(
     kernel_code: str,
     sealed_ir: SciIR,
@@ -175,6 +182,7 @@ def propose_domains(
     forcing_schedule: m.ForcingSchedule | None = None,
     forcing_slots: Mapping[str, int] | None = None,
     forcing_rhs: Mapping[str, str] | None = None,
+    assume_root_box: bool = False,
 ) -> PilotResult:
     """UPG-007: Derive certified domain `omega`, `claim_bounds`, and stiffness-aware `(dt, steps)`.
 
@@ -212,6 +220,11 @@ def propose_domains(
                 omega[s.name] = (float(s.domain.lo), float(s.domain.hi))
             else:
                 if s.role in (SlotRole.STATE, SlotRole.DERIVED_OBSERVABLE):
+                    if assume_root_box:
+                        # Nothing is claimed over a domain here, so the search may use one the request did not name; the
+                        # equilibrium report states the assumed search box.
+                        omega[s.name] = assumed_root_box(s, symbols_sorted)
+                        continue
                     raise PilotDomainError(
                         "FIXED_POINT_DOMAIN_UNCERTIFIED",
                         f"No declared equilibrium domain for {s.name!r}; a trajectory pilot cannot enclose a root.",

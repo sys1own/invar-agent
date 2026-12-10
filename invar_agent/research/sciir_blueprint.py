@@ -527,6 +527,7 @@ def sciir_to_research_blueprint(
                     forcing_schedule=forcing_schedule,
                     forcing_slots=slot_map,
                     forcing_rhs=forcing_rhs,
+                    assume_root_box=claimless,
                 )
         except PilotDomainError:
             if missing_states:
@@ -539,7 +540,7 @@ def sciir_to_research_blueprint(
             pilot_ledger = [entry for entry in pilot.ledger_entries if entry["symbol"] in missing_states]
             dt, steps = pilot.dt, pilot.steps
 
-    if ir.archetype.value == "MONTE_CARLO" and not mechanism_params:
+    if ir.archetype.value == "MONTE_CARLO" and not mechanism_params and not claimless:  # a claimless run sweeps nothing
         dynamic_rhs_text = " ".join(
             _render_expr_to_python(eq.expr, sym_names, for_ihcg=True)
             for eq in ir.dynamics_or_residuals

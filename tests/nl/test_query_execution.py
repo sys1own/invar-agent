@@ -243,3 +243,26 @@ def test_builder_import_refuses_to_drop_queries_silently() -> None:
     assert compiled.ok and compiled.sealed_sciir is not None, compiled.diagnostics
     with pytest.raises(FormalGateError, match="trajectory queries"):
         CanonicalResearchIR.from_sci_ir(compiled.sealed_sciir)
+
+
+def test_ensemble_statistics_of_a_stochastic_model_are_estimates_with_error_bounds(tmp_path: Path) -> None:
+    prompt = ("A stock price follows geometric Brownian motion with drift 0.07 and volatility 0.2 per year, starting at 100. "
+              "What is the expected price after one year, and what is the probability that it ends below 95?")
+    document = doc(
+        "COMPUTE", "ECON_COMPLEX", "GBM terminal price.",
+        [sym("t", "independent", "yr", "0", "0", "1"), sym("S", "state", "1", "100"),
+         sym("mu", "constant", "1/yr", "0.07"), sym("sigma", "constant", "1/(yr^0.5)", "0.2")],
+        [eq("eq_S", "discrete_recurrence", "S[n+1]", "S[n] + mu * S[n] * dt + sigma * S[n] * dW")],
+        items=[claim("q1", "REQUESTED_QUANTITY", "E_S", "expected price after one year"),
+               claim("q2", "REQUESTED_QUANTITY", "P_low", "probability that it ends below 95")],
+        functionals=[_functional("E_S", "final", "mean(S)"), _functional("P_low", "final", "prob(S < 95)")],
+        ledger=[], indep="t", lo="0", hi="1",
+    )
+    state = _run(prompt, document, tmp_path)
+    assert state.epistemic_verdict == "COMPUTED_NO_CLAIM"
+    found = {q.name: q for q in state.meaningfulness_certificate.quantities}
+    assert {q.method for q in found.values()} == {"MC_EMPIRICAL_BERNSTEIN"}  # a statistic is never labelled a proof
+    exact_mean, exact_prob = 100.0 * math.exp(0.07), 0.3061  # lognormal: P(S_1 < 95) = Phi((ln 0.95 - 0.05) / 0.2)
+    assert found["E_S"].lo <= exact_mean <= found["E_S"].hi and found["E_S"].epsilon_total > 0
+    assert found["P_low"].lo <= exact_prob <= found["P_low"].hi and 0.0 <= found["P_low"].lo
+    assert "not bounded" in found["E_S"].expression

@@ -25,9 +25,11 @@ from .epistemic import incomplete_certificate, with_computed_evidence
 from .equilibrium import equilibrium_summary
 from .kernel_purity import instrument_purity
 from .level_set import certify_level_set, search_level_set
-from .query_algebra import QueryEvaluationError, eval_temporal_query, run_coarse_spatial_companion
+from .query_algebra import (QueryEvaluationError, _compile_eval, eval_temporal_query, evaluate_ensemble_pairs,
+                            run_coarse_spatial_companion)
 
 _MIN_COARSE_STEPS = 200
+_ENSEMBLE_PAIRS = 512
 # Failures of the grid estimator itself, which a proof about the same query supersedes.
 _ESTIMATOR_LIMITS = {"QUERY_NOT_GRID_CONVERGED", "EVENT_NOT_REACHED_IN_HORIZON", "PERIOD_NOT_ESTABLISHED"}
 
@@ -86,6 +88,42 @@ class _TraceRunner:
         rows = [{**self.constants, **{n: float(head[self.slots[n]]) for n in names}}]
         rows += [{**self.constants, **dict(zip(names, map(float, row)))} for row in merged["trace_values"]]
         return [self.t0 + k * dt for k in range(len(rows))], rows
+
+    def ensemble(self, query: Mapping[str, Any], unit: str = "1") -> ComputedQuantity:
+        """`mean`, `variance`, `std` or `prob` of the end-of-path state over independent seeded paths.
+
+        The estimate is statistical and carries the estimator's own error bound; the step of the
+        sampling scheme is disclosed because its bias is not bounded."""
+        if query["op"] != "final":
+            raise QueryEvaluationError("QUERY_ENSEMBLE_OP_UNSUPPORTED", f"Ensemble statistics of {query['op']!r} are not executable")
+        if "mc_seed" not in self.slots:
+            raise QueryEvaluationError("ENSEMBLE_STREAM_UNBOUND", "The kernel has no seed slot to vary between paths")
+        pairs, agg = _ENSEMBLE_PAIRS, query["aggregator"]
+        base = int(self.initial[self.slots["mc_seed"]])
+        result = self.bridge.run_python(
+            self.code, list(self.initial), float(self.contract.dt), 1, timeout_seconds=120.0,
+            ensemble={"slot": self.slots["mc_seed"], "seeds": [base + k for k in range(2 * pairs)]},
+        )
+        if not result.get("finite"):
+            raise QueryEvaluationError("NONFINITE_EXECUTABLE_RESULT", "A sampled path left the finite range")
+        names = sorted(self.slots, key=self.slots.__getitem__)
+        body = _compile_eval(query["body"])
+        values = [float(body({**self.constants, **{n: row[self.slots[n]] for n in names}})) for row in result["ensemble"]]
+        threshold = (lambda x: x > 0.5) if agg == "PROB" else None
+        estimate = evaluate_ensemble_pairs(list(zip(values[0::2], values[1::2])), aggregator=agg, threshold_fn=threshold)
+        if not estimate.reliable:
+            raise QueryEvaluationError("STATISTICAL_ESTIMATOR_UNRELIABLE", str(estimate.failure_reason))
+        lo, hi = estimate.estimate - estimate.halfwidth, estimate.estimate + estimate.halfwidth
+        if agg == "PROB":
+            lo, hi = max(0.0, lo), min(1.0, hi)
+        step = f", sampling step dt_step={self.initial[self.slots['dt_step']]:g}" if "dt_step" in self.slots else ""
+        return ComputedQuantity(
+            name=query["output"], unit=unit, value=estimate.estimate, lo=lo, hi=hi, epsilon_total=estimate.halfwidth,
+            expression=(f"{agg.lower()}({query['body']}) at the end of the horizon: statistical estimate from {2 * pairs} "
+                        f"independent seeded paths, 95% confidence half-width {estimate.halfwidth:.3g}{step}; "
+                        "the bias of the time-stepping scheme is not bounded"),
+            method="MC_EMPIRICAL_BERNSTEIN",
+        )
 
     def evaluate(self, query: Mapping[str, Any], overrides: Mapping[str, float] | None = None) -> tuple[float, float]:
         if query.get("aggregator", "NONE") != "NONE":
@@ -293,6 +331,9 @@ def _query_quantities(runner: _TraceRunner, sci: Mapping[str, Any], queries: lis
     proofs = enclose_queries(runner.graph, sci, runner.contract, runner.families, queries)
     out, audits = [], {}
     for query, proof in zip(queries, proofs):
+        if query.get("aggregator", "NONE") != "NONE":
+            out.append(runner.ensemble(query, units.get(query["output"], "1")))
+            continue
         try:
             value, lo, hi, method = _checked_value(runner, query, proof)
         except QueryEvaluationError as exc:

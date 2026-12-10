@@ -194,7 +194,9 @@ def _span_overlaps_any(start: int, end: int, spans: list[tuple[int, int]]) -> bo
     return any(not (end <= s or start >= e) for s, e in spans)
 
 
-_REQUEST_RE = re.compile(r"\b(?:report|compute|calculate|give|evaluate|tabulate|when|first time|time (?:at|by) which|how long|at what time)\b", re.I)
+_REQUEST_RE = re.compile(
+    r"\b(?:report|compute|calculate|give|evaluate|tabulate|find|estimate|determine|when|first time|time (?:at|by) which|how long|at what time"
+    r"|what\s+(?:is|are|was|were|will|would|fraction|share|percentage|proportion)|what's|how\s+(?:much|many|likely|large|big|high|low|far|fast))\b", re.I)
 _ASSERTION_RE = re.compile(r"\b(?:claims?|hypothesis|whether|prove|disprove|falsify|verify|check|confirm|show that|ensure|never|always)\b", re.I)
 
 
@@ -210,6 +212,9 @@ def _requested_quantity_covers(prompt: str, bp: IntentBlueprint, clause, numbers
         start = prompt.find(quote) if quote else -1
         if item.role != "REQUESTED_QUANTITY" or start < 0 or not _span_overlaps_any(clause.start, clause.end, [(start, start + len(quote))]):
             continue
+        # The estimand may be its own predicate (`prob(S < 95)`) or a functional the item names.
+        if numbers & {_to_fraction(m.group(0)) for m in _NUMBER.finditer(item.predicate_expr)}:
+            return True
         for fid in set(_IDENT_RE.findall(item.predicate_expr)) & set(targets):
             text = " ".join([targets[fid], *(values.get(n, "") for n in _IDENT_RE.findall(targets[fid]))])
             if numbers & {_to_fraction(m.group(0)) for m in _NUMBER.finditer(text)}:

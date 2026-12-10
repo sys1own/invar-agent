@@ -461,7 +461,9 @@ def normalize_blueprint(
 
     # Drop trajectory-reduction functionals on purely algebraic models (no ODEs, no PDE families)
     # and rewrite any claim/predicate references from fn.id (e.g. eta_min) to fn.target (eta).
-    has_dynamic_states = any(e.form == "ode" for e in equations) or bool(blueprint.families)
+    # A recurrence read through an ensemble statistic is a sampled path, which keeps its functionals.
+    ensemble_read = any(re.match(r"\s*(?:mean|variance|std|prob)\s*\(", f.target) for f in functionals)
+    has_dynamic_states = any(e.form == "ode" or (e.form == "discrete_recurrence" and ensemble_read) for e in equations) or bool(blueprint.families)
     if not has_dynamic_states and functionals:
         fn_remap: dict[str, str] = {}
         kept_funcs: list[IntentFunctional] = []

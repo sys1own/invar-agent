@@ -32,6 +32,7 @@ async def finalize_sealed_blueprint(
     source: str,
     parse_blueprint_fn: Callable[..., dict[str, Any]],
     extra_result: Optional[dict[str, Any]] = None,
+    diagnostics_out: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any] | None:
     """Run obligation classification, claim fidelity, preflight, and blueprint parsing.
 
@@ -171,4 +172,6 @@ async def finalize_sealed_blueprint(
             out.update(extra_result)
         return out
 
+    if diagnostics_out is not None:
+        diagnostics_out.extend(d.to_dict() for d in preflight.diagnostics)
     return None

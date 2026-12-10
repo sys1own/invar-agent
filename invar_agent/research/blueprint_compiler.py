@@ -1946,6 +1946,7 @@ def compile_and_preflight_blueprint(
     # 8b. Non-degenerate mechanism parameter domain check (R2-BUG-003 / BUG-024):
     # Declared mechanism_parameters must have a non-degenerate sweep interval [lo, hi] with hi > lo;
     # fixed non-sweep physical constants (not in mechanism_parameters) remain valid with [v, v].
+    # A run with no claim sweeps nothing: its constants stay at their given values.
     for mp in graph.mechanism_parameters:
         lo_m, hi_m = graph.omega[mp]
         if not (hi_m > lo_m):
