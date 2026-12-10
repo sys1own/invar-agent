@@ -150,7 +150,8 @@ async def plan_with_nl_frontend(
     if not fe.ok or fe.compile_result is None or fe.compile_result.sealed_sciir is None or fe.compile_result.blueprint is None:
         raise FormalizationError([{
             "attempt": fe.compile_repair_count + 1, "ok": False, "error_type": "NLFrontendUnresolvedError",
-            "code": fe.reason_code.value, "error": f"{fe.reason_code.value}: NL compiler could not lower request cleanly",
+            "code": fe.reason_code.value, "error": f"{fe.reason_code.value}: NL compiler could not lower request cleanly"
+            + "".join(f"; {d.error_code}({d.offending_id}): {d.math_explanation[:140]}" for d in fe.diagnostics[:3]),
             "diagnostics": [d.model_dump(mode="json") for d in fe.diagnostics], "nl_report": nl_report,
         }])
 
