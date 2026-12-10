@@ -680,3 +680,34 @@ def test_a_value_the_request_pins_is_the_whole_domain_of_the_parameter() -> None
     assert (k.domain_low, k.domain_high) == ("", "")
     ranged = compile_blueprint(model(sym("k", "parameter", "1/d", "0.05", "0", "1")), mode="research", user_prompt=prompt)
     assert next(s for s in ranged.blueprint.symbols if s.name == "k").domain_high == "1"  # a different value is not a pin
+
+
+def _stated_value_document(prompt_domain: tuple[str, str]):
+    from tests.fixtures.nl.golden_blueprints import claim, doc, eq, sym
+    return doc(
+        "UNIVERSAL", "ENGINEERING_CTRL", "Reservoir.",
+        [sym("t", "independent", "d", "0", "0", "30"), sym("V", "state", "m^3", "20000"),
+         sym("k", "parameter", "1/d", "0.08", *prompt_domain)],
+        [eq("eq_v", "ode", "d(V)/dt", "5000 - k*V")],
+        items=[claim("c1", "HYPOTHESIS_CLAIM", "V_end < 70000", "stays below 70000", "forall_domain", "always", "m^3")],
+        indep="t", lo="0", hi="30",
+    )
+
+
+@pytest.mark.parametrize("prompt, bounds, kept", [
+    ("A reservoir gains 5000 per day and loses 8 percent of its volume per day; it starts at 20000. Show V stays below 70000.", ("0", "1"), False),
+    ("A reservoir gains 5000 per day and loses 8 percent of its volume per day; it starts at 20000. Show V stays below 70000.", ("0.05", "0.1"), False),
+    ("A reservoir gains 5000 per day and loses between 5 and 10 percent per day; it starts at 20000. Show V stays below 70000.", ("0.05", "0.1"), True),
+    ("A reservoir gains 5000 per day and loses 8 percent per day, for any loss rate in range; starts at 20000. Show V stays below 70000.", ("0", "1"), True),
+])
+def test_a_range_the_request_never_gave_is_not_the_domain_of_a_value_it_did(prompt, bounds, kept) -> None:
+    from invar_agent.nl.normalize import normalize_blueprint
+    from invar_agent.nl.contracts import IntentBlueprint
+    document = _stated_value_document(bounds)
+    document.setdefault("builder_overlay", {"calibration_targets": [], "dataset_bindings": [], "enabled": False, "input_ports": [],
+                                            "leaf_extensions": [], "leaf_outputs": [], "output_ports": [], "profiles": [],
+                                            "sweep_parameters": [], "target_languages": []})
+    blueprint = IntentBlueprint.model_validate(document)
+    out = normalize_blueprint(blueprint, user_prompt=prompt)
+    k = next(s for s in out.blueprint.symbols if s.name == "k")
+    assert bool(k.domain_low or k.domain_high) is kept

@@ -1763,6 +1763,12 @@ function openResearchStream(expectedRunUid) {
         sealActiveRunLogCard();
         loadVault();
         finishResearch(evVerdict);
+      } else if (evVerdict === 'PROVED_ON_DOMAIN') {
+        setStepState('step-report', 'completed');
+        finishRunLogCard('PROVED ON THE STATED DOMAIN · NOT A DISCOVERY');
+        sealActiveRunLogCard();
+        loadVault();
+        finishResearch(evVerdict);
       } else if (evVerdict === 'COMPUTED_NO_CLAIM') {
         setStepState('step-report', 'completed');
         finishRunLogCard('COMPUTED · NO CLAIM TESTED');

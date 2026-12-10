@@ -159,6 +159,21 @@ def _normalize_hygiene(blueprint: IntentBlueprint) -> tuple[IntentBlueprint, tup
     )
 
 
+_RANGE_WORDS = re.compile(
+    r"\b(between|range[sd]?|ranging|vary|varies|varying|any|all|every|each|across|sweeps?|scan|from\s+\S+\s+to|"
+    r"at\s+least|at\s+most|up\s+to|no\s+more|no\s+less|positive|non-?negative|uncertain\w*|toleranc\w*|within|"
+    r"bounds?|bounded|interval|worst|best|optimi[sz]e)\b", re.IGNORECASE)
+
+
+def _number_in(text: str, numbers: set[float]) -> bool:
+    """Whether a bound the model wrote is a number the request gave (or its percent form)."""
+    try:
+        value = float(text)
+    except ValueError:
+        return bool(text.strip())  # a symbolic bound is not an invented number
+    return any(abs(value - n) <= 1e-9 * max(1.0, abs(n)) for n in numbers) if text.strip() else False
+
+
 def normalize_blueprint(
     blueprint: IntentBlueprint,
     *,
@@ -1303,12 +1318,23 @@ def normalize_blueprint(
         found = re.fullmatch(r"\s*([A-Za-z_]\w*)\s*==?\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*", item.predicate_expr)
         if item.role == "OPERATING_DOMAIN" and item.provenance == "user_explicit" and found:
             pinned[found.group(1)] = float(found.group(2))
+    # A request that gives a value and says nothing of ranges or sweeps has no domain for it: bounds the model adds that
+    # appear nowhere in the request are its own, and a claim over them is refuted where nobody asked.
+    sweeps = _RANGE_WORDS.search(user_prompt or "") is not None
+    prompt_numbers = {float(n) for n in re.findall(r"(?<![A-Za-z_\d.])[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", user_prompt or "")}
+    prompt_numbers |= {n / 100 for n in prompt_numbers}
+    named = {name for item in new_items if item.role in ("OPERATING_DOMAIN", "SIMULATION_CONFIG")
+             for name in re.findall(r"[A-Za-z_]\w*", item.predicate_expr)}
     for index, s in enumerate(symbols):
         try:
             value = float(s.value_expr)
         except ValueError:
             continue
-        if (s.role in ("parameter", "constant") and pinned.get(s.name) == value and (s.domain_low.strip() or s.domain_high.strip())):
+        if s.role not in ("parameter", "constant") or not (s.domain_low.strip() or s.domain_high.strip()):
+            continue
+        invented = (not sweeps and s.provenance == "user_explicit" and s.name not in named and _number_in(s.value_expr, prompt_numbers)
+                    and not any(_number_in(b, prompt_numbers) for b in (s.domain_low, s.domain_high)))
+        if pinned.get(s.name) == value or invented:
             symbols[index] = s.model_copy(update={"domain_low": "", "domain_high": ""})
             ledger_notes.append(f"domain_pinned_by_request:{s.name}")
 

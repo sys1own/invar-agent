@@ -340,9 +340,14 @@ class ResearchStateMachine:
                 state.status = state.epistemic_verdict
                 state.set_phase("CERTIFIED")
             else:
-                state.status = "INCONCLUSIVE_UNVERIFIED"
-                state.reason_code = state.reason_code or "EPISTEMIC_NOT_CERTIFIED"
-                state.set_phase("TERMINAL_INCONCLUSIVE")
+                from .claim_proof import seal_claim_proof
+                refused = seal_claim_proof(self, state) if state.claim_evaluation else "NO_PROOF"
+                if refused is None:  # the enclosure proved the claim; no discovery is asserted
+                    state.set_phase("CERTIFIED")
+                else:
+                    state.status = "INCONCLUSIVE_UNVERIFIED"
+                    state.reason_code = state.reason_code or "EPISTEMIC_NOT_CERTIFIED"
+                    state.set_phase("TERMINAL_INCONCLUSIVE")
         elif state.results and all(r.status == "VERIFIED" for r in state.results):
             state.status = "VERIFIED"
             state.set_phase("CERTIFIED")
@@ -351,7 +356,7 @@ class ResearchStateMachine:
             state.reason_code = state.reason_code or "CONTRACT_VERIFICATION_FAILED"
             state.set_phase("TERMINAL_INCONCLUSIVE")
 
-        stage_st = "VERIFIED" if state.status in {"VERIFIED", "VERIFIED_DISCOVERY", "VERIFIED_BOUNDARY_DISCOVERY", "COMPUTED_NO_CLAIM"} else "FALSIFIED" if state.status == "VERIFIED_FALSIFICATION" else "REFUSED" if state.status == "REFUSED" else "ERROR"
+        stage_st = "VERIFIED" if state.status in {"VERIFIED", "VERIFIED_DISCOVERY", "VERIFIED_BOUNDARY_DISCOVERY", "COMPUTED_NO_CLAIM", "PROVED_ON_DOMAIN"} else "FALSIFIED" if state.status == "VERIFIED_FALSIFICATION" else "REFUSED" if state.status == "REFUSED" else "ERROR"
         state.blueprint = self.blueprint = bp.model_copy(update={
             "evolution_history": list(bp.evolution_history) + [StageTelemetry(
                 stage=1, status=stage_st, bundle_hash=state.results[-1].bundle_hash if state.results else "",

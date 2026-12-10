@@ -303,3 +303,63 @@ def verify_computation_certificate(cert: ComputationCertificate) -> bool:
         _json.dumps(unsigned.model_dump(mode="json"), allow_nan=False)
     )
     return _hmac.compare_digest(cert.blake3_receipt, expected)
+
+
+# ---------------------------------------------------------------------------
+# PROVED_ON_DOMAIN (a proof of the stated claim; deliberately NOT a member of EpistemicVerdict)
+# ---------------------------------------------------------------------------
+
+class ProofVerdict(str, Enum):
+    PROVED_ON_DOMAIN = "PROVED_ON_DOMAIN"
+
+
+class ProvedAxis(_Strict):
+    """One input of the model the proof holds over, with where its value came from."""
+    name: str
+    lo: float
+    hi: float
+    provenance: Literal["stated", "standard", "assumed"]
+
+
+class ClaimProofCertificate(_Strict):
+    """A claim proved by rigorous enclosure over the domain it was stated on. It asserts neither novelty nor a mechanism."""
+    schema_version: Literal["claim_proved_on_domain.v1"] = "claim_proved_on_domain.v1"
+    run_id: str
+    epistemic_verdict: ProofVerdict = ProofVerdict.PROVED_ON_DOMAIN
+    ihcg_digest: str
+    uast_digest: str
+    hypothesis_quote: str
+    claim: tuple[str, ...] = Field(min_length=1)
+    quantifier: Literal["FORALL", "EXISTS"]
+    domain: tuple[ProvedAxis, ...] = ()
+    margin_lo: float
+    margin_hi: Optional[float] = None  # unbounded where an event never happens
+    witness: dict[str, float] | None = None
+    cover: dict[str, _Any]  # engine, boxes, calls and the digest of the leaves
+    conditions: tuple[str, ...] = ()
+    purity_audit: dict[str, _Any] = Field(default_factory=dict)
+    blake3_receipt: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_serializer(mode="wrap")
+    def serialize_proof(self, handler):
+        data = handler(self)
+        if self.witness is None:
+            data.pop("witness", None)
+        return data
+
+
+def seal_claim_proof_certificate(cert: ClaimProofCertificate) -> ClaimProofCertificate:
+    from invar_agent import _native
+
+    unsigned = cert.model_copy(update={"blake3_receipt": "0" * 64})
+    receipt = _native.py_compute_certificate_receipt(_json.dumps(unsigned.model_dump(mode="json"), allow_nan=False))
+    return unsigned.model_copy(update={"blake3_receipt": receipt})
+
+
+def verify_claim_proof_certificate(cert: ClaimProofCertificate) -> bool:
+    """The receipt matches and the margin is a proof: a bound strictly on the proving side of zero."""
+    from invar_agent import _native
+
+    unsigned = cert.model_copy(update={"blake3_receipt": "0" * 64})
+    expected = _native.py_compute_certificate_receipt(_json.dumps(unsigned.model_dump(mode="json"), allow_nan=False))
+    return _hmac.compare_digest(cert.blake3_receipt, expected) and cert.margin_lo > 0.0

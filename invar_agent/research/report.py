@@ -173,6 +173,29 @@ def render_boundary(record: Dict[str, Any]) -> List[str]:
     return lines
 
 
+def render_claim_proof(certificate, trust_boundary) -> List[str]:
+    """A proof of the stated claim, said as that and no more: it asserts neither novelty nor a mechanism."""
+    quantifier = "For every value" if certificate.quantifier == "FORALL" else "For some value"
+    lines = ["## Claim Proved on the Stated Domain", "", "**Verdict:** `PROVED_ON_DOMAIN` (a proof of the claim, not a discovery)",
+             f"**BLAKE3 receipt:** `{certificate.blake3_receipt}`", "",
+             f"{quantifier} of the declared inputs in the domain below, the model as formalized satisfies the claim. This was proved by a "
+             "rigorous enclosure of the claim margin. It makes no claim of novelty or of a mechanism.", "",
+             f"**Claim:** {certificate.hypothesis_quote or '; '.join(certificate.claim)}", f"**Formalized as:** `{'; '.join(certificate.claim)}`"]
+    ends = ", ".join("unbounded" if v is None else f"{v:.12g}" for v in (certificate.margin_lo, certificate.margin_hi))
+    lines += [f"**Claim margin over the domain:** [{ends}] (positive means it holds).", ""]
+    if certificate.witness:
+        lines += ["**Example:** " + ", ".join(f"`{n}` = {v:.9g}" for n, v in certificate.witness.items()), ""]
+    if certificate.domain:
+        lines += ["| Input | Range | Source |", "|---|---|---|"]
+        lines += [f"| `{a.name}` | {a.lo:.9g}" + ("" if a.lo == a.hi else f" to {a.hi:.9g}") + f" | {a.provenance} |" for a in certificate.domain]
+        lines.append("")
+    if certificate.conditions:
+        lines += ["**Conditions of this proof:**", *(f"- {c}" for c in certificate.conditions), ""]
+    lines += [f"Cover: `{certificate.cover.get('engine')}`, {certificate.cover.get('boxes')} boxes, digest `{str(certificate.cover.get('digest'))[:16]}`.",
+              "", "**Trust Boundary (TCB):** " + "; ".join(trust_boundary) + "."]
+    return lines
+
+
 def render_meaningfulness_certificate(certificate, preserved=None, equilibria=None) -> str:
     from .epistemic import TRUST_BOUNDARY, parse_run_certificate
     certificate = parse_run_certificate(certificate)
@@ -209,6 +232,8 @@ def render_meaningfulness_certificate(certificate, preserved=None, equilibria=No
             lines += ["", *render_boundary(certificate.boundary)]
         lines += ["", "**Trust Boundary (TCB):** " + "; ".join(TRUST_BOUNDARY) + "."]
         return "\n".join(lines)
+    if getattr(certificate, "schema_version", "") == "claim_proved_on_domain.v1":
+        return "\n".join(render_claim_proof(certificate, TRUST_BOUNDARY))
     lines = ["## Epistemic Meaningfulness Certificate", "", f"**Epistemic verdict:** `{certificate.epistemic_verdict.value}`",
              f"**BLAKE3 receipt:** `{certificate.blake3_receipt}`", ""]
     if hasattr(certificate, "ihcg_anchor"):

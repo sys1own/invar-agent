@@ -109,6 +109,13 @@ def load_vault_bundle(workspace_root: Path, run_id: str) -> CanonicalResearchIR:
             details={"epistemic_verdict": verdict_val},
         )
 
+    if verdict_val == "PROVED_ON_DOMAIN":
+        raise IngestionError(
+            "PROVED_ON_DOMAIN_NOT_DISCOVERY",
+            f"Vault entry {run_id!r} is a claim proved on its domain; it asserts neither novelty nor a mechanism and cannot be admitted as discovery evidence",
+            details={"epistemic_verdict": verdict_val},
+        )
+
     if verdict_val not in {"VERIFIED_DISCOVERY", "VERIFIED_BOUNDARY_DISCOVERY"}:
         raise IngestionError(
             "INCONCLUSIVE_UNVERIFIED",

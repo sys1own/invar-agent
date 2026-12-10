@@ -259,8 +259,8 @@ def attach_run_evidence(state: Any, planner_result: Mapping[str, Any], bridge: A
     """What a claim run computed beside its verdict: the claim's evaluation on its domain, and a search it
     also asked for. Both are signed with the certificate and read by no gate."""
     graph = state.ihcg
-    if graph is None or graph.claimless:
-        return
+    if graph is None or graph.claimless or getattr(state.meaningfulness_certificate, "schema_version", "") == "claim_proved_on_domain.v1":
+        return  # a proof certificate carries its own enclosure record
     evidence = {"claim_evaluation": state.claim_evaluation} if state.claim_evaluation else {}
     if graph.search is not None and state.executed_module_digest is not None:
         sci = planner_result.get("sci_ir") if isinstance(planner_result.get("sci_ir"), Mapping) else {}

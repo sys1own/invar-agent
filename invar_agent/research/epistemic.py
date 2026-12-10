@@ -96,6 +96,10 @@ def parse_run_certificate(raw):
         from .claims import ComputationCertificate, verify_computation_certificate
         certificate = ComputationCertificate.model_validate_json(json.dumps(raw, allow_nan=False))
         valid = verify_computation_certificate(certificate)
+    elif raw.get("schema_version") == "claim_proved_on_domain.v1":
+        from .claims import ClaimProofCertificate, verify_claim_proof_certificate
+        certificate = ClaimProofCertificate.model_validate_json(json.dumps(raw, allow_nan=False))
+        valid = verify_claim_proof_certificate(certificate)
     elif raw.get("schema_version") == "meaningfulness_incomplete.v1":
         certificate = IncompleteRunCertificate.model_validate_json(json.dumps(raw, allow_nan=False))
         if certificate.epistemic_verdict != m.EpistemicVerdict.INCONCLUSIVE_UNVERIFIED:

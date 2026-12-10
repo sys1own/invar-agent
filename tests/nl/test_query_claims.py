@@ -83,15 +83,12 @@ def test_a_false_window_claim_is_falsified_at_a_rate_that_breaks_it(tmp_path: Pa
     assert 8.0 * math.exp(-2.0 * rate) > 4.0
 
 
-def test_a_true_pinned_query_claim_shows_what_was_proven_while_the_gate_stands(tmp_path: Path) -> None:
+def test_a_true_pinned_query_claim_is_proved_on_its_domain(tmp_path: Path) -> None:
     state = _run(*_case("the value of 2*u + 1 at 3 minutes is below 6", "u_q < 6", "point", "2*u + 1", ("3", ""),
                         ranged=False, scope="none"), tmp_path)
-    assert state.status == "INCONCLUSIVE_UNVERIFIED"
+    assert state.status == "PROVED_ON_DOMAIN", state.reason_code
     certificate = state.meaningfulness_certificate
-    assert "no declared mechanism" in certificate.failure_reason, certificate.failure_reason
-    record = certificate.diagnostics["claim_evaluation"]
-    assert record["status"] == "PROVED_ON_DOMAIN"
-    assert record["margin"][0] <= 6 - (16 * math.exp(-1.5) + 1) <= record["margin"][1] + 1e-9
+    assert certificate.margin_lo <= 6 - (16 * math.exp(-1.5) + 1) <= certificate.margin_hi + 1e-9
 
 
 def test_a_claim_that_follows_from_a_stated_range_is_still_rejected(tmp_path: Path) -> None:

@@ -1022,6 +1022,9 @@ class DefaultVerificationRunner:
                 or (graph.quantifier_mode == "EXISTS" and margin + fidelity.epsilon_total < 0)):
             proof = state.claim_evaluation = evaluate_claim(
                 graph, kernel.contract, getattr(state, "state_families", None), kernel.margin)
+        elif kernel.odes and graph.quantifier_mode == "EXISTS" and margin > fidelity.epsilon_total:
+            # The nominal run is the example; the enclosure proves it, and the evidence stays at the nominal point.
+            state.claim_evaluation = evaluate_claim(graph, kernel.contract, getattr(state, "state_families", None), kernel.margin)
         if graph.quantifier_mode == "EXISTS" and proof and proof.get("witness"):  # the evidence is taken at the example
             example, moved = proof["witness"], kernel.fidelity(proof["witness"])
             there, clean = kernel.run(example)

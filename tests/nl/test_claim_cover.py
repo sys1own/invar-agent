@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+from invar_agent.research.claims import verify_claim_proof_certificate
 from invar_agent.research.epistemic import validate_certificate_artifacts
 from invar_agent.research.meaningfulness import meaningfulness_gates, verify_certificate_receipt
 from tests.fixtures.nl.golden_blueprints import asm, claim, doc, eq, sym
@@ -66,11 +67,10 @@ def test_a_violation_between_satisfying_ends_is_falsified_at_a_witness(tmp_path:
     assert all(meaningfulness_gates(certificate).values()) and verify_certificate_receipt(certificate)
 
 
-def test_a_true_pinned_claim_shows_what_was_proven_while_the_gate_stands(tmp_path: Path) -> None:
+def test_a_true_pinned_claim_is_proved_without_being_called_a_discovery(tmp_path: Path) -> None:
     state = _run(*_rotation("the final x_q is below 0.5", "x_q < 0.5", ranged=False), tmp_path)
-    assert state.status == "INCONCLUSIVE_UNVERIFIED"
+    assert state.status == "PROVED_ON_DOMAIN", state.reason_code
     certificate = state.meaningfulness_certificate
-    assert "no declared mechanism" in certificate.failure_reason
-    record = certificate.diagnostics["claim_evaluation"]
-    assert record["status"] == "PROVED_ON_DOMAIN" and record["margin"][0] <= 0.5 - math.cos(3.6) <= record["margin"][1] + 1e-12
-    assert "PROVED_ON_DOMAIN" in state.report
+    assert certificate.epistemic_verdict.value == "PROVED_ON_DOMAIN" and verify_claim_proof_certificate(certificate)
+    assert certificate.margin_lo <= 0.5 - math.cos(3.6) <= certificate.margin_hi + 1e-12
+    assert "Claim Proved on the Stated Domain" in state.report and "makes no claim of novelty or of a mechanism" in state.report
