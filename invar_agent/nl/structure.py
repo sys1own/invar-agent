@@ -5,6 +5,7 @@ import ast
 from dataclasses import dataclass
 from fractions import Fraction
 import math
+import re
 from typing import Any, Literal, Mapping
 
 from invar_agent.ir.expr_ast import BoolN, Cmp, Expr, Pred
@@ -555,6 +556,16 @@ def analyze_structure(
     has_mc_syntax = any("rand_" in (e.rhs or "") for e in blueprint.equations) or any(e.form == "monte_carlo_estimand" for e in blueprint.equations)
     allowed_fn_syms = sorted((declared_names - {f.state_name for f in blueprint.families}) | expanded_fam_syms | func_ids)
     for fn in blueprint.functionals:
+        used_functionals = sorted({n for n in re.findall(r"[A-Za-z_]\w*", fn.target)} & (func_ids - {fn.id}))
+        if fn.op == "first_time" and used_functionals:
+            diags.append(DiagnosticItem(
+                error_code="E_CONTRACT_VIOLATION", offending_collection="functionals", offending_id=fn.id,
+                math_explanation=f"first_time {fn.id!r} is evaluated along the run, where {used_functionals} (a reduction over the whole "
+                "run) has no value yet, so the event would fire at time 0. State the event with states and constants only; the time "
+                "of a state's maximum or minimum is the first time its derivative (the right-hand side of its ODE) is <= 0 or >= 0.",
+                valid_options=[],
+            ))
+            continue
         try:
             parse_functional_target(
                 fn.target, output=fn.id, op=fn.op, window_low=fn.window_low, window_high=fn.window_high,
@@ -777,6 +788,21 @@ def analyze_structure(
             )
             continue
 
+        if eq.form == "implicit_residual" and (
+            sym_by_name[target_sym].role == "independent"
+            or (sym_by_name[target_sym].role in ("parameter", "constant", "input_signal") and sym_by_name[target_sym].value_expr.strip())
+        ):
+            diags.append(
+                DiagnosticItem(
+                    error_code="E_CONTRACT_VIOLATION",
+                    offending_collection="equations",
+                    offending_id=eq.id,
+                    math_explanation=f"Equation {eq.id!r} solves for {target_sym!r}, which is declared as {sym_by_name[target_sym].role} "
+                    "with a given value or as the axis of the run: it would stay at that value and the equation would not be solved. "
+                    "Declare the unknown with role auxiliary (and no value) so that it is solved for.",
+                    valid_options=["role auxiliary for the unknown"],
+                )
+            )
         if target_sym in locked_symbols:
             diags.append(
                 DiagnosticItem(

@@ -53,6 +53,9 @@ GRAMMAR AND CONSTRUCTS (the compiler accepts exactly these)
   horizon_high: choose a time by which the event certainly happens (for a first-order approach at least ten
   time constants, for oscillation several periods) and never leave it empty. State the level as an inequality
   in the direction the quantity approaches it (X <= c when falling), never X == c.
+- The time at which a state is largest or smallest is a first_time functional on that state's own rate:
+  the right-hand side of its ODE crossing zero (k1*A - k2*B <= 0 for a rise followed by a fall). Never
+  compare the state with another functional's id such as its own maximum: that has no value during the run.
 - Never write an expression on an equation lhs. Ids use letters, digits and underscore.
 - Never name a symbol e, pi, d, state, dt or a function name; write e_rough, d_pipe, and so on.
 - A number added to or subtracted from a quantity that has a unit is not left bare inside an

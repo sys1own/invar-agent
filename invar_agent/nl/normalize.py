@@ -1193,6 +1193,18 @@ def normalize_blueprint(
                 alg_syms.append(s)
         symbols = alg_syms
 
+    # `solve_for` names the unknown. A value the model wrote on it that the request never states is a placeholder, and left
+    # there it would be the answer: the equation would not be solved and the placeholder would be reported as the result.
+    stated = {m for m in re.findall(r"\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", user_prompt or "")}
+    unknown_names = {e.solve_for.strip() for e in equations if e.form == "implicit_residual" and e.solve_for.strip()}
+    for index, s in enumerate(symbols):
+        if (s.name in unknown_names and s.role in ("independent", "parameter", "constant", "input_signal")
+                and s.value_expr.strip() and s.value_expr.strip().lstrip("+-") not in stated):
+            symbols[index] = s.model_copy(update={"role": "auxiliary", "value_expr": ""})
+            if indep_var_out == s.name:
+                indep_var_out = ""
+            ledger_notes.append(f"solved_for_symbol_is_unknown:{s.name}")
+
     # Rounded literature/default reference values are provenance evidence, while a
     # governing equation for the same symbol is the authoritative mathematical object.
     # Keep user-explicit values locked; exact-consistency pruning handles those.

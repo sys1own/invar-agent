@@ -629,3 +629,35 @@ def test_values_the_model_invented_for_a_parameter_are_not_a_sweep() -> None:
     compiled = compile_blueprint(document, mode="research", user_prompt=prompt)
     assert [f.id for f in compiled.blueprint.functionals] == ["h_final"]
     assert not any(note.startswith("scenario_expansion:") for note in compiled.advisories)
+
+
+def test_an_event_predicate_may_not_read_a_reduction_over_the_whole_run() -> None:
+    prompt = "For dh/dt = 1 - 0.5 (h - 1)^2 with h(0) = 0, what is the largest level in 10 hours and when does it occur?"
+    states = [sym("t", "independent", "h", "0", "0", "10"), sym("h", "state", "m", "0"), sym("k", "constant", "1/h", "0.5")]
+    def model(event: str):
+        return doc(
+            "COMPUTE", "PHYSICS_THERMO", "Largest level and when.", states + [sym("u", "constant", "m/h", "1"), sym("w", "constant", "m", "1")],
+            [eq("eq_h", "ode", "d(h)/dt", "u - k * (h - w)^2 / w")],
+            items=[claim("q1", "REQUESTED_QUANTITY", "h_max", "largest level"), claim("q2", "REQUESTED_QUANTITY", "t_peak", "when does it occur")],
+            functionals=[dict(id="h_max", op="max", target="h", window_low="", window_high=""),
+                         dict(id="t_peak", op="first_time", target=event, window_low="", window_high="")],
+            ledger=[], indep="t", lo="0", hi="10")
+    bad = compile_blueprint(model("h == h_max"), mode="research", user_prompt=prompt)
+    assert any(d.offending_id == "t_peak" and d.error_code == "E_CONTRACT_VIOLATION" for d in bad.diagnostics), bad.diagnostics
+    good = compile_blueprint(model("u - k * (h - w)^2 / w <= 0"), mode="research", user_prompt=prompt)
+    assert not any(d.offending_id == "t_peak" for d in good.diagnostics), good.diagnostics
+
+
+def test_the_symbol_an_equation_is_solved_for_is_an_unknown_not_an_input() -> None:
+    def model(role: str, value: str):
+        return doc(
+            "COMPUTE", "PHYSICS_THERMO", "Angle for a target value.",
+            [sym("a", role, "1", value, "0", "1.5"), sym("y", "output_metric", "1", "")],
+            [eq("eq_y", "algebraic_explicit", "y", "sin(2 * a)"), eq("eq_a", "implicit_residual", "0", "y - 0.5", solve="a")],
+            items=[claim("q1", "REQUESTED_QUANTITY", "a", "At what angle a")], functionals=[], ledger=[],
+            indep="a" if role == "independent" else "", lo="0" if role == "independent" else "", hi="1.5" if role == "independent" else "")
+    invented = compile_blueprint(model("independent", "0"), mode="research", user_prompt="At what angle does sin(2 a) equal 0.5?")
+    assert invented.ok, invented.diagnostics
+    assert [(s.role, s.value_expr) for s in invented.blueprint.symbols if s.name == "a"] == [("auxiliary", "")]
+    stated = compile_blueprint(model("parameter", "0"), mode="research", user_prompt="a starts at 0. At what angle does sin(2 a) equal 0.5?")
+    assert any(d.offending_id == "eq_a" and d.error_code == "E_CONTRACT_VIOLATION" for d in stated.diagnostics), stated.diagnostics
